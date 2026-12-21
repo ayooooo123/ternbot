@@ -333,16 +333,44 @@ function newForm(): Record<"name" | "task" | "role", Draft> {
 	};
 }
 
-function loadSavedState(): { selected?: string; targetSession?: string } {
+type SavedDraft = { text: string; cursor: number; attachments: TernBotAttachment[] };
+
+function loadSavedDrafts(raw: unknown): Record<string, Draft> {
+	const out: Record<string, Draft> = {};
+	if (!raw || typeof raw !== "object") return out;
+	for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+		const d = v as Partial<SavedDraft> | null;
+		if (!d || typeof d.text !== "string") continue;
+		const attachments = Array.isArray(d.attachments)
+			? d.attachments.filter((a) => a && typeof a.path === "string" && existsSync(a.path))
+			: [];
+		if (!d.text && attachments.length === 0) continue;
+		const cursor = Math.min(Math.max(0, Number(d.cursor) || 0), d.text.length);
+		out[id] = { ...newEmptyDraft(), text: d.text, cursor, attachments };
+	}
+	return out;
+}
+
+function savedDrafts(drafts: Record<string, Draft>): Record<string, SavedDraft> {
+	const out: Record<string, SavedDraft> = {};
+	for (const [id, d] of Object.entries(drafts)) {
+		if (!d.text && d.attachments.length === 0) continue;
+		out[id] = { text: d.text, cursor: d.cursor, attachments: d.attachments };
+	}
+	return out;
+}
+
+function loadSavedState(): { selected?: string; targetSession?: string; drafts: Record<string, Draft> } {
 	try {
-		if (!existsSync(STATE_PATH)) return {};
+		if (!existsSync(STATE_PATH)) return { drafts: {} };
 		const raw = JSON.parse(readFileSync(STATE_PATH, "utf8")) as Record<string, unknown>;
 		return {
 			selected: typeof raw.selected === "string" ? raw.selected : undefined,
 			targetSession: typeof raw.targetSession === "string" ? raw.targetSession : undefined,
+			drafts: loadSavedDrafts(raw.drafts),
 		};
 	} catch {
-		return {};
+		return { drafts: {} };
 	}
 }
 
@@ -352,7 +380,7 @@ function saveState(s: HubState): void {
 		const tmp = `${STATE_PATH}.${process.pid}.tmp`;
 		writeFileSync(
 			tmp,
-			JSON.stringify({ selected: s.selected, targetSession: s.targetSession }),
+			JSON.stringify({ selected: s.selected, targetSession: s.targetSession, drafts: savedDrafts(s.drafts) }),
 			{ mode: 0o600 },
 		);
 		renameSync(tmp, STATE_PATH);
@@ -610,7 +638,7 @@ class TernBotHubApp {
 			activeSheet: null,
 			confirmDelete: null,
 			openMenu: null,
-			drafts: { [selected]: newEmptyDraft() },
+			drafts: { [selected]: newEmptyDraft(), ...saved.drafts },
 			focusedField: "draft",
 			form: newForm(),
 			attachInput: newEmptyDraft(),
@@ -661,6 +689,10 @@ class TernBotHubApp {
 	}
 
 	private shutdown(code: number): void {
+		if (this.draftSaveTimer) {
+			clearTimeout(this.draftSaveTimer);
+			saveState(this.s);
+		}
 		if (this.unmounted) return;
 		this.unmounted = true;
 		clearTimeout(this.pollTimer);
@@ -2352,8 +2384,23 @@ class TernBotHubApp {
 		]);
 	}
 
+	private draftsSaved = "";
+	private draftSaveTimer: NodeJS.Timeout | undefined = undefined;
+
+	/** Drafts survive a Hub restart or a plugin reload; written at most every 400 ms. */
+	private scheduleDraftSave(): void {
+		const now = JSON.stringify(savedDrafts(this.s.drafts));
+		if (now === this.draftsSaved) return;
+		clearTimeout(this.draftSaveTimer);
+		this.draftSaveTimer = setTimeout(() => {
+			this.draftsSaved = JSON.stringify(savedDrafts(this.s.drafts));
+			saveState(this.s);
+		}, 400);
+	}
+
 	private render(): void {
 		if (this.unmounted) return;
+		this.scheduleDraftSave();
 		this.tsp.setTitle(this.computeTitle());
 
 		const connected = this.s.lastSnapshotRaw !== "";
