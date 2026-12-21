@@ -59,6 +59,8 @@ export interface TernBotRuntimeRecord {
 	/** What a working bot does now ("running bash"); set by the harness, cleared when idle. */
 	activity?: string;
 	lastSummary?: string;
+	/** Thinking and tool calls since the last reply, while the bot works. */
+	trace?: TernBotTrace;
 	recordsReplies?: boolean;
 	/** The registered session whose Hub thread the harness writes replies to: the bot's own, or the one its live session continues after compaction. */
 	threadSessionId?: string;
@@ -100,6 +102,29 @@ export interface TernBotFeedItem {
 	ternSession: string;
 	createdAt: string;
 	receipt?: TernBotReceipt;
+	/** The thinking and tool calls of the run that led to this reply (bot side only, bounded). */
+	trace?: TernBotTrace;
+}
+
+export type TernBotToolStatus = "running" | "done" | "error";
+
+export interface TernBotToolStep {
+	id: string;
+	name: string;
+	/** What the call works on: path, command, query, pattern or URL. */
+	target?: string;
+	/** The model's short label for the call (`i`). */
+	intent?: string;
+	status: TernBotToolStatus;
+	/** First line of the error, when the call failed. */
+	hint?: string;
+}
+
+export interface TernBotTrace {
+	thinking?: string;
+	tools?: TernBotToolStep[];
+	/** Tool calls dropped by the cap, oldest first. */
+	more?: number;
 }
 
 export interface TernBotIpcResponse {

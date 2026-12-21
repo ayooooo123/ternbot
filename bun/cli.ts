@@ -10,7 +10,7 @@ import {
 	pickHostFiles,
 	resolveAttachments,
 } from "./attachments.ts";
-import { activeReplies, liveSessionFile, matchesBotSession } from "./feed.ts";
+import { liveSessionFile, matchesBotSession, sessionActivity } from "./feed.ts";
 import { sendBotIpc } from "./ipc.ts";
 import {
 	appendFeedItem,
@@ -32,7 +32,7 @@ import {
 	saveRegistry,
 } from "./registry.ts";
 import { getSuggestions } from "./suggest.ts";
-import type { TernBotAttachment, TernBotFeedItem, TernBotPresetName } from "./types.ts";
+import type { TernBotAttachment, TernBotFeedItem, TernBotPresetName, TernBotTrace } from "./types.ts";
 
 const [cmd, ...args] = process.argv.slice(2);
 
@@ -269,22 +269,32 @@ if (cmd === "snapshot" || cmd === "roster") {
 	// For an older hook, copy those from the live file. Show a switched session's replies
 	// while that exact pane is connected, never copy them into the registered history.
 	let current: TernBotFeedItem[] | undefined;
+	// Traces read from the live file: they cover bots whose running hook predates traces.
+	let fileReplies: TernBotFeedItem[] = [];
+	let liveTrace: TernBotTrace | undefined;
 	const hookRecords = runtime?.recordsReplies && (runtime.threadSessionId ?? runtime.sessionId) === selectedSession?.sessionId;
-	if (runtime?.ternPane && selectedSession && !hookRecords) {
+	if (runtime?.ternPane && selectedSession) {
 		const paneFile = view.panes.find(p => !p.hibernated && String(p.pane) === runtime.ternPane)?.omp_session_file;
 		const file = paneFile && liveSessionFile(paneFile, runtime, selected);
 		if (file) {
-			const replies = activeReplies(file, runtime, {
+			const activity = sessionActivity(file, runtime, {
 				botId: selected,
 				author: bot?.name ?? "Primary",
 				icon: bot?.icon ?? "✨",
 				ternSession: selectedSession.ternSession,
 			});
-			if (matchesBotSession(file, { botId: selected, sessionId: selectedSession.sessionId }, selected)) {
-				rememberReplies(selectedSession.sessionId, replies);
-			} else current = replies;
+			fileReplies = activity.replies;
+			liveTrace = activity.pending;
+			if (hookRecords) {
+				// The hook already saves these replies; only their traces are needed.
+			} else if (matchesBotSession(file, { botId: selected, sessionId: selectedSession.sessionId }, selected)) {
+				rememberReplies(selectedSession.sessionId, fileReplies);
+			} else current = fileReplies;
 		}
 	}
+	// The harness's own record is fresher than the file between a tool call and the next message.
+	if (runtime?.trace) liveTrace = runtime.trace;
+	if (runtime?.state !== "working" && runtime?.state !== "blocked") liveTrace = undefined;
 
 	const previous = loadFeed();
 	const feed: typeof previous = [];
@@ -298,6 +308,13 @@ if (cmd === "snapshot" || cmd === "roster") {
 		const sent = loadThread(target.sessionId, "end").map((row) =>
 			receipts[row.id] ? { ...row, receipt: receipts[row.id] } : row,
 		);
+		if (id === selected) {
+			for (const [i, row] of replies.entries()) {
+				if (row.trace) continue;
+				const match = fileReplies.find((r) => r.trace && (r.id === row.id || r.text === row.text));
+				if (match) replies[i] = { ...row, trace: match.trace };
+			}
+		}
 		const rows = replies.concat(sent);
 		for (const row of previous) {
 			if (row.botId !== id) continue;
@@ -315,6 +332,7 @@ if (cmd === "snapshot" || cmd === "roster") {
 		primary: { ...reg.primary, ...primary },
 		bots,
 		feed,
+		...(selected && liveTrace ? { live: { botId: selected, trace: liveTrace } } : {}),
 		suggestions: getSuggestions(reg),
 	});
 	process.exit(0);

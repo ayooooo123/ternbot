@@ -9,7 +9,7 @@ import {
 	resolveAttachments,
 	saveInlineImages,
 } from "./attachments.ts";
-import { matchesBotSession, publicReply } from "./feed.ts";
+import { matchesBotSession, TraceBuilder } from "./feed.ts";
 import { sendBotIpc, startBotSocketServer, type BotSocketHandle } from "./ipc.ts";
 import {
 	addLibraryItem,
@@ -404,6 +404,9 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	let activeCtx: ExtensionCtx | null = null;
 	let isMainSession = false;
 	let threadMemo: { file: string; registered: string; ok: boolean } | null = null;
+	// Thinking and tool calls since the last reply; the Hub shows them live and on the reply.
+	const trace = new TraceBuilder();
+	let lastActivity: string | undefined;
 
 	// The registered session whose Hub thread gets this bot's replies: its own, or the one
 	// its live session continues after compaction. Undefined for a switched session.
@@ -420,6 +423,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	const updateTitleAndRuntime = (ctx: ExtensionCtx | null, state: TernBotRunState, activity?: string) => {
 		currentState = state;
+		lastActivity = activity;
 		armIdleSleep(state);
 		if (!role || !isMainSession) return;
 		const reg = loadRegistry(ctx?.cwd);
@@ -447,9 +451,13 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				...(thread ? { threadSessionId: thread } : {}),
 				state,
 				...(state === "working" && activity ? { activity } : {}),
+				...(state === "working" || state === "blocked" ? { trace: trace.pending() } : {}),
 				updatedAt: new Date().toISOString(),
 			});
 		}
+	};
+	const writeTrace = (ctx: ExtensionCtx | null) => {
+		if (currentState === "working" || currentState === "blocked") updateTitleAndRuntime(ctx, currentState, lastActivity);
 	};
 
 	// Sleeping keeps the session; the next message wakes the bot through the launcher.
@@ -665,7 +673,9 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("message_end", (event, ctx) => {
 		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
-		const text = publicReply(event.message);
+		const reply = event?.message?.role === "assistant" ? trace.addMessage(event.message) : null;
+		if (event?.message?.role === "assistant") writeTrace(ctx);
+		const text = reply?.text;
 		if (!text) return;
 		const reg = loadRegistry(ctx?.cwd);
 		const bot = role === "bot" ? reg.bots[botId] : null;
@@ -679,7 +689,24 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			side: "start",
 			text: text.slice(0, 4096),
 			ternSession: target.ternSession,
+			...(reply.trace ? { trace: reply.trace } : {}),
 		});
+	});
+
+	pi.on("tool_call", async (event, ctx) => {
+		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		const id = asString(event?.toolCallId);
+		if (!id || event?.parentToolCallId) return;
+		trace.addCall(id, asString(event?.toolName) ?? "tool", event?.input);
+		writeTrace(ctx);
+	});
+
+	pi.on("tool_result", async (event, ctx) => {
+		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		const id = asString(event?.toolCallId);
+		if (!id || event?.parentToolCallId) return;
+		trace.addResult(id, event?.isError === true, event?.content);
+		writeTrace(ctx);
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {
