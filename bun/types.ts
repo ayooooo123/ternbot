@@ -1,0 +1,105 @@
+export type TernBotPresetName = "lab" | "ship" | "fleet" | "scout" | "custom";
+
+export interface TernBotLibraryItem {
+	id: string;
+	title: string;
+	pathOrUrl: string;
+	kind: "file" | "url" | "note";
+	createdAt: string;
+}
+
+export interface TernBotRecord {
+	id: string;
+	name: string;
+	icon: string;
+	color: string;
+	preset: TernBotPresetName;
+	role: string;
+	cwd: string;
+	sessionId: string;
+	ternSession: string;
+	/** Undefined/null means unrestricted tools (required for the lab preset's /autoresearch). */
+	toolProfile?: string[] | null;
+	/** Isolated Tern Browser Block profile name (e.g. "ternbot-scout"). */
+	browserProfile?: string;
+	/** Autoresearch bounds (only used for the lab preset). */
+	autoresearch?: {
+		goal: string;
+		branch: string;
+		maxIterations: number;
+		maxTimeSeconds: number;
+		runTimeoutSeconds: number;
+	};
+	library: TernBotLibraryItem[];
+	createdAt: string;
+	updatedAt: string;
+}
+
+export interface TernBotRegistryFile {
+	version: 1;
+	primary: {
+		sessionId: string;
+		cwd: string;
+		ternSession: string;
+	};
+	bots: Record<string, TernBotRecord>;
+}
+
+export type TernBotRunState = "idle" | "working" | "blocked" | "sleeping";
+
+export interface TernBotRuntimeRecord {
+	botId: string;
+	role: "primary" | "bot";
+	sessionId: string;
+	pid: number;
+	ternPane?: string;
+	cwd: string;
+	socketPath: string;
+	state: TernBotRunState;
+	lastSummary?: string;
+	recordsReplies?: boolean;
+	updatedAt: string;
+}
+
+export interface TernBotAttachment {
+	path: string;
+	name: string;
+	mimeType: string;
+	size: number;
+	kind: "image" | "file";
+}
+
+export type TernBotIpcRequest =
+	| { type: "ping" }
+	| { type: "status" }
+	| {
+		type: "prompt";
+		from: string;
+		text: string;
+		attachments?: TernBotAttachment[];
+		deliverAs?: "steer" | "followUp" | "aside";
+	}
+	| { type: "stop"; from: string; reason?: string }
+	| { type: "sleep"; from: string };
+
+export interface TernBotFeedItem {
+	id: string;
+	botId: string;
+	author: string;
+	icon: string;
+	side: "start" | "end";
+	text: string;
+	attachments?: TernBotAttachment[];
+	ternSession: string;
+	createdAt: string;
+}
+
+export interface TernBotIpcResponse {
+	ok: boolean;
+	error?: string;
+	botId?: string;
+	state?: TernBotRunState;
+	delivered?: boolean;
+	autoresearchActive?: boolean;
+	activeTools?: string[];
+}

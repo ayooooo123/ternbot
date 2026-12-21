@@ -1,0 +1,863 @@
+import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
+import {
+	buildOmpUserMessageContent,
+	buildPromptText,
+	resolveAttachments,
+	saveInlineImages,
+} from "./attachments.ts";
+import { publicReply } from "./feed.ts";
+import { sendBotIpc, startBotSocketServer, type BotSocketHandle } from "./ipc.ts";
+import {
+	addLibraryItem,
+	appendFeedItem,
+	createOrUpdateBot,
+	identityForSessionFile,
+	hostRule,
+	LAUNCHER_PATH,
+	listLiveRuntimes,
+	loadRegistry,
+	normalizeBotId,
+	PRESETS,
+	readRuntimeRecord,
+	removeRuntimeRecord,
+	resolveBotByToken,
+	TERNBOT_DIR,
+	writeRuntimeRecord,
+} from "./registry.ts";
+import type {
+	TernBotAttachment,
+	TernBotIpcRequest,
+	TernBotIpcResponse,
+	TernBotPresetName,
+	TernBotRecord,
+	TernBotRunState,
+} from "./types.ts";
+
+const execFileAsync = promisify(execFile);
+const CLI_PATH = join(TERNBOT_DIR, "cli.ts");
+
+interface AutocompleteItem {
+	value: string;
+	label: string;
+	description?: string;
+}
+
+interface AutocompleteProvider {
+	getSuggestions?(
+		lines: string[],
+		cursorLine: number,
+		cursorCol: number,
+	): Promise<{ items: AutocompleteItem[]; prefix: string } | null> | { items: AutocompleteItem[]; prefix: string } | null;
+	applyCompletion?(
+		lines: string[],
+		cursorLine: number,
+		cursorCol: number,
+		item: AutocompleteItem,
+		prefix: string,
+	): { lines: string[]; cursorLine: number; cursorCol: number } | null;
+}
+
+interface ExtensionUI {
+	notify?(message: string, level?: "info" | "warning" | "error"): void;
+	setTitle?(title: string): void;
+	addAutocompleteProvider?(factory: (base: AutocompleteProvider | null) => AutocompleteProvider): void;
+}
+
+interface ExtensionCtx {
+	cwd?: string;
+	ui?: ExtensionUI;
+	agent?: { kind?: "main" | "sub"; id?: string };
+	sessionManager?: { getSessionId?(): string; getSessionFile?(): string | undefined };
+	abort?(): void;
+}
+
+interface ZodLike {
+	object(shape: Record<string, unknown>): unknown;
+	string(): { describe(d: string): unknown; optional(): { describe(d: string): unknown } };
+	enum(values: readonly string[]): {
+		optional(): unknown;
+		default(v: string): unknown;
+	};
+	number(): {
+		int(): { positive(): { optional(): { describe(d: string): unknown } } };
+	};
+}
+
+interface ExtensionAPI {
+	zod?: ZodLike;
+	on(event: string, handler: (event: Record<string, unknown>, ctx: ExtensionCtx) => unknown): void;
+	sendMessage?(msg: Record<string, unknown>, opts?: Record<string, unknown>): void;
+	sendUserMessage?(content: string, opts?: Record<string, unknown>): void;
+	appendEntry?(customType: string, data?: Record<string, unknown>): void;
+	getActiveTools?(): string[];
+	setActiveTools?(tools: string[]): Promise<void> | void;
+	registerCommand?(
+		name: string,
+		def: {
+			description: string;
+			handler: (args: string, ctx: ExtensionCtx) => Promise<void> | void;
+		},
+	): void;
+	registerTool?(def: {
+		name: string;
+		label: string;
+		description: string;
+		parameters: unknown;
+		execute: (
+			id: string,
+			params: Record<string, unknown>,
+			signal: AbortSignal | undefined,
+			onUpdate: unknown,
+			ctx: ExtensionCtx,
+		) => Promise<{ content: Array<{ type: "text"; text: string }>; details?: unknown }>;
+	}): void;
+}
+
+/**
+ * Pure helper: parses a leading `@BotName <message>` token ONLY if it appears at
+ * position 0, has no path separators/dots, and matches a registered bot.
+ * Leaves normal OMP `@path/to/file` mentions untouched.
+ */
+export function parseBotMention(
+	text: string,
+	bots: Record<string, TernBotRecord>,
+): { bot: TernBotRecord; message: string } | null {
+	const m = text.match(/^@([A-Za-z0-9_-]+)\s+([\s\S]+)$/);
+	if (!m) return null;
+	const token = m[1];
+	const message = m[2].trim();
+	if (!message) return null;
+	const norm = normalizeBotId(token);
+	if (bots[norm]) return { bot: bots[norm], message };
+	const lower = token.toLowerCase();
+	for (const bot of Object.values(bots)) {
+		if (bot.name.toLowerCase() === lower) return { bot, message };
+	}
+	return null;
+}
+
+/**
+ * Pure helper: enforces mandatory `max_iterations` cap on every `init_experiment`
+ * call inside an `autoresearch` bot so the loop can never silently run unbounded.
+ */
+export function enforceAutoresearchCap(
+	toolName: string,
+	input: Record<string, unknown> | undefined,
+	defaultCap: number,
+): { input?: Record<string, unknown>; additionalContext?: string } | null {
+	if (toolName !== "init_experiment" || !input || typeof input !== "object") return null;
+	const cur = input.max_iterations;
+	if (typeof cur === "number" && Number.isFinite(cur) && cur > 0) return null;
+	const cap = Math.max(1, Math.floor(defaultCap || 15));
+	return {
+		input: { ...input, max_iterations: cap },
+		additionalContext: `TernBot autoresearch guard set max_iterations=${cap} because it was omitted or non-positive.`,
+	};
+}
+
+function showCard(pi: ExtensionAPI, ctx: ExtensionCtx | null, content: string, level: "info" | "warning" = "info"): void {
+	if (typeof pi.sendMessage === "function") {
+		try {
+			pi.sendMessage(
+				{ customType: "ternbot", content, display: true, excludeFromContext: true, attribution: "agent" },
+				{ triggerTurn: false },
+			);
+			return;
+		} catch {
+			// fall back to notify
+		}
+	}
+	ctx?.ui?.notify?.(content, level);
+}
+
+function formatRosterMarkdown(): string {
+	const reg = loadRegistry();
+	const live = listLiveRuntimes();
+	const bots = Object.values(reg.bots);
+	if (bots.length === 0) {
+		return "No Bot Tabs yet. Run `/bot new scout scout` or `/bot new perf lab \"<goal>\"`.";
+	}
+	const rows = bots.map((b) => {
+		const rt = live[b.id];
+		const state = rt ? rt.state : "sleeping";
+		const extra = b.autoresearch ? ` · cap ${b.autoresearch.maxIterations} iters` : "";
+		return `| ${b.icon} **${b.name}** (\`@${b.id}\`) | ${b.preset}${extra} | ${state} | \`${b.cwd}\` |`;
+	});
+	return [
+		"| Bot | Preset | State | Workspace |",
+		"| --- | --- | --- | --- |",
+		...rows,
+	].join("\n");
+}
+
+function buildPersonaTail(role: "primary" | "bot", botId: string): string {
+	const reg = loadRegistry();
+	const live = listLiveRuntimes();
+	const bots = Object.values(reg.bots);
+	const rosterSummary =
+		bots.length === 0
+			? "none"
+			: bots.map((b) => `@${b.id}(${b.preset}:${live[b.id]?.state ?? "sleeping"})`).join(", ");
+
+	if (role === "primary") {
+		return [
+			"[TernBot Primary Thread]",
+			"You are the mobile-friendly Primary coordinator thread (like Carly + Grok Bot Primary).",
+			"Optimize for 6-inch mobile readability: BLUF on line 1, short bullets or compact tables, never dump raw stdout walls.",
+			"Use normal OMP subagents for one-off tasks; spawn or message a persistent Bot Tab (`bot_spawn`, `bot_message`) only for durable specialists or `/autoresearch` optimization loops.",
+			`Known Bot Tabs: ${rosterSummary}.`,
+		].join("\n");
+	}
+
+	const bot = reg.bots[botId];
+	if (!bot) {
+		return `[TernBot Specialist: ${botId}]\nKeep responses concise, structured, and mobile-friendly.`;
+	}
+
+	const lines = [
+		`[TernBot Specialist: ${bot.icon} ${bot.name} (@${bot.id}, preset=${bot.preset})]`,
+		bot.role,
+		"Keep replies concise and mobile-friendly: BLUF first, collapsible details, explicit Checked vs Not checked.",
+	];
+	if (bot.preset === "lab" && bot.autoresearch) {
+		if (!bot.autoresearch.goal) {
+			lines.push(
+				"No metric set yet. Do NOT start /autoresearch. First ask the user for the target metric, the benchmark command, and the direction (lower or higher is better).",
+			);
+		}
+		lines.push(
+			`Autoresearch contract: goal="${bot.autoresearch.goal || "(unset)"}", branch="${bot.autoresearch.branch}", max_iterations=${bot.autoresearch.maxIterations}, max_time=${bot.autoresearch.maxTimeSeconds}s, run_timeout=${bot.autoresearch.runTimeoutSeconds}s.`,
+			hostRule("autoresearchOffload", "NEVER run heavy builds or benchmarks on this machine; ./autoresearch.sh MUST offload heavy runs to the configured build host."),
+			"Stay on your assigned autoresearch/* branch; switching branches detaches the loop.",
+		);
+	}
+	return lines.join("\n");
+}
+
+async function spawnBotTab(
+	bot: TernBotRecord,
+	initialPrompt?: string,
+	attachments?: TernBotAttachment[],
+): Promise<{ ok: boolean; alreadyLive?: boolean; error?: string }> {
+	const existing = readRuntimeRecord(bot.id);
+	if (existing) {
+		return { ok: true, alreadyLive: true };
+	}
+	const args = ["bot", bot.id, "--session", bot.ternSession, "--cwd", bot.cwd];
+	if (attachments && attachments.length > 0) {
+		for (const att of attachments) {
+			if (att.kind === "image") args.push("--attach", att.path);
+		}
+	}
+	if (initialPrompt) args.push("--prompt", initialPrompt);
+	if (bot.autoresearch?.maxTimeSeconds) {
+		args.push("--max-time", String(bot.autoresearch.maxTimeSeconds));
+	}
+	try {
+		await execFileAsync(LAUNCHER_PATH, args, { timeout: 10000 });
+		return { ok: true };
+	} catch (err) {
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
+}
+
+async function dispatchToBot(
+	bot: TernBotRecord,
+	from: string,
+	text: string,
+	attachments?: TernBotAttachment[],
+): Promise<{ ok: boolean; woke: boolean; note: string }> {
+	const trimmed = text.trim();
+	const lower = trimmed.toLowerCase();
+	const list = attachments && attachments.length > 0 ? attachments : [];
+	const live = readRuntimeRecord(bot.id);
+
+	if (list.length === 0 && (lower === "stop" || lower === "stop now" || lower === "/stop")) {
+		if (!live) return { ok: true, woke: false, note: `${bot.icon} ${bot.name} is already sleeping.` };
+		const res = await sendBotIpc(bot.id, { type: "stop", from, reason: trimmed });
+		return {
+			ok: res.ok,
+			woke: false,
+			note: res.ok
+				? `Stopped ${bot.icon} **${bot.name}**${bot.preset === "lab" ? " (`/autoresearch off`)" : ""}.`
+				: `Failed to stop ${bot.name}: ${res.error}`,
+		};
+	}
+
+	if (list.length === 0 && (lower === "sleep" || lower === "/sleep")) {
+		if (!live) return { ok: true, woke: false, note: `${bot.icon} ${bot.name} is already sleeping.` };
+		const res = await sendBotIpc(bot.id, { type: "sleep", from });
+		return {
+			ok: res.ok,
+			woke: false,
+			note: res.ok
+				? `Put ${bot.icon} **${bot.name}** to sleep (session \`${bot.sessionId}\` preserved).`
+				: `Failed to sleep ${bot.name}: ${res.error}`,
+		};
+	}
+
+	if (!trimmed && list.length === 0) {
+		return { ok: false, woke: false, note: "Message text or at least one attachment is required." };
+	}
+
+	const attachNote =
+		list.length > 0
+			? ` + ${list.length} ${list.length === 1 ? "attachment" : "attachments"} (${list.map((a) => a.name).join(", ")})`
+			: "";
+
+	if (live) {
+		const res = await sendBotIpc(
+			bot.id,
+			{
+				type: "prompt",
+				from,
+				text: trimmed,
+				...(list.length > 0 ? { attachments: list } : {}),
+				deliverAs: "steer",
+			},
+			8000,
+		);
+		if (res.ok) {
+			return {
+				ok: true,
+				woke: false,
+				note: `Sent to ${bot.icon} **${bot.name}** (\`@${bot.id}\`): "${trimmed.slice(0, 120)}"${attachNote}`,
+			};
+		}
+	}
+
+	const wakePrompt = list.length > 0 ? buildPromptText(from, trimmed, list) : trimmed;
+	const spawned = await spawnBotTab(bot, wakePrompt, list);
+	if (!spawned.ok) {
+		return { ok: false, woke: false, note: `Failed to wake ${bot.name}: ${spawned.error}` };
+	}
+	return {
+		ok: true,
+		woke: true,
+		note: `Woke ${bot.icon} **${bot.name}** (\`@${bot.id}\`) in session **${bot.ternSession}** with your message${attachNote}.`,
+	};
+}
+
+function asString(v: unknown): string | undefined {
+	return typeof v === "string" ? v : undefined;
+}
+
+function asNumber(v: unknown): number | undefined {
+	return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+const TERN_BIN = process.env.TERN_BIN || join(homedir(), ".local", "bin", "tern");
+
+/**
+ * Dispatches `/autoresearch off` through real interactive command ingress via
+ * `tern run <TERN_PANE> "/autoresearch off"` (since `pi.sendUserMessage`
+ * bypasses slash-command expansion). If no Tern pane is attached (e.g. non-Tern
+ * host), returns false so the caller can fall back cleanly.
+ */
+export async function dispatchAutoresearchOffViaTern(ternPane: string | undefined): Promise<boolean> {
+	if (!ternPane) return false;
+	try {
+		await execFileAsync(TERN_BIN, ["run", ternPane, "/autoresearch off"], { timeout: 5000 });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+export default function ternbotExtension(pi: ExtensionAPI) {
+	const roleEnv = process.env.TERNBOT_ROLE;
+	let role: "primary" | "bot" | null =
+		roleEnv === "primary" || roleEnv === "bot" ? roleEnv : null;
+	let botId = normalizeBotId(process.env.TERNBOT_BOT_ID || (role === "primary" ? "primary" : ""));
+
+	let socketHandle: BotSocketHandle | null = null;
+	let currentState: TernBotRunState = "idle";
+	let activeCtx: ExtensionCtx | null = null;
+	let isMainSession = false;
+
+	const updateTitleAndRuntime = (ctx: ExtensionCtx | null, state: TernBotRunState) => {
+		currentState = state;
+		if (!role || !isMainSession) return;
+		const reg = loadRegistry(ctx?.cwd);
+		const bot = role === "bot" ? reg.bots[botId] : null;
+		const icon = role === "primary" ? "✨" : bot?.icon ?? "🤖";
+		const name = role === "primary" ? "Primary" : bot?.name ?? botId;
+		const suffix = state === "working" ? " · working" : state === "blocked" ? " · needs input" : "";
+		try {
+			ctx?.ui?.setTitle?.(`${icon} ${name}${suffix}`);
+		} catch {
+			// ignore non-TUI modes
+		}
+		if (socketHandle) {
+			writeRuntimeRecord({
+				botId: role === "primary" ? "primary" : botId,
+				role,
+				sessionId: ctx?.sessionManager?.getSessionId?.() || bot?.sessionId || reg.primary.sessionId,
+				pid: process.pid,
+				ternPane: process.env.TERN_PANE || undefined,
+				cwd: ctx?.cwd || process.cwd(),
+				socketPath: socketHandle.socketPath,
+				recordsReplies: true,
+				state,
+				updatedAt: new Date().toISOString(),
+			});
+		}
+	};
+
+	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {
+		if (req.type === "ping") {
+			return { ok: true, botId, state: currentState };
+		}
+		if (req.type === "status") {
+			const tools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
+			return {
+				ok: true,
+				botId,
+				state: currentState,
+				autoresearchActive: tools.includes("init_experiment"),
+				activeTools: tools,
+			};
+		}
+		if (req.type === "prompt") {
+			try {
+				const content = buildOmpUserMessageContent(req.from, req.text ?? "", req.attachments);
+				pi.sendUserMessage?.(content, {
+					deliverAs: req.deliverAs ?? "steer",
+					attribution: "agent",
+				});
+				return { ok: true, botId, state: currentState, delivered: true };
+			} catch (err) {
+				return { ok: false, error: err instanceof Error ? err.message : String(err) };
+			}
+		}
+		if (req.type === "stop") {
+			const reg = loadRegistry(activeCtx?.cwd);
+			const bot = role === "bot" ? reg.bots[botId] : null;
+			try {
+				activeCtx?.abort?.();
+				if (bot?.preset === "lab") {
+					// `pi.sendUserMessage` bypasses slash-command expansion; dispatch real
+					// `/autoresearch off` through Tern pane input so the built-in extension
+					// runs its full off handler (detaches tools + writes autoresearch-control).
+					const viaTern = await dispatchAutoresearchOffViaTern(process.env.TERN_PANE);
+					if (!viaTern) {
+						// Fallback for non-Tern / headless hosts: persist control entry so
+						// autoresearch stays off across resume and report the limitation.
+						pi.appendEntry?.("autoresearch-control", {
+							mode: "off",
+							goal: bot.autoresearch?.goal,
+						});
+						return {
+							ok: false,
+							botId,
+							state: "idle",
+							delivered: false,
+							error: "No TERN_PANE attached for live /autoresearch off command dispatch; aborted turn and wrote off control entry.",
+						};
+					}
+				}
+				return { ok: true, botId, state: "idle", delivered: true };
+			} catch (err) {
+				return { ok: false, error: err instanceof Error ? err.message : String(err) };
+			}
+		}
+		if (req.type === "sleep") {
+			try {
+				activeCtx?.abort?.();
+				socketHandle?.close();
+				socketHandle = null;
+				removeRuntimeRecord(botId);
+				setTimeout(() => process.exit(0), 150).unref?.();
+				return { ok: true, botId, state: "sleeping", delivered: true };
+			} catch (err) {
+				return { ok: false, error: err instanceof Error ? err.message : String(err) };
+			}
+		}
+		return { ok: false, error: "unknown request type" };
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		activeCtx = ctx;
+		isMainSession = ctx?.agent?.kind === "main" || ctx?.agent === undefined;
+		if (!role && isMainSession) {
+			const found = identityForSessionFile(loadRegistry(ctx?.cwd), ctx?.sessionManager?.getSessionFile?.());
+			const holder = found && readRuntimeRecord(found.botId);
+			// Another live tab already answers for this bot: stay a plain chat.
+			if (found && (!holder || holder.pid === process.pid)) ({ role, botId } = found);
+		}
+		if (!role || !isMainSession) return;
+
+		const reg = loadRegistry(ctx?.cwd);
+		const myId = role === "primary" ? "primary" : botId;
+		socketHandle = startBotSocketServer(myId, handleIpc);
+		updateTitleAndRuntime(ctx, "idle");
+
+		if (role === "bot") {
+			const bot = reg.bots[botId];
+			if (bot?.toolProfile && bot.toolProfile.length > 0 && typeof pi.setActiveTools === "function") {
+				try {
+					await pi.setActiveTools(bot.toolProfile);
+				} catch {
+					// ignore if tool list differs
+				}
+			}
+		}
+
+		if (typeof ctx?.ui?.addAutocompleteProvider === "function") {
+			try {
+				ctx.ui.addAutocompleteProvider((base) => ({
+					async getSuggestions(lines, cursorLine, cursorCol) {
+						const line = lines[cursorLine] ?? "";
+						const before = line.slice(0, cursorCol);
+						if (cursorLine === 0 && /^@[A-Za-z0-9_-]*$/.test(before)) {
+							const prefix = before.slice(1).toLowerCase();
+							const currentReg = loadRegistry(ctx?.cwd);
+							const items: AutocompleteItem[] = Object.values(currentReg.bots)
+								.filter((b) => b.id.startsWith(prefix) || b.name.toLowerCase().startsWith(prefix))
+								.map((b) => ({
+									value: `@${b.id} `,
+									label: `${b.icon} @${b.id}`,
+									description: `${b.preset} · ${b.name}`,
+								}));
+							if (items.length > 0) {
+								return { items, prefix: before };
+							}
+						}
+						return base?.getSuggestions ? base.getSuggestions(lines, cursorLine, cursorCol) : null;
+					},
+					applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+						if (prefix?.startsWith("@") && item?.value?.startsWith("@")) {
+							const line = lines[cursorLine] ?? "";
+							const nextLine = item.value + line.slice(cursorCol);
+							const nextLines = [...lines];
+							nextLines[cursorLine] = nextLine;
+							return { lines: nextLines, cursorLine, cursorCol: item.value.length };
+						}
+						return base?.applyCompletion
+							? base.applyCompletion(lines, cursorLine, cursorCol, item, prefix)
+							: null;
+					},
+				}));
+			} catch {
+				// autocomplete is optional
+			}
+		}
+	});
+
+	pi.on("before_agent_start", async (event) => {
+		if (!role || !isMainSession) return;
+		const tail = buildPersonaTail(role, botId);
+		const sp = event?.systemPrompt;
+		const base = Array.isArray(sp) ? sp : typeof sp === "string" ? [sp] : [];
+		return { systemPrompt: [...base, tail] };
+	});
+
+	pi.on("agent_start", async (_event, ctx) => {
+		updateTitleAndRuntime(ctx, "working");
+	});
+
+	pi.on("message_end", (event, ctx) => {
+		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		const text = publicReply(event.message);
+		if (!text) return;
+		const reg = loadRegistry(ctx?.cwd);
+		const bot = role === "bot" ? reg.bots[botId] : null;
+		if (role === "bot" && !bot) return;
+		const target = bot ?? reg.primary;
+		const sessionId = ctx.sessionManager?.getSessionId?.();
+		if (sessionId && sessionId !== target.sessionId) return;
+		appendFeedItem(target.sessionId, {
+			botId: bot?.id ?? "primary",
+			author: bot?.name ?? "Primary",
+			icon: bot?.icon ?? "✨",
+			side: "start",
+			text: text.slice(0, 4096),
+			ternSession: target.ternSession,
+		});
+	});
+
+	pi.on("agent_end", async (_event, ctx) => {
+		updateTitleAndRuntime(ctx, "idle");
+	});
+
+	pi.on("tool_approval_requested", async (_event, ctx) => {
+		updateTitleAndRuntime(ctx, "blocked");
+	});
+
+	pi.on("tool_approval_resolved", async (_event, ctx) => {
+		updateTitleAndRuntime(ctx, "working");
+	});
+
+	pi.on("tool_call", async (event, ctx) => {
+		if (role !== "bot" || !isMainSession) return;
+		const reg = loadRegistry(ctx?.cwd);
+		const bot = reg.bots[botId];
+		if (bot?.preset !== "lab") return;
+		const toolName = asString(event?.toolName) ?? "";
+		const rawInput = event?.input;
+		const inputObj =
+			rawInput && typeof rawInput === "object" && !Array.isArray(rawInput)
+				? (rawInput as Record<string, unknown>)
+				: undefined;
+		const patch = enforceAutoresearchCap(
+			toolName,
+			inputObj,
+			bot.autoresearch?.maxIterations ?? 15,
+		);
+		if (patch) return patch;
+	});
+
+	pi.on("input", async (event, ctx) => {
+		if (!role || !isMainSession) return;
+		const text = asString(event?.text) ?? "";
+		if (!text.startsWith("@")) return;
+		const reg = loadRegistry(ctx?.cwd);
+		const rawImages: Array<{ type?: string; data?: string; mimeType?: string }> = [];
+		if (event && typeof event === "object" && "images" in event && Array.isArray(event.images)) {
+			for (const entry of event.images) {
+				if (entry && typeof entry === "object") {
+					rawImages.push({
+						type: "type" in entry && typeof entry.type === "string" ? entry.type : undefined,
+						data: "data" in entry && typeof entry.data === "string" ? entry.data : undefined,
+						mimeType: "mimeType" in entry && typeof entry.mimeType === "string" ? entry.mimeType : undefined,
+					});
+				}
+			}
+		}
+		let parsed = parseBotMention(text, reg.bots);
+		if (!parsed && rawImages.length > 0) {
+			const match = /^@([a-zA-Z0-9_-]+)\s*$/.exec(text.trim());
+			if (match) {
+				const bot = resolveBotByToken(match[1], reg);
+				if (bot) parsed = { bot, message: "" };
+			}
+		}
+		if (!parsed) return;
+
+		let attachments: TernBotAttachment[] | undefined;
+		if (rawImages.length > 0) {
+			try {
+				attachments = saveInlineImages(rawImages);
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				showCard(pi, ctx, `Failed to attach pasted images: ${msg}`, "warning");
+				return { handled: true };
+			}
+		}
+		const result = await dispatchToBot(
+			parsed.bot,
+			role === "primary" ? "primary" : botId,
+			parsed.message,
+			attachments,
+		);
+		showCard(pi, ctx, result.note, result.ok ? "info" : "warning");
+		return { handled: true };
+	});
+
+	pi.on("session_shutdown", async () => {
+		if (!role || !isMainSession) return;
+		socketHandle?.close();
+		socketHandle = null;
+		removeRuntimeRecord(role === "primary" ? "primary" : botId);
+	});
+
+	pi.registerCommand?.("bot", {
+		description: "Manage TernBot tabs: /bot list | new <name> [preset] [goal] | wake <name> | sleep <name> | stop <name>",
+		handler: async (args, ctx) => {
+			const trimmed = (args || "").trim();
+			const [sub, ...rest] = trimmed.split(/\s+/);
+			const cmd = (sub || "list").toLowerCase();
+			const reg = loadRegistry(ctx?.cwd);
+
+			if (cmd === "list" || cmd === "ls") {
+				showCard(pi, ctx, formatRosterMarkdown());
+				return;
+			}
+
+			if (cmd === "new" || cmd === "spawn") {
+				const name = rest[0];
+				if (!name) {
+					showCard(pi, ctx, "Usage: `/bot new <name> [lab|ship|fleet|scout|custom] [goal...]`", "warning");
+					return;
+				}
+				const maybePreset = rest[1]?.toLowerCase() as TernBotPresetName | undefined;
+				const preset: TernBotPresetName =
+					maybePreset && maybePreset in PRESETS ? maybePreset : "custom";
+				const goal = (maybePreset && maybePreset in PRESETS ? rest.slice(2) : rest.slice(1)).join(" ").trim();
+				const { bot } = createOrUpdateBot({
+					name,
+					preset,
+					cwd: ctx?.cwd || process.cwd(),
+					ternSession: reg.primary.ternSession,
+					goal: goal || undefined,
+				});
+				const spawned = await spawnBotTab(bot);
+				if (!spawned.ok) {
+					showCard(pi, ctx, `Registered ${bot.icon} **${bot.name}** (\`@${bot.id}\`), but launch failed: ${spawned.error}`, "warning");
+					return;
+				}
+				showCard(
+					pi,
+					ctx,
+					`Spawned ${bot.icon} **${bot.name}** (\`@${bot.id}\`, preset \`${bot.preset}\`) in session **${bot.ternSession}**.`,
+				);
+				return;
+			}
+
+			const targetToken = rest[0];
+			if (!targetToken) {
+				showCard(pi, ctx, `Usage: \`/bot ${cmd} <bot-name>\``, "warning");
+				return;
+			}
+			const bot = resolveBotByToken(targetToken, reg);
+			if (!bot) {
+				showCard(pi, ctx, `Unknown bot \`${targetToken}\`. Run \`/bot list\`.`, "warning");
+				return;
+			}
+
+			if (cmd === "wake") {
+				const spawned = await spawnBotTab(bot);
+				showCard(
+					pi,
+					ctx,
+					spawned.ok
+						? `Woke ${bot.icon} **${bot.name}** (\`@${bot.id}\`).`
+						: `Failed to wake ${bot.name}: ${spawned.error}`,
+					spawned.ok ? "info" : "warning",
+				);
+				return;
+			}
+
+			if (cmd === "sleep" || cmd === "stop") {
+				const result = await dispatchToBot(bot, role === "primary" ? "primary" : botId, cmd);
+				showCard(pi, ctx, result.note, result.ok ? "info" : "warning");
+				return;
+			}
+
+			if (cmd === "send") {
+				const msg = rest.slice(1).join(" ").trim();
+				if (!msg) {
+					showCard(pi, ctx, "Usage: `/bot send <bot-name> <message>`", "warning");
+					return;
+				}
+				const result = await dispatchToBot(bot, role === "primary" ? "primary" : botId, msg);
+				showCard(pi, ctx, result.note, result.ok ? "info" : "warning");
+				return;
+			}
+
+			showCard(pi, ctx, `Unknown subcommand \`${cmd}\`. Try: \`list\`, \`new\`, \`wake\`, \`sleep\`, \`stop\`, \`send\`.`, "warning");
+		},
+	});
+
+	pi.registerCommand?.("hub", {
+		description: "Open or focus the TernBot Hub tab",
+		handler: async (_args, ctx) => {
+			try {
+				await execFileAsync("bun", [CLI_PATH, "open-hub"], { timeout: 6000 });
+				ctx?.ui?.notify?.("Opened TernBot Hub", "info");
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err);
+				ctx?.ui?.notify?.(`Failed to open TernBot Hub: ${msg}`, "warning");
+			}
+		},
+	});
+
+	const z = pi.zod;
+	if (role && z && typeof pi.registerTool === "function") {
+		pi.registerTool({
+			name: "bot_spawn",
+			label: "Spawn Bot Tab",
+			description: "Create or wake a persistent Tern Bot Tab (presets: lab, ship, fleet, scout, custom).",
+			parameters: z.object({
+				name: z.string().describe("Short bot name, e.g. scout or perf-lab"),
+				preset: z.enum(["lab", "ship", "fleet", "scout", "custom"]).optional(),
+				session: z.string().optional().describe("Target Tern session (e.g. peartube, TernBot); defaults to TernBot"),
+				cwd: z.string().optional().describe("Working directory; defaults to current cwd"),
+				goal: z.string().optional().describe("Required for lab: optimization goal"),
+				maxIterations: z.number().int().positive().optional().describe("Autoresearch iteration cap (default 15)"),
+			}),
+			async execute(_id, params, _signal, _onUpdate, ctx) {
+				const reg = loadRegistry(ctx?.cwd);
+				const presetRaw = asString(params.preset) as TernBotPresetName | undefined;
+				const { bot } = createOrUpdateBot({
+					name: asString(params.name) || "bot",
+					preset: presetRaw && presetRaw in PRESETS ? presetRaw : "custom",
+					cwd: asString(params.cwd) || ctx?.cwd || process.cwd(),
+					ternSession: asString(params.session) || reg.primary.ternSession,
+					goal: asString(params.goal),
+					maxIterations: asNumber(params.maxIterations),
+				});
+				const spawned = await spawnBotTab(bot);
+				const text = spawned.ok
+					? `Spawned ${bot.icon} ${bot.name} (@${bot.id}, preset=${bot.preset}, sessionId=${bot.sessionId}) in Tern session "${bot.ternSession}".`
+					: `Registered ${bot.name} (@${bot.id}) but failed to spawn tab: ${spawned.error}`;
+				return { content: [{ type: "text", text }], details: { bot, spawned } };
+			},
+		});
+
+		pi.registerTool({
+			name: "bot_message",
+			label: "Message Bot Tab",
+			description: "Send an async prompt (with optional file/image attachments), 'stop', or 'sleep' to a persistent Bot Tab (wakes it if sleeping).",
+			parameters: z.object({
+				bot: z.string().describe("Bot id or name"),
+				message: z.string().default("").describe("Prompt text (optional if attachments provided), or 'stop' / 'sleep'"),
+				attachments: z.array(z.string()).optional().describe("Optional local file or image paths to attach"),
+			}),
+			async execute(_id, params, _signal, _onUpdate, ctx) {
+				const reg = loadRegistry(ctx?.cwd);
+				const botToken = asString(params.bot) ?? "";
+				const bot = resolveBotByToken(botToken, reg);
+				if (!bot) {
+					return { content: [{ type: "text", text: `Unknown bot: ${botToken}` }], details: { ok: false } };
+				}
+				let attachments: TernBotAttachment[] | undefined;
+				if (Array.isArray(params.attachments) && params.attachments.length > 0) {
+					try {
+						const paths = params.attachments.filter((p): p is string => typeof p === "string");
+						attachments = resolveAttachments(paths, ctx?.cwd || bot.cwd);
+					} catch (err) {
+						const msg = err instanceof Error ? err.message : String(err);
+						return { content: [{ type: "text", text: `Invalid attachment: ${msg}` }], details: { ok: false, error: msg } };
+					}
+				}
+				const res = await dispatchToBot(
+					bot,
+					role === "primary" ? "primary" : botId,
+					asString(params.message) ?? "",
+					attachments,
+				);
+				return { content: [{ type: "text", text: res.note }], details: res };
+			},
+		});
+
+		pi.registerTool({
+			name: "bot_library_add",
+			label: "Save to Bot Library",
+			description: "Record an artifact (file path, URL, or note) in this bot's durable Library.",
+			parameters: z.object({
+				title: z.string().describe("Short artifact title"),
+				pathOrUrl: z.string().describe("File path or URL"),
+				kind: z.enum(["file", "url", "note"]).default("file"),
+			}),
+			async execute(_id, params) {
+				const targetId = role === "bot" ? botId : "primary";
+				const kindRaw = asString(params.kind);
+				const kind: "file" | "url" | "note" =
+					kindRaw === "url" || kindRaw === "note" ? kindRaw : "file";
+				const item = addLibraryItem(targetId, {
+					title: asString(params.title) ?? "Untitled",
+					pathOrUrl: asString(params.pathOrUrl) ?? "",
+					kind,
+				});
+				const text = item
+					? `Saved "${item.title}" (${item.pathOrUrl}) to @${targetId} Library.`
+					: `Could not find bot "${targetId}" in registry.`;
+				return { content: [{ type: "text", text }], details: { item } };
+			},
+		});
+	}
+}
