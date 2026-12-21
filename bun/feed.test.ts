@@ -123,6 +123,19 @@ test("a restored tab on a continued session counts as the open chat, not a sleep
 	expect(cli("snapshot", "primary").primary).toMatchObject({ state: "native", ternPane: "42" });
 });
 
+test("a restored tab counts as the open chat after more than 16 compactions", () => {
+	register(STARTED);
+	rmSync(join(tb, "runtime", "primary.json"));
+	let prev = STARTED;
+	for (let i = 0; i < 20; i++) {
+		const id = `01a2a000-0000-4000-8000-${String(i).padStart(12, "0")}`;
+		session(id, { continuationOf: prev });
+		prev = id;
+	}
+	panes(fileOf(prev));
+	expect(cli("snapshot", "primary").primary).toMatchObject({ state: "native", ternPane: "42" });
+});
+
 test("the harness writes a reply after compaction to the registered session's thread", () => {
 	register(STARTED);
 	session(LIVE, { continuationOf: STARTED });
