@@ -1884,14 +1884,11 @@ local hub: BlockDef<State> = {
 				loadRecentFiles(s, cx)
 				return
 			elseif name == "attach:open_pty_hub" and not s.busy then
-				local openArgs = { "open-hub" }
-				if s.targetSession and s.targetSession ~= "" then
-					table.insert(openArgs, s.targetSession)
-				end
+				local openArgs = { "open-hub", "--pane", string.format("%.0f", cx.pane) }
 				runAttachCli(s, openArgs, "Opening native TernBot Hub…", cx, function(parsed, err)
 					if parsed and parsed.ok then
 						closeSheet(s)
-						cx:toast("Opened native TernBot Hub tab (use + for Photos & Files)", "info")
+						cx:toast("info", "TernBot Hub", "Use + for Photos and Files.")
 					elseif err then
 						s.attachError = err
 					end
