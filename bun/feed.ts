@@ -1,6 +1,6 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { SESSIONS_DIR } from "./registry.ts";
+import { continuesSession, SESSIONS_DIR } from "./registry.ts";
 import type { TernBotFeedItem, TernBotRuntimeRecord } from "./types.ts";
 
 // One completed public message can precede more tool calls in the same run.
@@ -35,8 +35,29 @@ export function matchesBotSession(file: string, expected: Pick<TernBotRuntimeRec
 		basename(file).endsWith(`_${expected.sessionId}.jsonl`) && dirname(file) === join(SESSIONS_DIR, botId);
 }
 
+// Tern reports the session file a pane started with. After compaction the bot writes a
+// newer file that continues it; return that file only when it is the bot's live session
+// and continues the pane's own, looking in the bot's folder and nowhere else.
+export function liveSessionFile(
+	paneFile: string, runtime: Pick<TernBotRuntimeRecord, "botId" | "sessionId">, botId: string,
+): string | undefined {
+	if (matchesBotSession(paneFile, runtime, botId)) return paneFile;
+	const dir = dirname(paneFile);
+	const paneSession = /_([0-9a-f-]{36})\.jsonl$/.exec(basename(paneFile))?.[1];
+	if (!paneSession || runtime.botId !== botId || dir !== join(SESSIONS_DIR, botId)) return undefined;
+	let names: string[];
+	try {
+		names = readdirSync(dir);
+	} catch {
+		return undefined;
+	}
+	const name = names.find((n) => n.endsWith(`_${runtime.sessionId}.jsonl`));
+	const file = name && join(dir, name);
+	return file && matchesBotSession(file, runtime, botId) && continuesSession(file, paneSession) ? file : undefined;
+}
+
 // A bot already running at install time has not loaded the message_end hook.
-// Only inspect its exact pane-reported session, never enumerate a session store.
+// Only inspect its live session file (see liveSessionFile), never enumerate a session store.
 export function activeReplies(
 	file: string, runtime: TernBotRuntimeRecord, target: Pick<TernBotFeedItem, "botId" | "author" | "icon" | "ternSession">,
 ): TernBotFeedItem[] {

@@ -10,7 +10,7 @@ import {
 	pickHostFiles,
 	resolveAttachments,
 } from "./attachments.ts";
-import { activeReplies, matchesBotSession } from "./feed.ts";
+import { activeReplies, liveSessionFile, matchesBotSession } from "./feed.ts";
 import { sendBotIpc } from "./ipc.ts";
 import {
 	appendFeedItem,
@@ -202,7 +202,7 @@ if (cmd === "open-chat") {
 		const windowArgs = window === undefined ? [] : ["--window", window];
 		const { panes } = inspectTern(windowArgs);
 		const allowed = runtime
-			? runtime.ternPane === pane && panes.some(p => String(p.pane) === pane && !p.hibernated && matchesBotSession(p.omp_session_file, runtime, id))
+			? runtime.ternPane === pane && panes.some(p => String(p.pane) === pane && !p.hibernated && liveSessionFile(p.omp_session_file, runtime, id) !== undefined)
 			: target && savedChat(panes, id, target.sessionId)?.ternPane === pane;
 		if (target && allowed) {
 			try {
@@ -269,7 +269,8 @@ if (cmd === "snapshot" || cmd === "roster") {
 	// replies while that exact pane is connected, never copy them into its history.
 	let current: TernBotFeedItem[] | undefined;
 	if (runtime?.ternPane && selectedSession && (!runtime.recordsReplies || runtime.sessionId !== selectedSession.sessionId)) {
-		const file = view.panes.find(p => !p.hibernated && String(p.pane) === runtime.ternPane)?.omp_session_file;
+		const paneFile = view.panes.find(p => !p.hibernated && String(p.pane) === runtime.ternPane)?.omp_session_file;
+		const file = paneFile && liveSessionFile(paneFile, runtime, selected);
 		if (file) {
 			const replies = activeReplies(file, runtime, {
 				botId: selected,
