@@ -42,7 +42,7 @@ const SHEET_ACTIONS = {
 const MAX_PREVIEW_BYTES = 4 * 1024 * 1024;
 const MAX_UNDO_STEPS = 40;
 
-const GROUP_HEADS = ["Needs you", "Working", "Ready", "In OMP", "Sleeping", "Other"] as const;
+const GROUP_HEADS = ["Needs you", "Working", "Ready", "Not connected", "Sleeping", "Other"] as const;
 const PRIORITY: Record<string, number> = {
 	blocked: 1,
 	working: 2,
@@ -54,7 +54,7 @@ const STATUS: Record<string, string> = {
 	blocked: "Needs you",
 	working: "Working",
 	idle: "Ready",
-	native: "In OMP",
+	native: "Not connected",
 	sleeping: "Sleeping",
 	offline: "Offline",
 	connecting: "Connecting…",
@@ -736,8 +736,43 @@ class TernBotHubApp {
 		if (this.unmounted) return;
 		clearTimeout(this.pollTimer);
 		this.pollTimer = setTimeout(() => {
-			void this.refreshSnapshot(false).finally(() => this.schedulePoll());
+			void this.refreshSnapshot(false)
+				.then(() => this.retryReconnects())
+				.finally(() => this.schedulePoll());
 		}, 3000);
+	}
+
+	/** Bots waiting for their restored tab to go quiet before a reconnect. */
+	private reconnectPending = new Set<string>();
+	private reconnectInFlight = false;
+
+	private async reconnect(id: string): Promise<void> {
+		if (this.reconnectInFlight) return;
+		this.reconnectInFlight = true;
+		this.reconnectPending.add(id);
+		this.render();
+		const res = await execCli(["reconnect", id], 30000);
+		this.reconnectInFlight = false;
+		if (this.unmounted) return;
+		if (!res.ok && res.parsed?.waiting === true) {
+			this.render();
+			return;
+		}
+		this.reconnectPending.delete(id);
+		if (!res.ok) this.s.lastError = res.error ?? "Reconnect failed";
+		this.render();
+		await this.refreshSnapshot(true);
+	}
+
+	private async retryReconnects(): Promise<void> {
+		for (const id of this.reconnectPending) {
+			const bot = findBot(this.s.bots, id);
+			if (!bot || bot.state !== "native") {
+				this.reconnectPending.delete(id);
+				continue;
+			}
+			await this.reconnect(id);
+		}
 	}
 
 	private currentDraft(): Draft {
@@ -1519,6 +1554,11 @@ class TernBotHubApp {
 			void this.runAction(["wake", id], `Waking @${id}…`);
 			return;
 		}
+		if (act.startsWith("reconnect:")) {
+			this.closeSheet();
+			void this.reconnect(act.slice(10));
+			return;
+		}
 		if (act.startsWith("stop:")) {
 			const id = act.slice(5);
 			this.closeSheet();
@@ -1586,6 +1626,7 @@ class TernBotHubApp {
 		const chat = this.chatAction(id, state, pane);
 		if (chat) menu.push({ id: chat, label: "Open in OMP tab" });
 		if (state === "sleeping") menu.push({ id: `wake:${id}`, label: "Wake" });
+		if (state === "native") menu.push({ id: `reconnect:${id}`, label: "Reconnect" });
 		menu.push({ id: "copy", hidden: true });
 		const selected = this.s.selected === id;
 		const draft = this.s.drafts[id];
@@ -1872,8 +1913,8 @@ class TernBotHubApp {
 				title = this.s.snapshotError ? "Messages unavailable" : "Loading messages…";
 				text = name;
 			} else if (state === "native") {
-				title = "Continue in OMP";
-				text = "Quick replies are offline. Use the existing tab in Tern.";
+				title = "Not connected";
+				text = "This tab started before TernBot was connected. Reconnect it to message it here.";
 			} else if (state === "sleeping") {
 				title = "This bot is asleep";
 				text = "Send a message to wake it.";
@@ -1941,7 +1982,19 @@ class TernBotHubApp {
 		} else if (this.s.lastError) {
 			dock.push(uiText([span(this.s.lastError, "error")], { key: "err-note" }));
 		} else if (state === "native") {
-			dock.push(uiText([span("Draft only · Reply in the OMP tab", "muted")], { key: "native-note" }));
+			const waiting = this.reconnectPending.has(this.s.selected);
+			dock.push(
+				uiEl("div", { key: "native-note", class: "tb-native" }, [
+					uiText([span(waiting
+						? "Reconnecting when this tab goes quiet…"
+						: "This tab started before TernBot was connected.", "muted")]),
+					...(waiting ? [] : [uiButton("Reconnect", {
+						key: "native-reconnect",
+						title: "Restart this bot on the same chat once its tab is quiet",
+						actions: { click: `reconnect:${this.s.selected}` },
+					})]),
+				]),
+			);
 		} else if (idle && this.tsp.rows >= 22 && connected) {
 			const group = STARTERS[state] ? state : STARTERS[preset] ? preset : "custom";
 			dock.push(

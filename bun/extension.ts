@@ -515,8 +515,10 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		if (!role && isMainSession) {
 			const found = identityForSessionFile(loadRegistry(ctx?.cwd), ctx?.sessionManager?.getSessionFile?.());
 			const holder = found && readRuntimeRecord(found.botId);
-			// Another live tab already answers for this bot: stay a plain chat.
-			if (found && (!holder || holder.pid === process.pid)) ({ role, botId } = found);
+			// Another live tab already answers for this bot: stay a plain chat. After a reboot a
+			// stale record's pid can belong to another process, so only a socket that answers counts.
+			const held = holder && holder.pid !== process.pid && (await sendBotIpc(found.botId, { type: "ping" }, 1500)).ok;
+			if (found && !held) ({ role, botId } = found);
 		}
 		if (!role || !isMainSession) return;
 
