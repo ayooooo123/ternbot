@@ -348,29 +348,35 @@ function sessionHeader(file: string): { id?: string; continuationOf?: string } |
 	}
 }
 
+// Compaction starts a new file whose header continues the old session. True when
+// `file` is session `id` or continues it through files in the same folder.
+export function continuesSession(file: string, id: string): boolean {
+	const dir = dirname(file);
+	let names: string[] | null = null;
+	for (let path: string | undefined = file, hops = 0; path && hops < 16; hops++) {
+		const head = sessionHeader(path);
+		if (head?.id === id) return true;
+		const prev = head?.continuationOf;
+		if (!prev || !/^[0-9a-f-]{36}$/.test(prev)) return false;
+		names ??= readdirSync(dir);
+		const name = names.find((n) => n.endsWith(`_${prev}.jsonl`));
+		path = name ? join(dir, name) : undefined;
+	}
+	return false;
+}
+
 // Tern restores a tab with its command line but not its environment, so a
 // restored bot knows itself only by its session: a file in the bot's folder
-// that is its registered session or continues it (compaction starts a new file).
+// that is its registered session or continues it.
 export function identityForSessionFile(
 	reg: TernBotRegistryFile,
 	file: string | undefined,
 ): { role: "primary" | "bot"; botId: string } | null {
 	if (!file || dirname(dirname(file)) !== SESSIONS_DIR) return null;
-	const dir = dirname(file);
-	const botId = basename(dir);
+	const botId = basename(dirname(file));
 	const registered = botId === "primary" ? reg.primary.sessionId : reg.bots[botId]?.sessionId;
-	if (!registered) return null;
-	let names: string[] | null = null;
-	for (let path: string | undefined = file, hops = 0; path && hops < 16; hops++) {
-		const head = sessionHeader(path);
-		if (head?.id === registered) return { role: botId === "primary" ? "primary" : "bot", botId };
-		const prev = head?.continuationOf;
-		if (!prev || !/^[0-9a-f-]{36}$/.test(prev)) return null;
-		names ??= readdirSync(dir);
-		const name = names.find((n) => n.endsWith(`_${prev}.jsonl`));
-		path = name ? join(dir, name) : undefined;
-	}
-	return null;
+	if (!registered || !continuesSession(file, registered)) return null;
+	return { role: botId === "primary" ? "primary" : "bot", botId };
 }
 
 export function resolveBotByToken(token: string, reg: TernBotRegistryFile): TernBotRecord | null {
