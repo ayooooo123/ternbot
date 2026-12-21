@@ -1266,23 +1266,31 @@ end
 local function attachSheet(s: State, cx: BlockCx): Node
 	local draft = s.drafts[s.selected]
 	local body: { Node } = {}
+	local quickButtons: { Node } = {
+		ui.button("Open Native Hub (Phone +)", {
+			key = "attach-native-hub",
+			icon = "sparkles",
+			variant = "primary",
+			title = "Open the PTY TernBot Hub tab with Tern's native iOS/Android Photo Library, Camera, and Files + picker",
+			disabled = s.busy,
+			actions = { click = "attach:open_pty_hub" },
+		}),
+	}
 	if tern.runtime.os == "macos" then
-		table.insert(body, ui.node("row", { key = "attach-quick", gap = "sm", wrap = true }, {
-			ui.button("Choose files…", {
-				key = "attach-pick",
-				icon = "folder",
-				variant = "primary",
-				disabled = s.busy,
-				actions = { click = "attach:pick" },
-			}),
-			ui.button("Paste Mac clipboard", {
-				key = "attach-clip",
-				icon = "clipboard",
-				disabled = s.busy,
-				actions = { click = "attach:clipboard" },
-			}),
+		table.insert(quickButtons, ui.button("Choose Mac files…", {
+			key = "attach-pick",
+			icon = "folder",
+			disabled = s.busy,
+			actions = { click = "attach:pick" },
+		}))
+		table.insert(quickButtons, ui.button("Paste Mac clipboard", {
+			key = "attach-clip",
+			icon = "clipboard",
+			disabled = s.busy,
+			actions = { click = "attach:clipboard" },
 		}))
 	end
+	table.insert(body, ui.node("row", { key = "attach-quick", gap = "sm", wrap = true }, quickButtons))
 
 	table.insert(body, ui.node("field", { key = "attach-path-field", label = "Attach by path" }, {
 		ui.node("row", { key = "attach-path-row", gap = "xs", align = "center" }, {
@@ -1874,6 +1882,20 @@ local hub: BlockDef<State> = {
 				s.focusedField = "attach_path"
 				cx:render()
 				loadRecentFiles(s, cx)
+				return
+			elseif name == "attach:open_pty_hub" and not s.busy then
+				local openArgs = { "open-hub" }
+				if s.targetSession and s.targetSession ~= "" then
+					table.insert(openArgs, s.targetSession)
+				end
+				runAttachCli(s, openArgs, "Opening native TernBot Hub…", cx, function(parsed, err)
+					if parsed and parsed.ok then
+						closeSheet(s)
+						cx:toast("Opened native TernBot Hub tab (use + for Photos & Files)", "info")
+					elseif err then
+						s.attachError = err
+					end
+				end, 10000)
 				return
 			elseif name == "attach:pick" and not s.busy then
 				local recipient = s.selected
