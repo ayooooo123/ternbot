@@ -742,6 +742,21 @@ local function runAttachCli(
 	end)
 end
 
+-- Hands this block to the PTY Hub in its own session, where Tern's native + picker and OSC 5522 paste
+-- work on every client, and closes it. On failure the block stays as the fallback Hub and says why.
+local function handOffToPtyHub(s: State, cx: BlockCx)
+	local argv = { "open-hub", "--pane", string.format("%.0f", cx.pane) }
+	runAttachCli(s, argv, "Opening TernBot Hub…", cx, function(parsed, err)
+		if parsed then
+			cx:exit(0)
+		elseif s.activeSheet == "attach" then
+			s.attachError = err
+		else
+			s.lastError = err
+		end
+	end, 10000)
+end
+
 local function loadRecentFiles(s: State, cx: BlockCx)
 	if s.unmounted then
 		return
@@ -1884,15 +1899,7 @@ local hub: BlockDef<State> = {
 				loadRecentFiles(s, cx)
 				return
 			elseif name == "attach:open_pty_hub" and not s.busy then
-				local openArgs = { "open-hub", "--pane", string.format("%.0f", cx.pane) }
-				runAttachCli(s, openArgs, "Opening native TernBot Hub…", cx, function(parsed, err)
-					if parsed and parsed.ok then
-						closeSheet(s)
-						cx:toast("info", "TernBot Hub", "Use + for Photos and Files.")
-					elseif err then
-						s.attachError = err
-					end
-				end, 10000)
+				handOffToPtyHub(s, cx)
 				return
 			elseif name == "attach:pick" and not s.busy then
 				local recipient = s.selected
@@ -2239,12 +2246,24 @@ local hub: BlockDef<State> = {
 	end,
 }
 
+-- A fresh Hub (a phone's Blocks menu, or a window that could not launch the PTY Hub) hands off at once.
+-- A restored one stays, so a plugin reload or daemon restart never opens tabs or moves focus.
+local startHub = hub.init
+hub.init = function(cx, args, saved)
+	local s = startHub(cx, args, saved)
+	if not saved then
+		tern.timer(0, function()
+			handOffToPtyHub(s, cx)
+		end)
+	end
+	return s
+end
 tern.block.define("hub", hub)
 
 -- Remote clients get manifest blocks from the host, not its window commands.
 local bots: BlockDef<State> = table.clone(hub)
 bots.init = function(cx, args, saved)
-	local s = hub.init(cx, args, saved)
+	local s = startHub(cx, args, saved)
 	s.botsTab = true
 	if cx.cols < WIDE_COLS and (not saved or saved.browsing) then
 		s.activeSheet = "team"
