@@ -1312,6 +1312,17 @@ class TernBotHubApp {
 			return;
 		}
 
+		if (kind === "activate" && source.endsWith("quick-starters")) {
+			if (this.s.busy || this.s.activeSheet !== null) return;
+			const [group, idxStr] = String(ev.item ?? "").split(":");
+			const starter = group ? STARTERS[group]?.[Number.parseInt(idxStr ?? "", 10)] : undefined;
+			if (starter) {
+				setDraft(this.currentDraft(), starter.text, starter.text.length);
+				this.render();
+			}
+			return;
+		}
+
 		if (kind !== "action") return;
 		const act = String(ev.act ?? "");
 
@@ -1459,16 +1470,6 @@ class TernBotHubApp {
 			if (this.s.activeSheet === "team") this.closeSheet();
 			this.render();
 			void this.refreshSnapshot(true);
-			return;
-		}
-		if (act.startsWith("draft:") && !this.s.busy) {
-			const [, group, idxStr] = act.split(":");
-			const starter = group ? STARTERS[group]?.[Number.parseInt(idxStr ?? "", 10)] : undefined;
-			if (starter) {
-				const d = this.currentDraft();
-				setDraft(d, starter.text, starter.text.length);
-				this.render();
-			}
 			return;
 		}
 		if (this.s.busy) return;
@@ -1921,14 +1922,17 @@ class TernBotHubApp {
 			dock.push(uiText([span("Draft only · Reply in the OMP tab", "muted")], { key: "native-note" }));
 		} else if (idle && this.tsp.rows >= 22 && connected) {
 			const group = STARTERS[state] ? state : STARTERS[preset] ? preset : "custom";
-			const shortcuts = (STARTERS[group] ?? []).map((st, idx) =>
-				uiButton(st.label, {
-					key: `starter-${idx + 1}`,
-					title: st.text,
-					actions: { click: `draft:${group}:${idx}` },
+			dock.push(
+				uiNode("suggestions", {
+					key: `${recipientKey}quick-starters`,
+					variant: "chips",
+					items: (STARTERS[group] ?? []).map((st, idx) => ({
+						id: `${group}:${idx}`,
+						text: st.label,
+						detail: st.text,
+					})),
 				}),
 			);
-			dock.push(uiRow(shortcuts, { key: `${recipientKey}quick-starters`, role: "tb-starters", gap: "sm" }));
 		}
 
 		if (hasAttachments) {
