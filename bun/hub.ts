@@ -1,0 +1,2365 @@
+#!/usr/bin/env bun
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+	formatByteSize,
+	listRecentAttachableFiles,
+	MAX_ATTACHMENTS_PER_MESSAGE,
+	resolveAttachments,
+	saveAttachmentBuffer,
+	type RecentAttachableItem,
+} from "./attachments.ts";
+import { TERNBOT_DIR } from "./registry.ts";
+import {
+	adjacentUtf16Cursor,
+	assignTreeIds,
+	TspSession,
+	type SurfaceRegions,
+	type TspKeyEvent,
+	type TspPastePayload,
+	type TspTreeNode,
+	utf16Splice,
+} from "./tsp.ts";
+import type { TernBotAttachment } from "./types.ts";
+
+const HOME = homedir();
+const CLI_PATH = join(import.meta.dir, "cli.ts");
+const STATE_PATH = join(TERNBOT_DIR, "runtime", "hub-state.json");
+const WIDE_COLS = 90;
+// Tern's phone hold listener covers only the `main` region, so a long press in a
+// sheet (`layer`) fell through to Tern's pane menu (Kill, Restart…). A sheet's own
+// `menu` takes the press first.
+const SHEET_ACTIONS = {
+	outside: "sheet:close",
+	menu: [
+		{ id: "sheet:close", label: "Close" },
+		{ id: "copy", hidden: true },
+	],
+};
+const MAX_PREVIEW_BYTES = 4 * 1024 * 1024;
+const MAX_UNDO_STEPS = 40;
+
+const GROUP_HEADS = ["Needs you", "Working", "Ready", "In OMP", "Sleeping", "Other"] as const;
+const PRIORITY: Record<string, number> = {
+	blocked: 1,
+	working: 2,
+	idle: 3,
+	native: 4,
+	sleeping: 5,
+};
+const STATUS: Record<string, string> = {
+	blocked: "Needs you",
+	working: "Working",
+	idle: "Ready",
+	native: "In OMP",
+	sleeping: "Sleeping",
+	offline: "Offline",
+	connecting: "Connecting…",
+};
+const SYMBOL: Record<string, string> = {
+	primary: "sparkle",
+	scout: "compass",
+	ship: "rocket",
+	lab: "activity",
+	fleet: "layers",
+};
+
+interface Starter {
+	label: string;
+	text: string;
+}
+
+const STARTERS: Record<string, Starter[]> = {
+	primary: [
+		{
+			label: "Today",
+			text: "Plan today using only tasks and deadlines I’ve shared in this chat. Pick up to three priorities, the first step and any follow-ups due. Ask about missing details. Don’t open other apps or take action.",
+		},
+		{ label: "Brief me", text: "Give me a three-line status update." },
+		{
+			label: "Follow up",
+			text: "From this chat, list what I owe people and what I’m waiting on. Draft a short follow-up for the most time-sensitive item. Don’t contact anyone.",
+		},
+	],
+	blocked: [
+		{ label: "What’s blocked?", text: "Summarize the blocker in two lines." },
+		{ label: "Options", text: "What are my options and which do you recommend?" },
+	],
+	working: [
+		{ label: "Progress", text: "How is the task going?" },
+		{ label: "Wrap up", text: "Finish the current step and summarize the result." },
+	],
+	lab: [
+		{ label: "Next run", text: "Run the next iteration." },
+		{ label: "Best result", text: "Show the best result so far." },
+	],
+	ship: [
+		{ label: "Changes", text: "Summarize the changes you made." },
+		{ label: "Verify", text: "Run the checks for your changes." },
+	],
+	scout: [
+		{ label: "Findings", text: "Summarize the findings with file and line references." },
+		{ label: "Next step", text: "What should we check next?" },
+	],
+	fleet: [
+		{ label: "Health check", text: "Check the health of the fleet." },
+		{ label: "CI status", text: "Which CI checks need attention?" },
+	],
+	custom: [
+		{ label: "Status", text: "What is the current status?" },
+		{ label: "Next step", text: "Propose the next step." },
+	],
+};
+
+const PRESET_OPTIONS = [
+	{ value: "scout", label: "Scout", detail: "Investigate" },
+	{ value: "ship", label: "Ship", detail: "Implement" },
+	{ value: "lab", label: "Lab", detail: "Experiment" },
+	{ value: "fleet", label: "Fleet", detail: "Operations" },
+	{ value: "custom", label: "Custom", detail: "Your instructions" },
+];
+
+interface BotInfo {
+	id: string;
+	name: string;
+	icon: string;
+	color: string;
+	preset: string;
+	role: string;
+	cwd: string;
+	ternSession: string;
+	ternPane?: string;
+	browserProfile?: string;
+	state: string;
+	library?: Array<{ title: string; pathOrUrl: string }>;
+}
+
+interface PrimaryInfo {
+	sessionId: string;
+	cwd: string;
+	ternSession: string;
+	state: string;
+	ternPane?: string;
+}
+
+interface FeedItem {
+	id: string;
+	botId: string;
+	author: string;
+	side: "start" | "end";
+	text: string;
+	attachments?: TernBotAttachment[];
+	createdAt: string;
+}
+
+interface Suggestion {
+	key: string;
+	repo: string;
+	cwd: string;
+	name: string;
+	preset: string;
+	reason: string;
+}
+
+interface UndoEntry {
+	text: string;
+	cursor: number;
+}
+
+interface Draft {
+	text: string;
+	cursor: number;
+	revision: number;
+	attachments: TernBotAttachment[];
+	undo: UndoEntry[];
+}
+
+interface HubState {
+	primary: PrimaryInfo | null;
+	bots: BotInfo[];
+	sessions: string[];
+	feed: FeedItem[];
+	feedFor: string | null;
+	suggestions: Suggestion[];
+	lastSnapshotRaw: string;
+	snapshotError: string | null;
+	targetSession: string;
+	selected: string;
+	selectionVersion: number;
+	activeSheet: null | "spawn" | "inspect" | "team" | "attach";
+	confirmDelete: string | null;
+	openMenu: string | null;
+	drafts: Record<string, Draft>;
+	focusedField: "draft" | "attach_path" | "name" | "task" | "role";
+	form: Record<"name" | "task" | "role", Draft>;
+	attachInput: Draft;
+	attachError: string | null;
+	recentFiles: RecentAttachableItem[];
+	recentLoading: boolean;
+	newPreset: string;
+	project: Suggestion | null;
+	busy: boolean;
+	notice: string | null;
+	lastError: string | null;
+	blobCache: Map<string, string>;
+}
+
+const HUB_EXTRA_CSS = `
+[data-role="tb-bar"] {
+  min-height: 28px;
+  padding: 0 2px;
+}
+[data-role="tb-bar"] .sf-attach {
+	width: 30px;
+	height: 30px;
+	border-radius: 15px;
+}
+/* Touch clients get Tern's own + (.sf-attach) ahead of ours: keep one. */
+.sf-attach ~ [data-role="tb-desktop-attach"] {
+	display: none;
+}
+.tb-bar-hint {
+  font-size: 11px;
+  color: var(--t3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+`;
+
+// ── Node builder helpers matching tern.ui JSON shapes ─────────────────────
+
+function span(t: string, s = ""): { t: string; s?: string } {
+	return s ? { t, s } : { t };
+}
+
+function uiNode(k: string, p?: Record<string, unknown>, c?: TspTreeNode[]): TspTreeNode {
+	const key = typeof p?.key === "string" ? p.key : undefined;
+	const props: Record<string, unknown> = {};
+	if (p) {
+		for (const [pk, pv] of Object.entries(p)) {
+			if (pk !== "key" && pv !== undefined && pv !== null) {
+				props[pk] = pv;
+			}
+		}
+	}
+	return {
+		key,
+		k,
+		p: Object.keys(props).length > 0 ? props : undefined,
+		c: c && c.length > 0 ? c : undefined,
+	};
+}
+
+function uiCol(c: TspTreeNode[], p?: Record<string, unknown>): TspTreeNode {
+	return uiNode("col", { gap: "sm", ...p }, c);
+}
+
+function uiRow(c: TspTreeNode[], p?: Record<string, unknown>): TspTreeNode {
+	return uiNode("row", { gap: "sm", ...p }, c);
+}
+
+function uiEl(tag: string, p?: Record<string, unknown>, c?: TspTreeNode[]): TspTreeNode {
+	return uiNode("el", { tag, ...p }, c);
+}
+
+function uiButton(text: string, p?: Record<string, unknown>): TspTreeNode {
+	return uiNode("button", { text, ...p });
+}
+
+function uiText(spans: Array<{ t: string; s?: string }> | string, p?: Record<string, unknown>): TspTreeNode {
+	const list = typeof spans === "string" ? [span(spans)] : spans;
+	return uiNode("text", { spans: list, ...p });
+}
+
+function uiMd(text: string): TspTreeNode {
+	return uiNode("md", { text, run: false });
+}
+
+function uiKv(items: Array<[string, string]>): TspTreeNode {
+	return uiNode("kv", {
+		items: items.map(([k, v]) => ({ k: [span(k)], v: [span(v)] })),
+	});
+}
+
+// ── State & path helpers ──────────────────────────────────────────────────
+
+function newEmptyDraft(): Draft {
+	return { text: "", cursor: 0, revision: 0, attachments: [], undo: [] };
+}
+
+function newForm(): Record<"name" | "task" | "role", Draft> {
+	return {
+		name: newEmptyDraft(),
+		task: newEmptyDraft(),
+		role: newEmptyDraft(),
+	};
+}
+
+function loadSavedState(): { selected?: string; targetSession?: string } {
+	try {
+		if (!existsSync(STATE_PATH)) return {};
+		const raw = JSON.parse(readFileSync(STATE_PATH, "utf8")) as Record<string, unknown>;
+		return {
+			selected: typeof raw.selected === "string" ? raw.selected : undefined,
+			targetSession: typeof raw.targetSession === "string" ? raw.targetSession : undefined,
+		};
+	} catch {
+		return {};
+	}
+}
+
+function saveState(s: HubState): void {
+	try {
+		mkdirSync(dirname(STATE_PATH), { recursive: true, mode: 0o700 });
+		const tmp = `${STATE_PATH}.${process.pid}.tmp`;
+		writeFileSync(
+			tmp,
+			JSON.stringify({ selected: s.selected, targetSession: s.targetSession }),
+			{ mode: 0o600 },
+		);
+		renameSync(tmp, STATE_PATH);
+	} catch {
+		// Non-fatal state persistence error
+	}
+}
+
+function findBot(bots: BotInfo[], id: string): BotInfo | undefined {
+	return bots.find((b) => b.id === id);
+}
+
+function sortByUrgency(a: BotInfo, b: BotInfo): number {
+	const pa = PRIORITY[a.state] ?? GROUP_HEADS.length;
+	const pb = PRIORITY[b.state] ?? GROUP_HEADS.length;
+	return pa === pb ? a.id.localeCompare(b.id) : pa - pb;
+}
+
+function nextUniqueName(bots: BotInfo[], base: string): string {
+	const taken = new Set<string>(["primary", ...bots.map((b) => b.id.toLowerCase())]);
+	if (!taken.has(base.toLowerCase())) return base;
+	for (let i = 2; i < 100; i++) {
+		const cand = `${base}-${i}`;
+		if (!taken.has(cand.toLowerCase())) return cand;
+	}
+	return `${base}-new`;
+}
+
+function attachmentKey(att: TernBotAttachment): string {
+	return createHash("sha256").update(att.path).digest("hex").slice(0, 12);
+}
+
+function formatShortTime(iso?: string): string {
+	if (!iso || iso.length < 16) return "";
+	return iso.slice(11, 16);
+}
+
+function targetCwd(s: HubState): string {
+	const bot = s.selected !== "primary" ? findBot(s.bots, s.selected) : undefined;
+	if (bot?.cwd) return bot.cwd;
+	if (s.primary?.cwd) return s.primary.cwd;
+	return HOME;
+}
+
+function splitShellTokens(raw: string): string[] {
+	const tokens: string[] = [];
+	let i = 0;
+	const n = raw.length;
+	while (i < n) {
+		while (i < n && /\s/.test(raw[i]!)) i++;
+		if (i >= n) break;
+		const parts: string[] = [];
+		const q = raw[i];
+		if (q === '"' || q === "'") {
+			i++;
+			while (i < n) {
+				const ch = raw[i]!;
+				if (ch === "\\" && q === '"' && i + 1 < n) {
+					parts.push(raw[i + 1]!);
+					i += 2;
+				} else if (ch === q) {
+					i++;
+					break;
+				} else {
+					parts.push(ch);
+					i++;
+				}
+			}
+		} else {
+			while (i < n) {
+				const ch = raw[i]!;
+				if (/\s/.test(ch)) break;
+				if (ch === "\\" && i + 1 < n) {
+					parts.push(raw[i + 1]!);
+					i += 2;
+				} else {
+					parts.push(ch);
+					i++;
+				}
+			}
+		}
+		const tok = parts.join("");
+		if (tok.length > 0) tokens.push(tok);
+	}
+	return tokens;
+}
+
+function normalizePathCandidate(token: string, cwd: string): string | null {
+	if (token.startsWith("file://")) {
+		let rest = token.slice(7);
+		if (rest.startsWith("localhost")) rest = rest.slice(9);
+		if (!rest.startsWith("/")) return null;
+		try {
+			return decodeURIComponent(rest);
+		} catch {
+			return rest;
+		}
+	}
+	if (token.startsWith("~/")) return join(HOME, token.slice(2));
+	if (token.startsWith("/")) return token;
+	if ((token.includes("/") || token.includes(".")) && cwd) {
+		return join(cwd, token);
+	}
+	return null;
+}
+
+export function extractCandidatePathsFromText(raw: string, cwd: string): string[] | null {
+	const tokens = splitShellTokens(raw);
+	if (tokens.length === 0 || tokens.length > MAX_ATTACHMENTS_PER_MESSAGE) return null;
+	const paths: string[] = [];
+	for (const tok of tokens) {
+		const resolved = normalizePathCandidate(tok, cwd);
+		if (!resolved || !existsSync(resolved)) return null;
+		paths.push(resolved);
+	}
+	return paths;
+}
+
+function parseUriListPaths(uriList: string): string[] {
+	const out: string[] = [];
+	for (const rawLine of uriList.split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line || line.startsWith("#")) continue;
+		const resolved = normalizePathCandidate(line, HOME);
+		if (resolved && existsSync(resolved)) out.push(resolved);
+	}
+	return out;
+}
+
+function setDraft(draft: Draft, text: string, cursor: number, recordUndo = true): void {
+	if (recordUndo && draft.text !== text) {
+		draft.undo.push({ text: draft.text, cursor: draft.cursor });
+		if (draft.undo.length > MAX_UNDO_STEPS) draft.undo.shift();
+	}
+	if (draft.text !== text) draft.revision += 1;
+	draft.text = text;
+	draft.cursor = Math.max(0, Math.min(text.length, cursor));
+}
+
+function undoDraft(draft: Draft): boolean {
+	const prev = draft.undo.pop();
+	if (!prev) return false;
+	draft.revision += 1;
+	draft.text = prev.text;
+	draft.cursor = prev.cursor;
+	return true;
+}
+
+function addAttachmentsToDraft(
+	draft: Draft,
+	items: TernBotAttachment[],
+): { added: number; error: string | null } {
+	const existing = new Set(draft.attachments.map((a) => a.path));
+	let added = 0;
+	for (const att of items) {
+		if (!att.path || existing.has(att.path)) continue;
+		if (draft.attachments.length >= MAX_ATTACHMENTS_PER_MESSAGE) {
+			return {
+				added,
+				error: `You can attach up to ${MAX_ATTACHMENTS_PER_MESSAGE} files per message.`,
+			};
+		}
+		draft.attachments.push(att);
+		existing.add(att.path);
+		added += 1;
+	}
+	if (added > 0) draft.revision += 1;
+	return { added, error: null };
+}
+
+function removeAttachmentFromDraft(draft: Draft, idx: number): boolean {
+	if (idx < 0 || idx >= draft.attachments.length) return false;
+	draft.attachments.splice(idx, 1);
+	draft.revision += 1;
+	return true;
+}
+
+// ── CLI subprocess runner (async, non-blocking) ───────────────────────────
+
+interface CliResult {
+	ok: boolean;
+	parsed?: Record<string, unknown>;
+	error?: string;
+}
+
+async function execCli(args: string[], timeoutMs = 15000): Promise<CliResult> {
+	const bunBin = process.execPath || "bun";
+	const proc = Bun.spawn([bunBin, CLI_PATH, ...args], {
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const timer = setTimeout(() => {
+		try {
+			proc.kill();
+		} catch {
+			// Ignore kill errors
+		}
+	}, timeoutMs);
+	try {
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		clearTimeout(timer);
+		let parsed: Record<string, unknown> | undefined;
+		try {
+			const obj = JSON.parse(stdout);
+			if (obj && typeof obj === "object") parsed = obj as Record<string, unknown>;
+		} catch {
+			// Non-JSON stdout
+		}
+		if (exitCode === 0 && parsed?.ok === true) {
+			return { ok: true, parsed };
+		}
+		const msg =
+			(typeof parsed?.error === "string" && parsed.error) ||
+			stderr.trim() ||
+			stdout.trim() ||
+			`Command failed (${exitCode})`;
+		return { ok: false, parsed, error: msg };
+	} catch (err) {
+		clearTimeout(timer);
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
+}
+
+// ── Hub controller ────────────────────────────────────────────────────────
+
+class TernBotHubApp {
+	private readonly s: HubState;
+	private readonly tsp: TspSession;
+	private pollTimer: NodeJS.Timeout | undefined = undefined;
+	private snapInFlight = false;
+	private unmounted = false;
+
+	constructor() {
+		const saved = loadSavedState();
+		const selected = saved.selected || "primary";
+		this.s = {
+			primary: null,
+			bots: [],
+			sessions: ["TernBot"],
+			feed: [],
+			feedFor: null,
+			suggestions: [],
+			lastSnapshotRaw: "",
+			snapshotError: null,
+			targetSession: saved.targetSession || "TernBot",
+			selected,
+			selectionVersion: 0,
+			activeSheet: null,
+			confirmDelete: null,
+			openMenu: null,
+			drafts: { [selected]: newEmptyDraft() },
+			focusedField: "draft",
+			form: newForm(),
+			attachInput: newEmptyDraft(),
+			attachError: null,
+			recentFiles: [],
+			recentLoading: false,
+			newPreset: "scout",
+			project: null,
+			busy: false,
+			notice: "Syncing…",
+			lastError: null,
+			blobCache: new Map(),
+		};
+
+		this.tsp = new TspSession({
+			onHello: () => this.render(),
+			onEvent: (ev) => this.handleSurfaceEvent(ev),
+			onPaste: (paste) => this.handlePaste(paste),
+			onKey: (key) => this.handleKey(key),
+			onResize: () => {
+				if (this.tsp.cols >= WIDE_COLS && this.s.activeSheet === "team") {
+					this.closeSheet();
+				}
+				this.render();
+			},
+			onClose: () => this.shutdown(0),
+		});
+	}
+
+	start(): void {
+		this.tsp.start({
+			app: "ternbot",
+			ver: "0.6.1",
+			role: "plugin.ternbot.hub",
+			title: "✨ TernBot Hub",
+			font: "sans",
+			features: ["edit", "undo", "send"],
+			stylesheet: HUB_EXTRA_CSS,
+		});
+		this.render();
+		void this.refreshSnapshot(true);
+		this.schedulePoll();
+
+		const exitClean = () => this.shutdown(0);
+		process.on("SIGINT", exitClean);
+		process.on("SIGTERM", exitClean);
+		process.on("SIGHUP", exitClean);
+	}
+
+	private shutdown(code: number): void {
+		if (this.unmounted) return;
+		this.unmounted = true;
+		clearTimeout(this.pollTimer);
+		this.pollTimer = undefined;
+		this.tsp.close();
+		process.exit(code);
+	}
+
+	private schedulePoll(): void {
+		if (this.unmounted) return;
+		clearTimeout(this.pollTimer);
+		this.pollTimer = setTimeout(() => {
+			void this.refreshSnapshot(false).finally(() => this.schedulePoll());
+		}, 3000);
+	}
+
+	private currentDraft(): Draft {
+		let d = this.s.drafts[this.s.selected];
+		if (!d) {
+			d = newEmptyDraft();
+			this.s.drafts[this.s.selected] = d;
+		}
+		return d;
+	}
+
+	private selectBot(id: string, allowMissing = false): void {
+		if (id !== "primary" && !allowMissing && !findBot(this.s.bots, id)) return;
+		if (this.s.selected !== id) {
+			this.s.selected = id;
+			this.s.selectionVersion += 1;
+			this.s.confirmDelete = null;
+			saveState(this.s);
+		}
+		if (!this.s.drafts[id]) {
+			this.s.drafts[id] = newEmptyDraft();
+		}
+	}
+
+	private closeSheet(): void {
+		this.s.activeSheet = null;
+		this.s.confirmDelete = null;
+		this.s.openMenu = null;
+		this.s.attachError = null;
+		this.s.focusedField = "draft";
+	}
+
+	private computeTitle(): string {
+		let live = 0;
+		let working = 0;
+		let blocked = 0;
+		const countState = (st: string) => {
+			if (st !== "sleeping") live += 1;
+			if (st === "working") working += 1;
+			else if (st === "blocked") blocked += 1;
+		};
+		if (this.s.primary) countState(this.s.primary.state);
+		for (const b of this.s.bots) countState(b.state);
+		if (blocked > 0) return `✨ Hub · ${blocked} blocked`;
+		if (working > 0) return `✨ Hub · ${working} working`;
+		if (live > 0) return `✨ Hub · ${live} live`;
+		return "✨ TernBot Hub";
+	}
+
+	private imageBlob(att: TernBotAttachment): string | undefined {
+		if (att.kind !== "image" || !att.path) return undefined;
+		if (att.size > MAX_PREVIEW_BYTES) return undefined;
+		const key = `${att.path}:${att.size}`;
+		const cached = this.s.blobCache.get(key);
+		if (cached) return cached;
+		try {
+			const bytes = readFileSync(att.path);
+			if (bytes.length === 0 || bytes.length > MAX_PREVIEW_BYTES) return undefined;
+			const id = this.tsp.ensureBlob(bytes, att.mimeType || "image/png");
+			this.s.blobCache.set(key, id);
+			if (this.s.blobCache.size > 128) {
+				const firstKey = this.s.blobCache.keys().next().value;
+				if (firstKey) this.s.blobCache.delete(firstKey);
+			}
+			return id;
+		} catch {
+			return undefined;
+		}
+	}
+
+	private async refreshSnapshot(force: boolean): Promise<void> {
+		if (this.unmounted || (this.snapInFlight && !force)) return;
+		this.snapInFlight = true;
+		const requestedFor = this.s.selected;
+		const res = await execCli(["snapshot", requestedFor], 6000);
+		this.snapInFlight = false;
+		if (this.unmounted) return;
+		if (!res.ok || !res.parsed) {
+			if (!this.s.busy) this.s.notice = null;
+			this.s.snapshotError = res.error ?? "Snapshot failed";
+			this.render();
+			return;
+		}
+		const p = res.parsed;
+		const raw = JSON.stringify(p);
+		const changed = force || raw !== this.s.lastSnapshotRaw || this.s.snapshotError !== null;
+		this.s.lastSnapshotRaw = raw;
+		this.s.snapshotError = null;
+		if (!this.s.busy) this.s.notice = null;
+		this.s.primary = (p.primary as PrimaryInfo) ?? null;
+		const bots = Array.isArray(p.bots) ? ([...(p.bots as BotInfo[])]) : [];
+		bots.sort(sortByUrgency);
+		this.s.bots = bots;
+		this.s.sessions =
+			Array.isArray(p.sessions) && p.sessions.length > 0 ? (p.sessions as string[]) : ["TernBot"];
+		this.s.feed = Array.isArray(p.feed) ? (p.feed as FeedItem[]) : [];
+		this.s.feedFor = requestedFor;
+		this.s.suggestions = Array.isArray(p.suggestions) ? (p.suggestions as Suggestion[]) : [];
+		if (!this.s.sessions.includes(this.s.targetSession)) {
+			this.s.targetSession = this.s.sessions[0] ?? "TernBot";
+		}
+		if (this.s.selected !== "primary" && !findBot(this.s.bots, this.s.selected)) {
+			this.selectBot("primary", true);
+		}
+		if (changed) this.render();
+	}
+
+	private async runAction(
+		args: string[],
+		notice: string,
+		onSuccess?: (parsed: Record<string, unknown>) => void,
+		timeoutMs = 15000,
+	): Promise<void> {
+		this.s.busy = true;
+		this.s.notice = notice;
+		this.s.lastError = null;
+		this.render();
+		const res = await execCli(args, timeoutMs);
+		if (this.unmounted) return;
+		this.s.busy = false;
+		this.s.notice = null;
+		if (!res.ok || !res.parsed) {
+			this.s.lastError = res.error ?? "Action failed";
+			this.render();
+			return;
+		}
+		onSuccess?.(res.parsed);
+		this.render();
+		await this.refreshSnapshot(true);
+	}
+
+	private loadRecentFiles(): void {
+		this.s.recentLoading = true;
+		this.render();
+		try {
+			this.s.recentFiles = listRecentAttachableFiles({
+				cwd: targetCwd(this.s),
+				botId: this.s.selected,
+				limit: 12,
+			});
+		} catch {
+			this.s.recentFiles = [];
+		}
+		this.s.recentLoading = false;
+		this.render();
+	}
+
+	private async sendDraft(): Promise<void> {
+		const draft = this.currentDraft();
+		const text = draft.text.trim();
+		const attachments = [...draft.attachments];
+		if ((!text && attachments.length === 0) || this.s.busy) return;
+		const recipient = this.s.selected;
+		const revision = draft.revision;
+		const bot = findBot(this.s.bots, recipient);
+		const label = bot ? bot.name : recipient === "primary" ? "Primary" : `@${recipient}`;
+		const argv = ["send", recipient];
+		for (const att of attachments) {
+			argv.push("--attach", att.path);
+		}
+		if (text) {
+			argv.push("--", text);
+		}
+		await this.runAction(
+			argv,
+			attachments.length > 0 ? `Sending to ${label}…` : `Delivering to ${label}…`,
+			() => {
+				const d = this.s.drafts[recipient];
+				if (d && d.revision === revision) {
+					setDraft(d, "", 0, false);
+					d.attachments = [];
+					d.undo = [];
+				}
+			},
+			20000,
+		);
+	}
+
+	private createProblem(): string | null {
+		const name = this.s.form.name.text.trim();
+		const id = name
+			.toLowerCase()
+			.replace(/[^a-z0-9_-]+/g, "-")
+			.replace(/^-+|-+$/g, "");
+		if (!id || name.startsWith("--")) return "Use a name with letters or numbers.";
+		if (id === "primary" || findBot(this.s.bots, id)) {
+			return `@${id} is already in use. Choose a different name.`;
+		}
+		if (this.s.form.task.text.trim() === "--dry-run") {
+			return "Describe the task instead of passing a CLI option.";
+		}
+		return null;
+	}
+
+	private chooseTemplate(preset: string, project: Suggestion | null): void {
+		const field = this.s.form.name;
+		const previous = this.s.project ? this.s.project.name : this.s.newPreset;
+		if (field.text === "" || field.text === nextUniqueName(this.s.bots, previous)) {
+			const name = nextUniqueName(this.s.bots, project ? project.name : preset);
+			setDraft(field, name, name.length);
+		}
+		this.s.project = project;
+		this.s.newPreset = preset;
+	}
+
+	private async submitCustomCreate(): Promise<void> {
+		if (this.s.busy || this.s.activeSheet !== "spawn" || this.s.openMenu || this.createProblem()) {
+			return;
+		}
+		const name = this.s.form.name.text.trim();
+		const task = this.s.form.task.text.trim();
+		const role = this.s.form.role.text.trim();
+		const argv = ["create", this.s.newPreset, name, "--session", this.s.targetSession];
+		if (this.s.project) argv.push("--cwd", this.s.project.cwd);
+		if (role) argv.push("--role", role);
+		if (task) argv.push(task);
+		const selection = this.s.selectionVersion;
+		await this.runAction(argv, `Creating ${name}…`, (parsed) => {
+			this.s.form = newForm();
+			this.s.newPreset = "scout";
+			this.s.project = null;
+			if (this.s.activeSheet === "spawn") {
+				this.closeSheet();
+				if (this.s.selectionVersion === selection && typeof parsed.botId === "string") {
+					this.selectBot(parsed.botId, true);
+				}
+			}
+		});
+	}
+
+	private submitAttachPath(): void {
+		if (this.s.busy || this.s.activeSheet !== "attach") return;
+		const raw = this.s.attachInput.text.trim();
+		if (!raw) return;
+		const tokens = splitShellTokens(raw);
+		if (tokens.length === 0) {
+			this.s.attachError = "Enter a file path.";
+			this.render();
+			return;
+		}
+		try {
+			const resolved = resolveAttachments(tokens, targetCwd(this.s));
+			const { error } = addAttachmentsToDraft(this.currentDraft(), resolved);
+			if (error) {
+				this.s.attachError = error;
+			} else {
+				setDraft(this.s.attachInput, "", 0, false);
+				this.s.attachError = null;
+				this.closeSheet();
+			}
+		} catch (err) {
+			this.s.attachError = err instanceof Error ? err.message : String(err);
+		}
+		this.render();
+	}
+
+	private activeFieldDraft(): Draft {
+		if (this.s.activeSheet === "attach") return this.s.attachInput;
+		if (this.s.activeSheet === "spawn") {
+			if (this.s.focusedField === "name" || this.s.focusedField === "task" || this.s.focusedField === "role") {
+				return this.s.form[this.s.focusedField];
+			}
+			return this.s.form.task;
+		}
+		return this.currentDraft();
+	}
+
+	private activeFocusId(): string | null {
+		if (this.s.activeSheet === "attach") {
+			return "layer.attach-sheet.attach-body.attach-path-field.attach-path-row.attach-path";
+		}
+		if (this.s.activeSheet === "spawn") {
+			const f =
+				this.s.focusedField === "name" || this.s.focusedField === "role" ? this.s.focusedField : "task";
+			return `layer.spawn-sheet.form.${f}.new-bot-${f}`;
+		}
+		if (this.s.activeSheet) return null;
+		const wide = this.s.lastSnapshotRaw !== "" && this.tsp.cols >= WIDE_COLS;
+		const recipientKey = `recipient-${this.s.selectionVersion}-`;
+		return wide
+			? `dock.wide-dock.compose.${recipientKey}quick-reply`
+			: `dock.compose.${recipientKey}quick-reply`;
+	}
+
+	// ── OSC 5522 / bracketed paste handler (iOS, Android, Web, Mac) ────────
+
+	private handlePaste(paste: TspPastePayload): void {
+		if (this.s.busy) return;
+		const canAttach = this.s.activeSheet === null || this.s.activeSheet === "attach";
+
+		// 1. URI list (`text/uri-list` from Finder Cmd+C or desktop file drop)
+		if (canAttach && paste.uriList) {
+			const paths = parseUriListPaths(paste.uriList);
+			if (paths.length > 0) {
+				try {
+					const resolved = resolveAttachments(paths, targetCwd(this.s));
+					const { error } = addAttachmentsToDraft(this.currentDraft(), resolved);
+					if (error) {
+						if (this.s.activeSheet === "attach") this.s.attachError = error;
+						else this.s.lastError = error;
+					} else if (this.s.activeSheet === "attach") {
+						this.closeSheet();
+					}
+					this.render();
+					return;
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					if (this.s.activeSheet === "attach") this.s.attachError = msg;
+					else this.s.lastError = msg;
+					this.render();
+					return;
+				}
+			}
+		}
+
+		// 2. Image bytes (iPhone Photo Library / Take Photo / iOS Paste / Mac Cmd+V screenshot!)
+		if (canAttach && paste.image && paste.image.bytes.length > 0) {
+			const plain = (paste.text ?? "").trim();
+			// Prefer image whenever text is empty or looks like a single filename/image stub
+			if (!plain || !plain.includes("\n")) {
+				try {
+					const att = saveAttachmentBuffer(paste.image.bytes, paste.image.mime, "photo");
+					const { error } = addAttachmentsToDraft(this.currentDraft(), [att]);
+					if (error) {
+						if (this.s.activeSheet === "attach") this.s.attachError = error;
+						else this.s.lastError = error;
+					} else {
+						this.s.lastError = null;
+						if (this.s.activeSheet === "attach") this.closeSheet();
+					}
+					this.render();
+					return;
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					if (this.s.activeSheet === "attach") this.s.attachError = msg;
+					else this.s.lastError = msg;
+					this.render();
+					return;
+				}
+			}
+		}
+
+		// 3. Plain text: check if it's uploaded/dropped local file path(s) (e.g. iOS Choose Files -> ~/.cache/tern/attachments/...)
+		const text = paste.text ?? "";
+		if (!text) return;
+
+		if (canAttach && this.s.focusedField === "draft") {
+			const candidates = extractCandidatePathsFromText(text, targetCwd(this.s));
+			if (candidates && candidates.length > 0) {
+				try {
+					const resolved = resolveAttachments(candidates, targetCwd(this.s));
+					const { error } = addAttachmentsToDraft(this.currentDraft(), resolved);
+					if (error) this.s.lastError = error;
+					else this.s.lastError = null;
+					this.render();
+					return;
+				} catch {
+					// Fall through to plain text insertion
+				}
+			}
+		}
+
+		const target = this.activeFieldDraft();
+		const sanitized = this.s.focusedField === "draft" ? text : text.replace(/[\r\n]+/g, " ");
+		const next = utf16Splice(target.text, target.cursor, target.cursor, sanitized);
+		setDraft(target, next.text, next.cursor);
+		this.render();
+	}
+
+	// ── Keyboard fallback & shortcuts ──────────────────────────────────────
+
+	private handleKey(ev: TspKeyEvent): void {
+		if (ev.key === "Escape") {
+			if (this.s.openMenu) {
+				this.s.openMenu = null;
+				this.render();
+			} else if (this.s.confirmDelete) {
+				this.s.confirmDelete = null;
+				this.render();
+			} else if (this.s.activeSheet) {
+				this.closeSheet();
+				this.render();
+			}
+			return;
+		}
+		if (ev.ctrl && ev.key === "c") {
+			const target = this.activeFieldDraft();
+			if (target.text.length > 0) {
+				setDraft(target, "", 0);
+				this.render();
+			} else if (this.s.activeSheet) {
+				this.closeSheet();
+				this.render();
+			}
+			return;
+		}
+		if (this.s.busy) return;
+		if (this.s.activeSheet && this.s.activeSheet !== "attach" && this.s.activeSheet !== "spawn") return;
+
+		const target = this.activeFieldDraft();
+		const isDraft = this.s.activeSheet === null;
+
+		if (ev.key === "Enter") {
+			if (this.s.activeSheet === "attach") {
+				this.submitAttachPath();
+				return;
+			}
+			if (this.s.activeSheet === "spawn") {
+				void this.submitCustomCreate();
+				return;
+			}
+			if (ev.shift || ev.alt) {
+				const next = utf16Splice(target.text, target.cursor, target.cursor, "\n");
+				setDraft(target, next.text, next.cursor);
+				this.render();
+			} else {
+				void this.sendDraft();
+			}
+			return;
+		}
+
+		if (ev.key === "Backspace") {
+			if (target.cursor > 0) {
+				const prev = adjacentUtf16Cursor(target.text, target.cursor, false);
+				const next = utf16Splice(target.text, prev, target.cursor, "");
+				setDraft(target, next.text, next.cursor);
+				this.render();
+			} else if (isDraft && target.text === "" && target.attachments.length > 0) {
+				removeAttachmentFromDraft(target, target.attachments.length - 1);
+				this.render();
+			}
+			return;
+		}
+
+		if (ev.key === "Delete") {
+			if (target.cursor < target.text.length) {
+				const after = adjacentUtf16Cursor(target.text, target.cursor, true);
+				const next = utf16Splice(target.text, target.cursor, after, "");
+				setDraft(target, next.text, next.cursor);
+				this.render();
+			}
+			return;
+		}
+
+		if (ev.key === "ArrowLeft") {
+			target.cursor = adjacentUtf16Cursor(target.text, target.cursor, false);
+			this.render();
+			return;
+		}
+		if (ev.key === "ArrowRight") {
+			target.cursor = adjacentUtf16Cursor(target.text, target.cursor, true);
+			this.render();
+			return;
+		}
+		if (ev.key === "Home" || (ev.ctrl && ev.key === "a")) {
+			target.cursor = 0;
+			this.render();
+			return;
+		}
+		if (ev.key === "End" || (ev.ctrl && ev.key === "e")) {
+			target.cursor = target.text.length;
+			this.render();
+			return;
+		}
+		if (ev.ctrl && ev.key === "u") {
+			setDraft(target, target.text.slice(target.cursor), 0);
+			this.render();
+			return;
+		}
+		if (ev.text && !ev.ctrl && !ev.super && !ev.alt) {
+			const next = utf16Splice(target.text, target.cursor, target.cursor, ev.text);
+			setDraft(target, next.text, next.cursor);
+			this.render();
+		}
+	}
+
+	// ── TSP surface events (`action`, `edit`, `undo`, `send`, `change`, `focus`) ─
+
+	private handleSurfaceEvent(ev: Record<string, unknown>): void {
+		const kind = String(ev.ev ?? "");
+		const source = String(ev.id ?? "");
+
+		if (kind === "focus") {
+			if (source.endsWith(".attach-path")) {
+				this.s.focusedField = "attach_path";
+			} else {
+				const m = /\.new-bot-(name|task|role)$/.exec(source);
+				if (m) {
+					this.s.focusedField = m[1] as "name" | "task" | "role";
+				} else if (source.includes("quick-reply")) {
+					this.s.focusedField = "draft";
+				}
+			}
+			return;
+		}
+
+		if (kind === "edit") {
+			const from = Number(ev.from ?? 0);
+			const to = Number(ev.to ?? from);
+			const insert = typeof ev.text === "string" ? ev.text : "";
+			let target: Draft | null = null;
+			let isDraft = false;
+			if (source.endsWith(".attach-path") && this.s.activeSheet === "attach" && !this.s.busy) {
+				target = this.s.attachInput;
+				this.s.focusedField = "attach_path";
+				this.s.attachError = null;
+			} else {
+				const m = /\.new-bot-(name|task|role)$/.exec(source);
+				if (m && this.s.activeSheet === "spawn" && !this.s.busy) {
+					const field = m[1] as "name" | "task" | "role";
+					target = this.s.form[field];
+					this.s.focusedField = field;
+					this.s.lastError = null;
+				} else if (this.s.activeSheet === null && !this.s.busy) {
+					target = this.currentDraft();
+					this.s.focusedField = "draft";
+					isDraft = true;
+				}
+			}
+			if (!target) return;
+			const clean = isDraft ? insert : insert.replace(/[\r\n]+/g, " ");
+			const next = utf16Splice(target.text, from, to, clean);
+			setDraft(target, next.text, next.cursor);
+			this.render();
+			return;
+		}
+
+		if (kind === "undo") {
+			if (this.s.busy) return;
+			if (undoDraft(this.activeFieldDraft())) {
+				this.render();
+			}
+			return;
+		}
+
+		if (kind === "send") {
+			if (this.s.activeSheet === "attach") {
+				this.submitAttachPath();
+			} else if (this.s.activeSheet === "spawn") {
+				void this.submitCustomCreate();
+			} else {
+				void this.sendDraft();
+			}
+			return;
+		}
+
+		if (kind === "change" && this.s.activeSheet === "spawn" && !this.s.busy) {
+			const val = typeof ev.value === "string" ? ev.value : "";
+			if (source.includes(".preset.")) {
+				this.chooseTemplate(val || "scout", this.s.project);
+				this.s.openMenu = null;
+				this.render();
+			} else if (source.includes(".project.")) {
+				const proj = this.s.suggestions.find((o) => o.key === val) ?? null;
+				this.chooseTemplate(proj ? proj.preset : this.s.newPreset, proj);
+				this.s.openMenu = null;
+				this.render();
+			} else if (source.includes(".session.")) {
+				if (val) {
+					this.s.targetSession = val;
+					saveState(this.s);
+				}
+				this.s.openMenu = null;
+				this.render();
+			}
+			return;
+		}
+
+		if (kind === "select" && this.s.activeSheet === "spawn" && !this.s.busy) {
+			const m = /\.form\.(preset|project|session)\./.exec(source);
+			if (m) {
+				const menuKey = m[1]!;
+				this.s.openMenu = this.s.openMenu === menuKey ? null : menuKey;
+				this.render();
+			}
+			return;
+		}
+
+		if (kind !== "action") return;
+		const act = String(ev.act ?? "");
+
+		// Clear button on inputs
+		if (act === "clear") {
+			if (source.endsWith(".attach-path")) {
+				setDraft(this.s.attachInput, "", 0);
+				this.s.attachError = null;
+				this.render();
+				return;
+			}
+			const m = /\.new-bot-(name|task|role)$/.exec(source);
+			if (m) {
+				setDraft(this.s.form[m[1] as "name" | "task" | "role"], "", 0);
+				this.render();
+				return;
+			}
+		}
+
+		// Attachment remove (`×` button on composer chip/pill or sheet chip/pill)
+		if (act === "remove" && !this.s.busy) {
+			const m = /(?:draft|sheet)-att-([0-9a-f]+)/.exec(source);
+			if (m) {
+				const hash = m[1]!;
+				const draft = this.currentDraft();
+				const idx = draft.attachments.findIndex((a) => attachmentKey(a) === hash);
+				if (idx >= 0 && removeAttachmentFromDraft(draft, idx)) {
+					this.s.attachError = null;
+					this.render();
+				}
+			}
+			return;
+		}
+
+		if (act === "send_draft") {
+			void this.sendDraft();
+			return;
+		}
+		if (act === "retry_sync") {
+			this.s.snapshotError = null;
+			this.s.notice = "Syncing…";
+			this.render();
+			void this.refreshSnapshot(true);
+			return;
+		}
+		if (act === "sheet:close") {
+			this.closeSheet();
+			this.render();
+			return;
+		}
+		if (act === "sheet:team") {
+			this.s.activeSheet = "team";
+			this.s.confirmDelete = null;
+			this.s.openMenu = null;
+			this.render();
+			return;
+		}
+		if (act === "sheet:inspect") {
+			this.s.activeSheet = "inspect";
+			this.s.confirmDelete = null;
+			this.s.openMenu = null;
+			this.render();
+			return;
+		}
+		if (act === "sheet:spawn" && !this.s.busy) {
+			this.s.activeSheet = "spawn";
+			this.s.confirmDelete = null;
+			this.s.openMenu = null;
+			this.s.lastError = null;
+			this.s.focusedField = "task";
+			if (!this.s.form.name.text) {
+				const defName = nextUniqueName(this.s.bots, this.s.newPreset);
+				setDraft(this.s.form.name, defName, defName.length, false);
+			}
+			this.render();
+			return;
+		}
+		if (act === "sheet:attach" && !this.s.busy) {
+			this.s.activeSheet = "attach";
+			this.s.confirmDelete = null;
+			this.s.openMenu = null;
+			this.s.attachError = null;
+			this.s.focusedField = "attach_path";
+			this.loadRecentFiles();
+			return;
+		}
+		if (act === "attach:pick" && !this.s.busy) {
+			const recipient = this.s.selected;
+			void this.runAction(
+				["attach-pick", "--cwd", targetCwd(this.s)],
+				"Choosing files…",
+				(parsed) => {
+					const items = Array.isArray(parsed.attachments)
+						? (parsed.attachments as TernBotAttachment[])
+						: [];
+					const target = this.s.drafts[recipient] ?? this.currentDraft();
+					if (items.length > 0) {
+						const { error } = addAttachmentsToDraft(target, items);
+						if (error) this.s.attachError = error;
+						else this.closeSheet();
+					}
+				},
+				60000,
+			);
+			return;
+		}
+		if (act === "attach:add_path" && !this.s.busy) {
+			this.submitAttachPath();
+			return;
+		}
+		if (act.startsWith("attach:recent:") && !this.s.busy) {
+			const idx = Number.parseInt(act.slice(14), 10);
+			const item = this.s.recentFiles[idx];
+			if (item) {
+				const { error } = addAttachmentsToDraft(this.currentDraft(), [item]);
+				if (error) this.s.attachError = error;
+				else this.closeSheet();
+				this.render();
+			}
+			return;
+		}
+		if (act === "cancel_delete") {
+			this.s.confirmDelete = null;
+			this.render();
+			return;
+		}
+		if (act.startsWith("confirm_delete:")) {
+			this.s.confirmDelete = act.slice(15);
+			this.render();
+			return;
+		}
+		if (act.startsWith("select:")) {
+			const id = act.slice(7);
+			this.selectBot(id);
+			if (this.s.activeSheet === "team") this.closeSheet();
+			this.render();
+			void this.refreshSnapshot(true);
+			return;
+		}
+		if (act.startsWith("draft:") && !this.s.busy) {
+			const [, group, idxStr] = act.split(":");
+			const starter = group ? STARTERS[group]?.[Number.parseInt(idxStr ?? "", 10)] : undefined;
+			if (starter) {
+				const d = this.currentDraft();
+				setDraft(d, starter.text, starter.text.length);
+				this.render();
+			}
+			return;
+		}
+		if (this.s.busy) return;
+
+		if (act === "create_submit") {
+			void this.submitCustomCreate();
+			return;
+		}
+		if (act === "spawn:primary") {
+			this.closeSheet();
+			void this.runAction(["spawn-primary"], "Opening Primary…");
+			return;
+		}
+		if (act.startsWith("chat:")) {
+			const [, id, pane] = act.split(":");
+			if (id && pane) {
+				this.closeSheet();
+				void this.runAction(["open-chat", id, pane], "Opening OMP…");
+			}
+			return;
+		}
+		if (act.startsWith("wake:")) {
+			const id = act.slice(5);
+			this.closeSheet();
+			void this.runAction(["wake", id], `Waking @${id}…`);
+			return;
+		}
+		if (act.startsWith("stop:")) {
+			const id = act.slice(5);
+			this.closeSheet();
+			void this.runAction(["stop", id], `Stopping @${id}…`);
+			return;
+		}
+		if (act.startsWith("sleep:")) {
+			const id = act.slice(6);
+			this.closeSheet();
+			void this.runAction(["sleep", id], `Sleeping @${id}…`);
+			return;
+		}
+		if (act.startsWith("browser:")) {
+			const id = act.slice(8);
+			this.closeSheet();
+			void this.runAction(["browser", id], `Opening browser for @${id}…`);
+			return;
+		}
+		if (act.startsWith("delete:")) {
+			const id = act.slice(7);
+			this.closeSheet();
+			void this.runAction(["delete", id], `Deleting @${id}…`, () => {
+				if (this.s.selected === id) this.selectBot("primary", true);
+			});
+		}
+	}
+
+	// ── View rendering (1:1 Hub 0.6.0 parity + native composerPart bar) ───
+
+	private portrait(preset: string, state: string): TspTreeNode {
+		return uiEl("div", { class: `tb-portrait tb-${preset}` }, [
+			uiNode("icon", { name: SYMBOL[preset] ?? "user" }),
+			uiEl("span", { class: `tb-presence tb-${state}` }),
+		]);
+	}
+
+	private chatAction(id: string, state: string, pane?: string): string | null {
+		if (state === "sleeping" || !pane || !/^\d+$/.test(pane)) return null;
+		return `chat:${id}:${pane}`;
+	}
+
+	private member(
+		id: string,
+		name: string,
+		preset: string,
+		state: string,
+		session: string,
+		pane?: string,
+	): TspTreeNode {
+		const menu: Record<string, unknown>[] = [{ id: `select:${id}`, label: "Open chat" }];
+		const chat = this.chatAction(id, state, pane);
+		if (chat) menu.push({ id: chat, label: "Open in OMP tab" });
+		if (state === "sleeping") menu.push({ id: `wake:${id}`, label: "Wake" });
+		menu.push({ id: "copy", hidden: true });
+		const selected = this.s.selected === id;
+		const draft = this.s.drafts[id];
+		const hasDraft = Boolean(draft && (draft.text !== "" || draft.attachments.length > 0));
+		const label = `${name} · @${id}`;
+		const detail = id === "primary" ? `${STATUS[state] ?? state} · ${session}` : session;
+		return uiEl(
+			"button",
+			{
+				key: `contact-${id}`,
+				class: selected ? "tb-member tb-selected" : "tb-member",
+				title: label,
+				aria: `${label} · ${STATUS[state] ?? state} · ${session}`,
+				attrs: { "aria-pressed": selected },
+				actions: { click: `select:${id}`, menu },
+			},
+			[
+				this.portrait(preset, state),
+				uiEl("div", { class: "tb-label" }, [
+					uiEl("span", { class: "tb-name", text: name }),
+					uiEl("span", {
+						class: hasDraft ? "tb-detail tb-draft" : "tb-detail",
+						text: hasDraft ? "Draft" : detail,
+					}),
+				]),
+			],
+		);
+	}
+
+	private teamNav(): TspTreeNode {
+		const primary = this.s.primary;
+		const nodes: TspTreeNode[] = [
+			this.member(
+				"primary",
+				"Primary",
+				"primary",
+				primary?.state ?? "sleeping",
+				primary?.ternSession ?? "TernBot",
+				primary?.ternPane,
+			),
+		];
+		let last = 0;
+		for (const bot of this.s.bots) {
+			const group = PRIORITY[bot.state] ?? GROUP_HEADS.length;
+			if (group !== last) {
+				last = group;
+				nodes.push(
+					uiEl("div", {
+						key: `status-${group}`,
+						class: group === 1 ? "tb-group tb-important" : "tb-group",
+						text: GROUP_HEADS[group - 1] ?? "Other",
+					}),
+				);
+			}
+			nodes.push(
+				this.member(bot.id, bot.name, bot.preset, bot.state, bot.ternSession, bot.ternPane),
+			);
+		}
+		return uiCol(nodes, { key: "team-nav", gap: "none" });
+	}
+
+	private newBotButton(): TspTreeNode {
+		return uiButton("New bot", {
+			key: "new-bot",
+			icon: "plus",
+			disabled: this.s.busy,
+			actions: { click: "sheet:spawn" },
+		});
+	}
+
+	private rail(): TspTreeNode {
+		return uiCol(
+			[
+				uiRow(
+					[
+						uiEl("span", { text: "Team", class: "tb-title" }),
+						uiEl("span", { text: String(this.s.bots.length + 1), class: "tb-count" }),
+					],
+					{ key: "head", role: "tb-heading", justify: "between" },
+				),
+				uiNode("scroll", { key: "contacts", grow: 1, basis: 0 }, [this.teamNav()]),
+			],
+			{ key: "team", role: "tb-rail", gap: "none", shrink: 0 },
+		);
+	}
+
+	private nextReview(): TspTreeNode | null {
+		const ids: string[] = [];
+		if (this.s.primary?.state === "blocked") ids.push("primary");
+		for (const b of this.s.bots) {
+			if (b.state !== "blocked") break;
+			ids.push(b.id);
+		}
+		const curIdx = ids.indexOf(this.s.selected);
+		const count = ids.length - (curIdx >= 0 ? 1 : 0);
+		if (count <= 0) return null;
+		const id = ids[(curIdx + 1) % ids.length]!;
+		const bot = findBot(this.s.bots, id);
+		const name = bot ? bot.name : "Primary";
+		return uiEl(
+			"button",
+			{
+				key: "review",
+				class: "tb-review",
+				title: `Review ${name}`,
+				actions: { click: `select:${id}` },
+			},
+			[
+				uiNode("icon", { name: "bell" }),
+				uiEl("span", { class: "tb-review-name", text: count === 1 ? name : `${count} bots` }),
+				uiEl("span", { class: "tb-review-reason", text: count === 1 ? "needs you" : "need you" }),
+				uiEl("span", { class: "tb-review-next", text: count === 1 ? "Review" : "Next" }),
+				uiNode("icon", { name: "chev-r" }),
+			],
+		);
+	}
+
+	private heading(
+		name: string,
+		preset: string,
+		state: string,
+		session: string,
+		pane?: string,
+	): TspTreeNode {
+		const cols = this.tsp.cols;
+		const connected = this.s.lastSnapshotRaw !== "";
+		const switcher = connected && cols < WIDE_COLS;
+		const status = STATUS[state] ?? state;
+		const identity: TspTreeNode[] = [
+			this.portrait(preset, state),
+			uiEl("div", { class: "tb-label" }, [
+				uiEl("span", { class: "tb-name", text: name }),
+				uiEl("span", {
+					class: "tb-detail",
+					text: !connected || cols < 45 ? status : `${status} · ${session}`,
+				}),
+			]),
+		];
+		if (switcher) identity.push(uiNode("icon", { name: "chev" }));
+		const items: TspTreeNode[] = [
+			uiEl(
+				switcher ? "button" : "div",
+				{
+					key: "identity",
+					class: "tb-identity",
+					grow: 1,
+					basis: 0,
+					title: `${name} · @${this.s.selected}`,
+					aria: switcher ? `Switch bot · ${name}` : name,
+					actions: switcher ? { click: "sheet:team" } : undefined,
+				},
+				identity,
+			),
+		];
+		if (connected) {
+			const asleep = state === "sleeping";
+			const act = asleep
+				? this.s.selected === "primary"
+					? "spawn:primary"
+					: `wake:${this.s.selected}`
+				: this.chatAction(this.s.selected, state, pane);
+			if (act) {
+				const hint = asleep ? `Wake ${name}` : "Open the full chat in OMP";
+				items.push(
+					uiButton(asleep ? "Wake" : cols < 45 ? "" : "Full chat", {
+						key: "full",
+						icon: asleep ? "power" : "open",
+						variant: "quiet",
+						disabled: this.s.busy,
+						shrink: 0,
+						title: hint,
+						aria: hint,
+						actions: { click: act },
+					}),
+				);
+			}
+			items.push(
+				uiButton("", {
+					key: "manage",
+					icon: "more",
+					variant: "quiet",
+					title: `Manage ${name}`,
+					aria: `Manage ${name}`,
+					shrink: 0,
+					actions: { click: "sheet:inspect" },
+				}),
+			);
+		}
+		return uiRow(items, { key: "head", role: "tb-heading", gap: "xs" });
+	}
+
+	private attachmentNode(att: TernBotAttachment, key: string, inComposer: boolean): TspTreeNode {
+		const blob = this.imageBlob(att);
+		const variant = inComposer ? (blob ? "chip" : "pill") : blob ? "tile" : "chip";
+		return uiNode("attachment", {
+			key,
+			variant,
+			name: att.name,
+			mime: att.mimeType,
+			size: att.size,
+			path: att.path,
+			removable: inComposer && !this.s.busy,
+			blob,
+		});
+	}
+
+	private thread(recipientKey: string, name: string, state: string, wide: boolean): TspTreeNode {
+		const messages: TspTreeNode[] = [];
+		let previous: string | null = null;
+		for (const item of this.s.feed) {
+			if (item.botId !== this.s.selected) continue;
+			const author = item.side === "end" ? "You" : item.author;
+			const msgChildren: TspTreeNode[] = [];
+			if (item.attachments && item.attachments.length > 0) {
+				const attNodes = item.attachments.map((att, idx) =>
+					this.attachmentNode(att, `msg-att-${idx + 1}`, false),
+				);
+				msgChildren.push(
+					uiRow(attNodes, {
+						key: `msg-atts-${item.id}`,
+						role: "tb-msg-attachments",
+						gap: "xs",
+						wrap: true,
+					}),
+				);
+			}
+			if (item.text.trim()) {
+				msgChildren.push(uiMd(item.text));
+			}
+			if (msgChildren.length === 0) {
+				msgChildren.push(uiMd("(empty message)"));
+			}
+			messages.push(
+				uiNode(
+					"message",
+					{
+						key: `message-${item.id}`,
+						variant: "auto",
+						side: item.side,
+						author,
+						time: formatShortTime(item.createdAt),
+						continued: previous === author,
+					},
+					msgChildren,
+				),
+			);
+			previous = author;
+		}
+
+		if (messages.length === 0) {
+			let title = "Start a conversation";
+			let text = "Choose a starter or write a message below.";
+			if (!this.s.lastSnapshotRaw) {
+				title = this.s.snapshotError ? "No connection" : "Getting your team…";
+				text = this.s.snapshotError ?? "You can write a draft while you wait.";
+			} else if (this.s.feedFor !== this.s.selected) {
+				title = this.s.snapshotError ? "Messages unavailable" : "Loading messages…";
+				text = name;
+			} else if (state === "native") {
+				title = "Continue in OMP";
+				text = "Quick replies are offline. Use the existing tab in Tern.";
+			} else if (state === "sleeping") {
+				title = "This bot is asleep";
+				text = "Send a message to wake it.";
+			} else if (state === "blocked") {
+				title = "Waiting for you";
+				text = "Open the full chat to see the question.";
+			} else if (state === "working") {
+				title = "Work in progress";
+				text = "Open the full chat for live output.";
+			}
+			const empty: TspTreeNode[] = [
+				uiNode("icon", { name: "message" }),
+				uiEl("div", { class: "tb-title", text: title }),
+				uiEl("div", { class: "tb-copy", text }),
+			];
+			if (state === "offline") {
+				empty.push(
+					uiButton("Retry", {
+						key: "retry-sync",
+						variant: "primary",
+						actions: { click: "retry_sync" },
+					}),
+				);
+			} else if (!wide && this.s.bots.length === 0 && this.s.lastSnapshotRaw) {
+				empty.push(this.newBotButton());
+			}
+			return uiNode(
+				"scroll",
+				{ key: `${recipientKey}empty`, role: "tb-empty", grow: 1, basis: 0 },
+				[uiEl("div", { class: "tb-intro" }, empty)],
+			);
+		}
+
+		return uiNode(
+			"scroll",
+			{
+				key: `${recipientKey}chat`,
+				role: "tb-thread",
+				stick: "end",
+				grow: 1,
+				basis: 0,
+				aria: `Recent messages with ${name}`,
+				noun: ["message", "messages"],
+			},
+			messages,
+		);
+	}
+
+	private composer(
+		recipientKey: string,
+		name: string,
+		state: string,
+		preset: string,
+	): TspTreeNode {
+		const draft = this.currentDraft();
+		const hasAttachments = draft.attachments.length > 0;
+		const hasContent = draft.text.trim().length > 0 || hasAttachments;
+		const idle = draft.text === "" && !hasAttachments;
+		const connected = this.s.lastSnapshotRaw !== "";
+		const available = connected && state !== "native" && !this.s.busy && this.s.activeSheet === null;
+		const dock: TspTreeNode[] = [];
+
+		if (this.s.notice) {
+			dock.push(uiNode("shimmer", { key: "progress", text: this.s.notice }));
+		} else if (this.s.lastError) {
+			dock.push(uiText([span(this.s.lastError, "error")], { key: "err-note" }));
+		} else if (state === "native") {
+			dock.push(uiText([span("Draft only · Reply in the OMP tab", "muted")], { key: "native-note" }));
+		} else if (idle && this.tsp.rows >= 22 && connected) {
+			const group = STARTERS[state] ? state : STARTERS[preset] ? preset : "custom";
+			const shortcuts = (STARTERS[group] ?? []).map((st, idx) =>
+				uiButton(st.label, {
+					key: `starter-${idx + 1}`,
+					title: st.text,
+					actions: { click: `draft:${group}:${idx}` },
+				}),
+			);
+			dock.push(uiRow(shortcuts, { key: `${recipientKey}quick-starters`, role: "tb-starters", gap: "sm" }));
+		}
+
+		if (hasAttachments) {
+			const pills = draft.attachments.map((att) =>
+				this.attachmentNode(att, `draft-att-${attachmentKey(att)}`, true),
+			);
+			dock.push(
+				uiRow(pills, {
+					key: `${recipientKey}attach-tray`,
+					role: "tb-attachments",
+					composerPart: "attachments",
+					gap: "xs",
+					align: "center",
+					wrap: true,
+				}),
+			);
+		}
+
+		const prompt =
+			!connected || state === "native"
+				? "Draft for "
+				: state === "sleeping"
+					? "Wake and message "
+					: "Message ";
+		const placeholder = hasAttachments
+			? "Add a note or press Send…"
+			: name.length > 18
+				? state === "sleeping"
+					? "Send to wake…"
+					: "Write a message…"
+				: `${prompt}${name}…`;
+
+		dock.push(
+			uiNode("editor", {
+				key: `${recipientKey}quick-reply`,
+				role: "tb-entry",
+				maxLines: this.tsp.rows < 22 ? 2 : 5,
+				text: draft.text,
+				cursor: draft.cursor,
+				placeholder,
+				aria: `${prompt}${name}`,
+				sendable: available,
+				readonly: this.s.activeSheet !== null,
+				buttons: [
+					{
+						act: "send_draft",
+						icon: "arrow-up",
+						title: `Send to ${name}`,
+						variant: "primary",
+						disabled: !available || !hasContent,
+					},
+				],
+			}),
+		);
+
+		// Native Tern composer bar:
+		// - On touch clients (iPhone / iPad / Android / mobile web), Tern mounts `.sf-attach`
+		//   (+ -> Photo Library / Take Photo / Choose Files) directly inside this row — identical to `omp`.
+		// - On desktop, our `tb-desktop-attach` (+) button opens the Attach sheet; HUB_EXTRA_CSS hides it
+		//   wherever Tern's `.sf-attach` leads the row.
+		const barHint = hasAttachments
+			? `${draft.attachments.length} attached`
+			: `@${this.s.selected}`;
+		dock.push(
+			uiRow(
+				[
+					uiButton("", {
+						key: "desktop-attach",
+						role: "tb-desktop-attach",
+						icon: "plus",
+						variant: "quiet",
+						size: "sm",
+						title: "Attach file or image",
+						aria: "Attach file or image",
+						disabled: !available,
+						shrink: 0,
+						actions: { click: "sheet:attach" },
+					}),
+					uiEl("span", { key: "bar-hint", class: "tb-bar-hint", text: barHint }),
+				],
+				{
+					key: "composer-bar",
+					role: "tb-bar",
+					composerPart: "bar",
+					hostChips: [],
+					responsive: false,
+					gap: "xs",
+					align: "center",
+				},
+			),
+		);
+
+		const body = uiCol(dock, {
+			key: "compose",
+			role: "tb-composer",
+			composerPart: "composer",
+			foldUnfocused: false,
+			gap: "sm",
+			grow: 1,
+			basis: 0,
+		});
+
+		if (this.tsp.cols < WIDE_COLS || !connected) {
+			return uiCol([body]);
+		}
+		return uiCol([
+			uiRow(
+				[uiEl("div", { key: "rail-foot", class: "tb-rail-foot" }, [this.newBotButton()]), body],
+				{ key: "wide-dock", gap: "none" },
+			),
+		]);
+	}
+
+	private attachSheet(): TspTreeNode {
+		const draft = this.currentDraft();
+		const body: TspTreeNode[] = [];
+		if (process.platform === "darwin") {
+			body.push(
+				uiRow(
+					[
+						uiButton("Choose files…", {
+							key: "attach-pick",
+							icon: "folder",
+							variant: "primary",
+							disabled: this.s.busy,
+							actions: { click: "attach:pick" },
+						}),
+					],
+					{ key: "attach-quick", gap: "sm", wrap: true },
+				),
+			);
+		}
+		body.push(
+			uiNode("field", { key: "attach-path-field", label: "Attach by path" }, [
+				uiRow(
+					[
+						uiNode("input", {
+							key: "attach-path",
+							aria: "File path to attach",
+							text: this.s.attachInput.text,
+							cursor: this.s.attachInput.cursor,
+							placeholder: "~/Desktop/screenshot.png or relative path…",
+							clear: !this.s.busy,
+							readonly: this.s.busy,
+							grow: 1,
+						}),
+						uiButton("Add", {
+							key: "attach-add-path",
+							variant: "primary",
+							disabled: this.s.busy || this.s.attachInput.text.trim() === "",
+							shrink: 0,
+							actions: { click: "attach:add_path" },
+						}),
+					],
+					{ key: "attach-path-row", gap: "xs", align: "center" },
+				),
+			]),
+		);
+
+		if (this.s.attachError) {
+			body.push(uiText([span(this.s.attachError, "error")], { key: "attach-err" }));
+		}
+
+		if (draft.attachments.length > 0) {
+			const queued = draft.attachments.map((att) =>
+				this.attachmentNode(att, `sheet-att-${attachmentKey(att)}`, true),
+			);
+			body.push(
+				uiNode(
+					"section",
+					{
+						key: "attach-queued",
+						head: `Attached (${draft.attachments.length}/${MAX_ATTACHMENTS_PER_MESSAGE})`,
+					},
+					[
+						uiRow(queued, {
+							key: "sheet-att-row",
+							role: "tb-attachments",
+							gap: "xs",
+							align: "center",
+							wrap: true,
+						}),
+					],
+				),
+			);
+		}
+
+		const recentItems = this.s.recentFiles.map((item, idx) => {
+			const sourceTag = item.source ? ` · ${item.source}` : "";
+			const detail = `${item.kind === "image" ? "image" : "file"} · ${formatByteSize(item.size)}${sourceTag}`;
+			return uiNode("item", {
+				key: `recent-${idx}`,
+				label: item.label ?? item.name,
+				detail,
+				icon: item.kind === "image" ? "image" : "file",
+				actions: { click: `attach:recent:${idx}` },
+			});
+		});
+		const emptyRecent = this.s.recentLoading ? "Scanning recent files…" : "No recent files found.";
+		body.push(
+			uiNode("section", { key: "attach-recent", head: "Recent files" }, [
+				uiNode("list", { key: "recent-list", empty: [span(emptyRecent, "muted")] }, recentItems),
+			]),
+		);
+
+		return uiCol([
+			uiNode(
+				"overlay",
+				{
+					key: "attach-sheet",
+					head: "Attach to message",
+					modal: true,
+					size: "md",
+					end: "layer.attach-sheet.close-attach",
+					actions: SHEET_ACTIONS,
+				},
+				[
+					uiButton("Done", {
+						key: "close-attach",
+						size: "sm",
+						variant: "quiet",
+						actions: { click: "sheet:close" },
+					}),
+					uiCol(body, { key: "attach-body", gap: "md" }),
+				],
+			),
+		]);
+	}
+
+	private spawnSheet(): TspTreeNode {
+		const problem = this.createProblem();
+		const formInput = (
+			field: "name" | "task" | "role",
+			label: string,
+			placeholder: string,
+		): TspTreeNode => {
+			const d = this.s.form[field];
+			return uiNode("field", { key: field, label }, [
+				uiNode("input", {
+					key: `new-bot-${field}`,
+					aria: label,
+					text: d.text,
+					cursor: d.cursor,
+					placeholder,
+					clear: !this.s.busy,
+					readonly: this.s.busy,
+				}),
+			]);
+		};
+		const menu = (
+			key: string,
+			label: string,
+			value: string,
+			options: Array<string | { value: string; label: string; detail?: string }>,
+		): TspTreeNode =>
+			uiNode("field", { key, label }, [
+				uiNode("select", {
+					key: "choice",
+					aria: label,
+					options,
+					value,
+					open: this.s.openMenu === key,
+					disabled: this.s.busy,
+				}),
+			]);
+
+		const body: TspTreeNode[] = [
+			formInput("task", "First task", "Optional. What should the bot do first?"),
+			menu("preset", "Preset", this.s.newPreset, PRESET_OPTIONS),
+			formInput("name", "Name", "Name your bot"),
+		];
+		if (this.s.suggestions.length > 0 || this.s.project) {
+			const projects = [
+				{ value: "", label: "Primary’s folder" },
+				...this.s.suggestions.map((o) => ({ value: o.key, label: o.repo, detail: o.preset })),
+			];
+			body.push(menu("project", "Project", this.s.project ? this.s.project.key : "", projects));
+		}
+		body.push(menu("session", "Session", this.s.targetSession, this.s.sessions));
+		body.push(formInput("role", "Role override", "Optional. Replaces preset instructions"));
+		if (this.s.lastError || problem) {
+			body.push(uiText([span(this.s.lastError ?? problem ?? "", "error")], { key: "spawn-err" }));
+		}
+		const startLabel = this.s.form.task.text.trim() ? "Create & send" : "Create bot";
+		return uiCol([
+			uiNode(
+				"overlay",
+				{
+					key: "spawn-sheet",
+					head: "New bot",
+					modal: true,
+					size: "md",
+					end: "layer.spawn-sheet.close-spawn",
+					foot: "layer.spawn-sheet.create-actions",
+					actions: SHEET_ACTIONS,
+				},
+				[
+					uiButton("Close", {
+						key: "close-spawn",
+						variant: "quiet",
+						actions: { click: "sheet:close" },
+					}),
+					uiCol(body, { key: "form", gap: "md" }),
+					uiRow(
+						[
+							uiButton(startLabel, {
+								key: "submit-custom-bot",
+								variant: "primary",
+								busy: this.s.busy,
+								disabled: this.s.busy || problem !== null,
+								actions: { click: "create_submit" },
+							}),
+						],
+						{ key: "create-actions", justify: "end" },
+					),
+				],
+			),
+		]);
+	}
+
+	private inspectSheet(
+		selectedBot: BotInfo | undefined,
+		selectedName: string,
+		selectedPreset: string,
+		selectedState: string,
+		selectedSession: string,
+	): TspTreeNode {
+		const sheetBody: TspTreeNode[] = [
+			uiEl("div", { class: "tb-profile" }, [
+				this.portrait(selectedPreset, selectedState),
+				uiEl("div", { class: "tb-label" }, [
+					uiEl("div", { class: "tb-profile-name", text: selectedName }),
+					uiEl("div", { class: "tb-detail", text: `@${this.s.selected}` }),
+				]),
+			]),
+			uiKv([
+				["Status", STATUS[selectedState] ?? selectedState],
+				["Session", selectedSession],
+				["Folder", selectedBot?.cwd ?? this.s.primary?.cwd ?? "—"],
+			]),
+		];
+		if (selectedBot) {
+			const manageBtns: TspTreeNode[] = [
+				uiButton("Browser", {
+					key: "browser",
+					icon: "globe",
+					disabled: this.s.busy,
+					actions: { click: `browser:${selectedBot.id}` },
+				}),
+			];
+			if (selectedBot.state !== "sleeping" && selectedBot.state !== "native") {
+				manageBtns.push(
+					uiButton("Stop", {
+						key: "stop",
+						icon: "stop",
+						disabled: this.s.busy,
+						actions: { click: `stop:${selectedBot.id}` },
+					}),
+					uiButton("Sleep", {
+						key: "sleep",
+						icon: "moon",
+						disabled: this.s.busy,
+						actions: { click: `sleep:${selectedBot.id}` },
+					}),
+				);
+			}
+			sheetBody.push(uiRow(manageBtns, { key: "controls", gap: "sm", wrap: true }));
+			if (selectedBot.browserProfile) {
+				sheetBody.push(uiKv([["Browser profile", selectedBot.browserProfile]]));
+			}
+			const library = selectedBot.library ?? [];
+			sheetBody.push(
+				uiNode("section", { key: "insp-library", head: `Library (${library.length})` }, [
+					uiNode(
+						"list",
+						{ key: "lib-list", empty: [span("No library entries yet.", "muted")] },
+						library.map((entry, idx) =>
+							uiNode("item", {
+								key: `lib-${idx + 1}`,
+								label: entry.title,
+								detail: entry.pathOrUrl,
+							}),
+						),
+					),
+				]),
+			);
+			if (selectedBot.role) {
+				sheetBody.push(
+					uiNode(
+						"section",
+						{ key: "insp-role", head: "Role", collapsible: true, collapsed: true },
+						[uiText([span(selectedBot.role, "muted")])],
+					),
+				);
+			}
+			if (this.s.confirmDelete === selectedBot.id) {
+				sheetBody.push(
+					uiNode(
+						"card",
+						{ key: "confirm", tone: "error", head: "Delete this bot?" },
+						[
+							uiText("This removes the bot and closes its tab."),
+							uiRow(
+								[
+									uiButton("Cancel", { actions: { click: "cancel_delete" } }),
+									uiButton("Delete bot", {
+										variant: "danger",
+										disabled: this.s.busy,
+										actions: { click: `delete:${selectedBot.id}` },
+									}),
+								],
+								{ gap: "sm", wrap: true },
+							),
+						],
+					),
+				);
+			} else {
+				sheetBody.push(
+					uiRow(
+						[
+							uiButton("Delete bot…", {
+								icon: "trash",
+								variant: "quiet",
+								disabled: this.s.busy,
+								actions: { click: `confirm_delete:${selectedBot.id}` },
+							}),
+						],
+						{ key: "danger" },
+					),
+				);
+			}
+		}
+
+		return uiCol([
+			uiNode(
+				"overlay",
+				{
+					key: "inspect-sheet",
+					size: "md",
+					modal: true,
+					head: "Manage bot",
+					end: "layer.inspect-sheet.close-inspect",
+					actions: SHEET_ACTIONS,
+				},
+				[
+					uiButton("Done", {
+						key: "close-inspect",
+						size: "sm",
+						variant: "quiet",
+						actions: { click: "sheet:close" },
+					}),
+					uiCol(sheetBody, { key: "manage-body", gap: "md" }),
+				],
+			),
+		]);
+	}
+
+	private teamSheet(): TspTreeNode {
+		return uiCol([
+			uiNode(
+				"overlay",
+				{
+					key: "team-sheet",
+					size: "md",
+					modal: true,
+					head: `Team · ${this.s.bots.length + 1}`,
+					end: "layer.team-sheet.team-actions",
+					actions: SHEET_ACTIONS,
+				},
+				[
+					uiRow(
+						[
+							this.newBotButton(),
+							uiButton("Done", {
+								key: "close-team",
+								variant: "quiet",
+								actions: { click: "sheet:close" },
+							}),
+						],
+						{ key: "team-actions", gap: "xs", align: "center" },
+					),
+					this.teamNav(),
+				],
+			),
+		]);
+	}
+
+	private render(): void {
+		if (this.unmounted) return;
+		this.tsp.setTitle(this.computeTitle());
+
+		const connected = this.s.lastSnapshotRaw !== "";
+		const wide = connected && this.tsp.cols >= WIDE_COLS;
+		const selectedBot = findBot(this.s.bots, this.s.selected);
+		const recipientKey = `recipient-${this.s.selectionVersion}-`;
+		const selectedState = !connected
+			? this.s.snapshotError
+				? "offline"
+				: "connecting"
+			: selectedBot
+				? selectedBot.state
+				: this.s.selected === "primary" && this.s.primary
+					? this.s.primary.state
+					: "sleeping";
+		const selectedName = selectedBot
+			? selectedBot.name
+			: this.s.selected === "primary"
+				? "Primary"
+				: `@${this.s.selected}`;
+		const selectedPreset = selectedBot
+			? selectedBot.preset
+			: this.s.selected === "primary"
+				? "primary"
+				: "custom";
+		const selectedSession = selectedBot
+			? selectedBot.ternSession
+			: (this.s.primary?.ternSession ?? "TernBot");
+		const selectedPane = selectedBot ? selectedBot.ternPane : this.s.primary?.ternPane;
+
+		const conversation: TspTreeNode[] = [
+			this.heading(selectedName, selectedPreset, selectedState, selectedSession, selectedPane),
+		];
+		if (connected) {
+			const review = this.nextReview();
+			if (review) conversation.push(review);
+		}
+		conversation.push(this.thread(recipientKey, selectedName, selectedState, wide));
+
+		const convoCol = uiCol(conversation, {
+			key: "conversation",
+			role: "tb-convo",
+			gap: "none",
+			grow: 1,
+			basis: wide ? 0 : undefined,
+		});
+
+		const mainTree = uiCol(
+			wide
+				? [
+						uiRow([this.rail(), convoCol], {
+							key: "body",
+							role: "tb-wide",
+							align: "stretch",
+							gap: "none",
+							grow: 1,
+						}),
+					]
+				: [convoCol],
+		);
+
+		const dockTree = this.composer(recipientKey, selectedName, selectedState, selectedPreset);
+
+		let layerTree: TspTreeNode | undefined;
+		if (this.s.activeSheet === "spawn") {
+			layerTree = this.spawnSheet();
+		} else if (this.s.activeSheet === "attach") {
+			layerTree = this.attachSheet();
+		} else if (this.s.activeSheet === "inspect") {
+			layerTree = this.inspectSheet(
+				selectedBot,
+				selectedName,
+				selectedPreset,
+				selectedState,
+				selectedSession,
+			);
+		} else if (this.s.activeSheet === "team" && connected && !wide) {
+			layerTree = this.teamSheet();
+		}
+
+		const regions: SurfaceRegions = {
+			main: assignTreeIds("main", mainTree),
+			dock: assignTreeIds("dock", dockTree),
+			layer: layerTree ? assignTreeIds("layer", layerTree) : undefined,
+		};
+
+		this.tsp.render(regions, this.activeFocusId());
+	}
+}
+
+if (import.meta.main) {
+	new TernBotHubApp().start();
+}
