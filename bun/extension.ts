@@ -94,6 +94,8 @@ interface ExtensionCtx {
 	agent?: { kind?: "main" | "sub"; id?: string };
 	sessionManager?: { getSessionId?(): string; getSessionFile?(): string | undefined };
 	abort?(): void;
+	isIdle?(): boolean;
+	hasPendingMessages?(): boolean;
 }
 
 interface ZodLike {
@@ -404,6 +406,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	const updateTitleAndRuntime = (ctx: ExtensionCtx | null, state: TernBotRunState, activity?: string) => {
 		currentState = state;
+		armIdleSleep(state);
 		if (!role || !isMainSession) return;
 		const reg = loadRegistry(ctx?.cwd);
 		const bot = role === "bot" ? reg.bots[botId] : null;
@@ -430,6 +433,40 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				updatedAt: new Date().toISOString(),
 			});
 		}
+	};
+
+	// Sleeping keeps the session; the next message wakes the bot through the launcher.
+	const goToSleep = (): void => {
+		clearTimeout(idleSleepTimer);
+		socketHandle?.close();
+		socketHandle = null;
+		removeRuntimeRecord(botId);
+		setTimeout(() => process.exit(0), 150).unref?.();
+	};
+
+	// An idle bot holds RAM for nothing: after IDLE_SLEEP_MS with no turn, no queued
+	// message and no child process (bash jobs, eval kernels), it sleeps. Primary never does.
+	const IDLE_SLEEP_MS = Number(process.env.TERNBOT_IDLE_SLEEP_MS) || 30 * 60_000;
+	let idleSleepTimer: ReturnType<typeof setTimeout> | undefined;
+	const hasChildProcesses = (): boolean => {
+		const res = Bun.spawnSync(["pgrep", "-P", String(process.pid)], { stdout: "pipe", stderr: "ignore" });
+		return res.exitCode === 0 && res.stdout.toString().trim() !== "";
+	};
+	const armIdleSleep = (state: TernBotRunState): void => {
+		clearTimeout(idleSleepTimer);
+		idleSleepTimer = undefined;
+		if (role !== "bot" || !isMainSession || state !== "idle") return;
+		idleSleepTimer = setTimeout(() => {
+			if (currentState !== "idle") return;
+			const ctx = activeCtx;
+			const busy = ctx?.isIdle?.() === false || ctx?.hasPendingMessages?.() === true || hasChildProcesses();
+			if (busy) {
+				armIdleSleep("idle");
+				return;
+			}
+			goToSleep();
+		}, IDLE_SLEEP_MS);
+		idleSleepTimer.unref?.();
 	};
 
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {
@@ -497,10 +534,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		if (req.type === "sleep") {
 			try {
 				activeCtx?.abort?.();
-				socketHandle?.close();
-				socketHandle = null;
-				removeRuntimeRecord(botId);
-				setTimeout(() => process.exit(0), 150).unref?.();
+				goToSleep();
 				return { ok: true, botId, state: "sleeping", delivered: true };
 			} catch (err) {
 				return { ok: false, error: err instanceof Error ? err.message : String(err) };
