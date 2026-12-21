@@ -14,3 +14,6 @@ for f in "${files[@]}"; do
 done
 chmod +x "$dest/launcher.sh" "$dest/hub-launch.sh"
 echo "installed ${#files[@]} files into $dest"
+if [[ ! -f "$dest/host.json" ]]; then
+	echo "warning: $dest/host.json is missing; presets use generic host rules (keys: labOffload, fleetScope, fleetDevice, autoresearchOffload)" >&2
+fi
