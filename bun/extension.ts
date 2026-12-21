@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -39,6 +40,25 @@ import type {
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = join(TERNBOT_DIR, "cli.ts");
+
+/** Voice used when a bot has no soul/<id>.md of its own. */
+const DEFAULT_SOUL = [
+	"Personality: warm, quick and a little playful, like a sharp teammate in a group chat.",
+	"A short dry joke or a reaction emoji is welcome when the moment is light (a win, a silly bug, a long wait); at most one per reply.",
+	"No jokes or emoji inside code, commands, numbers, errors or bad news; facts stay exact.",
+].join("\n");
+const SOUL_MAX = 4000;
+
+/** The bot's SOUL.md (`soul/<id>.md` in the TernBot folder; user data, never shipped), else the default. */
+function readSoul(id: string): string {
+	try {
+		const text = readFileSync(join(TERNBOT_DIR, "soul", `${id}.md`), "utf8").trim();
+		if (text) return text.slice(0, SOUL_MAX);
+	} catch {
+		// No soul file: use the default voice.
+	}
+	return DEFAULT_SOUL;
+}
 
 interface AutocompleteItem {
 	value: string;
@@ -210,18 +230,20 @@ function buildPersonaTail(role: "primary" | "bot", botId: string): string {
 			"Optimize for 6-inch mobile readability: BLUF on line 1, short bullets or compact tables, never dump raw stdout walls.",
 			"Use normal OMP subagents for one-off tasks; spawn or message a persistent Bot Tab (`bot_spawn`, `bot_message`) only for durable specialists or `/autoresearch` optimization loops.",
 			`Known Bot Tabs: ${rosterSummary}.`,
+			readSoul("primary"),
 		].join("\n");
 	}
 
 	const bot = reg.bots[botId];
 	if (!bot) {
-		return `[TernBot Specialist: ${botId}]\nKeep responses concise, structured, and mobile-friendly.`;
+		return `[TernBot Specialist: ${botId}]\nKeep responses concise, structured, and mobile-friendly.\n${readSoul(botId)}`;
 	}
 
 	const lines = [
 		`[TernBot Specialist: ${bot.icon} ${bot.name} (@${bot.id}, preset=${bot.preset})]`,
 		bot.role,
 		"Keep replies concise and mobile-friendly: BLUF first, collapsible details, explicit Checked vs Not checked.",
+		readSoul(bot.id),
 	];
 	if (bot.preset === "lab" && bot.autoresearch) {
 		if (!bot.autoresearch.goal) {
