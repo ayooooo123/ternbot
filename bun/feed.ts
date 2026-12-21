@@ -30,9 +30,11 @@ export function publicReply(message: unknown): string {
 	return parts.join("\n").trim();
 }
 
+// A file of the bot's session: in the bot's folder, and the session itself or a file
+// that continues it after compaction.
 export function matchesBotSession(file: string, expected: Pick<TernBotRuntimeRecord, "botId" | "sessionId">, botId: string): boolean {
-	return expected.botId === botId && /^[a-z0-9_-]+$/.test(botId) &&
-		basename(file).endsWith(`_${expected.sessionId}.jsonl`) && dirname(file) === join(SESSIONS_DIR, botId);
+	if (expected.botId !== botId || !/^[a-z0-9_-]+$/.test(botId) || dirname(file) !== join(SESSIONS_DIR, botId)) return false;
+	return basename(file).endsWith(`_${expected.sessionId}.jsonl`) || continuesSession(file, expected.sessionId);
 }
 
 // Tern reports the session file a pane started with. After compaction the bot writes a

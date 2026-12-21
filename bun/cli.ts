@@ -265,10 +265,12 @@ if (cmd === "snapshot" || cmd === "roster") {
 	const runtime = selected ? live[selected] : undefined;
 	const bot = selected === "primary" ? null : reg.bots[selected];
 	const selectedSession = selected === "primary" ? reg.primary : bot;
-	// The hook only writes the registered session. Show switched-session
-	// replies while that exact pane is connected, never copy them into its history.
+	// The hook writes replies of the registered session and its continuations (threadSessionId).
+	// For an older hook, copy those from the live file. Show a switched session's replies
+	// while that exact pane is connected, never copy them into the registered history.
 	let current: TernBotFeedItem[] | undefined;
-	if (runtime?.ternPane && selectedSession && (!runtime.recordsReplies || runtime.sessionId !== selectedSession.sessionId)) {
+	const hookRecords = runtime?.recordsReplies && (runtime.threadSessionId ?? runtime.sessionId) === selectedSession?.sessionId;
+	if (runtime?.ternPane && selectedSession && !hookRecords) {
 		const paneFile = view.panes.find(p => !p.hibernated && String(p.pane) === runtime.ternPane)?.omp_session_file;
 		const file = paneFile && liveSessionFile(paneFile, runtime, selected);
 		if (file) {
@@ -278,8 +280,9 @@ if (cmd === "snapshot" || cmd === "roster") {
 				icon: bot?.icon ?? "✨",
 				ternSession: selectedSession.ternSession,
 			});
-			if (runtime.sessionId === selectedSession.sessionId) rememberReplies(runtime.sessionId, replies);
-			else current = replies;
+			if (matchesBotSession(file, { botId: selected, sessionId: selectedSession.sessionId }, selected)) {
+				rememberReplies(selectedSession.sessionId, replies);
+			} else current = replies;
 		}
 	}
 

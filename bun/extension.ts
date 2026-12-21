@@ -9,7 +9,7 @@ import {
 	resolveAttachments,
 	saveInlineImages,
 } from "./attachments.ts";
-import { publicReply } from "./feed.ts";
+import { matchesBotSession, publicReply } from "./feed.ts";
 import { sendBotIpc, startBotSocketServer, type BotSocketHandle } from "./ipc.ts";
 import {
 	addLibraryItem,
@@ -403,6 +403,20 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	let currentState: TernBotRunState = "idle";
 	let activeCtx: ExtensionCtx | null = null;
 	let isMainSession = false;
+	let threadMemo: { file: string; registered: string; ok: boolean } | null = null;
+
+	// The registered session whose Hub thread gets this bot's replies: its own, or the one
+	// its live session continues after compaction. Undefined for a switched session.
+	const threadSessionFor = (ctx: ExtensionCtx | null | undefined, registered: string): string | undefined => {
+		const live = ctx?.sessionManager?.getSessionId?.();
+		if (!live || live === registered) return registered;
+		const file = ctx?.sessionManager?.getSessionFile?.();
+		if (!file) return undefined;
+		if (threadMemo?.file !== file || threadMemo.registered !== registered) {
+			threadMemo = { file, registered, ok: matchesBotSession(file, { botId, sessionId: registered }, botId) };
+		}
+		return threadMemo.ok ? registered : undefined;
+	};
 
 	const updateTitleAndRuntime = (ctx: ExtensionCtx | null, state: TernBotRunState, activity?: string) => {
 		currentState = state;
@@ -419,6 +433,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			// ignore non-TUI modes
 		}
 		if (socketHandle) {
+			const registered = bot?.sessionId ?? (role === "primary" ? reg.primary.sessionId : undefined);
+			const thread = registered && threadSessionFor(ctx, registered);
 			writeRuntimeRecord({
 				botId: role === "primary" ? "primary" : botId,
 				role,
@@ -428,6 +444,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				cwd: ctx?.cwd || process.cwd(),
 				socketPath: socketHandle.socketPath,
 				recordsReplies: true,
+				...(thread ? { threadSessionId: thread } : {}),
 				state,
 				...(state === "working" && activity ? { activity } : {}),
 				updatedAt: new Date().toISOString(),
@@ -654,8 +671,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		const bot = role === "bot" ? reg.bots[botId] : null;
 		if (role === "bot" && !bot) return;
 		const target = bot ?? reg.primary;
-		const sessionId = ctx.sessionManager?.getSessionId?.();
-		if (sessionId && sessionId !== target.sessionId) return;
+		if (!threadSessionFor(ctx, target.sessionId)) return;
 		appendFeedItem(target.sessionId, {
 			botId: bot?.id ?? "primary",
 			author: bot?.name ?? "Primary",
