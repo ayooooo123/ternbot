@@ -133,6 +133,7 @@ interface BotInfo {
 	ternPane?: string;
 	browserProfile?: string;
 	state: string;
+	activity?: string;
 	library?: Array<{ title: string; pathOrUrl: string }>;
 }
 
@@ -141,6 +142,7 @@ interface PrimaryInfo {
 	cwd: string;
 	ternSession: string;
 	state: string;
+	activity?: string;
 	ternPane?: string;
 }
 
@@ -1523,6 +1525,13 @@ class TernBotHubApp {
 		]);
 	}
 
+	/** What a working bot does now ("running bash"), from its runtime record. */
+	private activityOf(id: string, state: string): string | undefined {
+		if (state !== "working") return undefined;
+		const info = id === "primary" ? this.s.primary : findBot(this.s.bots, id);
+		return info?.activity || undefined;
+	}
+
 	private chatAction(id: string, state: string, pane?: string): string | null {
 		if (state === "sleeping" || !pane || !/^\d+$/.test(pane)) return null;
 		return `chat:${id}:${pane}`;
@@ -1545,7 +1554,8 @@ class TernBotHubApp {
 		const draft = this.s.drafts[id];
 		const hasDraft = Boolean(draft && (draft.text !== "" || draft.attachments.length > 0));
 		const label = `${name} · @${id}`;
-		const detail = id === "primary" ? `${STATUS[state] ?? state} · ${session}` : session;
+		const activity = this.activityOf(id, state);
+		const detail = activity ?? (id === "primary" ? `${STATUS[state] ?? state} · ${session}` : session);
 		return uiEl(
 			"button",
 			{
@@ -1667,7 +1677,8 @@ class TernBotHubApp {
 		const cols = this.tsp.cols;
 		const connected = this.s.lastSnapshotRaw !== "";
 		const switcher = connected && cols < WIDE_COLS;
-		const status = STATUS[state] ?? state;
+		const activity = this.activityOf(this.s.selected, state);
+		const status = activity ?? STATUS[state] ?? state;
 		const identity: TspTreeNode[] = [
 			this.portrait(preset, state),
 			uiEl("div", { class: "tb-label" }, [

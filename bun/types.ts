@@ -56,6 +56,8 @@ export interface TernBotRuntimeRecord {
 	cwd: string;
 	socketPath: string;
 	state: TernBotRunState;
+	/** What a working bot does now ("running bash"); set by the harness, cleared when idle. */
+	activity?: string;
 	lastSummary?: string;
 	recordsReplies?: boolean;
 	updatedAt: string;

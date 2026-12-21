@@ -138,7 +138,7 @@ if (cmd === "snapshot" || cmd === "roster") {
 	const view = cmd === "snapshot" ? inspectTern() : undefined;
 	function connection(id: string, sessionId: string) {
 		const rt = live[id];
-		if (rt) return { state: rt.state, ternPane: rt.ternPane ?? null };
+		if (rt) return { state: rt.state, ternPane: rt.ternPane ?? null, activity: rt.activity ?? null };
 		return (view && savedChat(view.panes, id, sessionId)) ?? { state: "sleeping", ternPane: null };
 	}
 	const bots = Object.values(reg.bots).map((b) => {

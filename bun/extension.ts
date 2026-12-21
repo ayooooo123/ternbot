@@ -379,14 +379,14 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	let activeCtx: ExtensionCtx | null = null;
 	let isMainSession = false;
 
-	const updateTitleAndRuntime = (ctx: ExtensionCtx | null, state: TernBotRunState) => {
+	const updateTitleAndRuntime = (ctx: ExtensionCtx | null, state: TernBotRunState, activity?: string) => {
 		currentState = state;
 		if (!role || !isMainSession) return;
 		const reg = loadRegistry(ctx?.cwd);
 		const bot = role === "bot" ? reg.bots[botId] : null;
 		const icon = role === "primary" ? "✨" : bot?.icon ?? "🤖";
 		const name = role === "primary" ? "Primary" : bot?.name ?? botId;
-		const suffix = state === "working" ? " · working" : state === "blocked" ? " · needs input" : "";
+		const suffix = state === "working" ? ` · ${activity ?? "working"}` : state === "blocked" ? " · needs input" : "";
 		try {
 			ctx?.ui?.setTitle?.(`${icon} ${name}${suffix}`);
 		} catch {
@@ -403,6 +403,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				socketPath: socketHandle.socketPath,
 				recordsReplies: true,
 				state,
+				...(state === "working" && activity ? { activity } : {}),
 				updatedAt: new Date().toISOString(),
 			});
 		}
@@ -429,6 +430,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 					deliverAs: req.deliverAs ?? "steer",
 					attribution: "agent",
 				});
+				// Working from the moment the message is accepted, not when the model starts.
+				if (currentState !== "blocked") updateTitleAndRuntime(activeCtx, "working", "reading your message");
 				return { ok: true, botId, state: currentState, delivered: true };
 			} catch (err) {
 				return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -572,7 +575,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
-		updateTitleAndRuntime(ctx, "working");
+		updateTitleAndRuntime(ctx, "working", "thinking");
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -606,6 +609,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("tool_approval_resolved", async (_event, ctx) => {
 		updateTitleAndRuntime(ctx, "working");
+	});
+
+	pi.on("tool_call", async (event, ctx) => {
+		const tool = asString(event?.toolName);
+		if (tool && currentState === "working") updateTitleAndRuntime(ctx, "working", `running ${tool}`);
 	});
 
 	pi.on("tool_call", async (event, ctx) => {
