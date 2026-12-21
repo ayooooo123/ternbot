@@ -58,6 +58,13 @@ const STATUS: Record<string, string> = {
 	offline: "Offline",
 	connecting: "Connecting…",
 };
+/** Avatar status dot tone per run state; sleeping and offline draw no dot. */
+const PRESENCE: Record<string, string> = {
+	blocked: "warning",
+	working: "pending",
+	idle: "success",
+	native: "info",
+};
 const SYMBOL: Record<string, string> = {
 	primary: "sparkle",
 	scout: "compass",
@@ -1518,11 +1525,18 @@ class TernBotHubApp {
 
 	// ── View rendering (1:1 Hub 0.6.0 parity + native composerPart bar) ───
 
-	private portrait(preset: string, state: string): TspTreeNode {
-		return uiEl("div", { class: `tb-portrait tb-${preset}` }, [
-			uiNode("icon", { name: SYMBOL[preset] ?? "user" }),
-			uiEl("span", { class: `tb-presence tb-${state}` }),
-		]);
+	/** A bot's mark: a tile seeded by its id, its preset's icon, and a presence dot. */
+	private portrait(preset: string, state: string, id = this.s.selected, size = "md", nodeId?: string): TspTreeNode {
+		return uiNode("avatar", {
+			...(nodeId ? { id: nodeId } : {}),
+			variant: "square",
+			text: id,
+			seed: id,
+			icon: SYMBOL[preset] ?? "user",
+			size,
+			...(PRESENCE[state] ? { status: PRESENCE[state] } : {}),
+			title: `@${id} · ${STATUS[state] ?? state}`,
+		});
 	}
 
 	/** What a working bot does now ("running bash"), from its runtime record. */
@@ -1567,7 +1581,7 @@ class TernBotHubApp {
 				actions: { click: `select:${id}`, menu },
 			},
 			[
-				this.portrait(preset, state),
+				this.portrait(preset, state, id),
 				uiEl("div", { class: "tb-label" }, [
 					uiEl("span", { class: "tb-name", text: name }),
 					uiEl("span", {
@@ -1781,6 +1795,12 @@ class TernBotHubApp {
 			const author = item.side === "end" ? "You" : item.author;
 			const view = views.get(item.id);
 			const msgChildren: TspTreeNode[] = [];
+			const avatarId = item.side === "start" && previous !== author ? `av-${item.id}` : undefined;
+			if (avatarId) {
+				const info = item.botId === "primary" ? this.s.primary : findBot(this.s.bots, item.botId);
+				const preset = item.botId === "primary" ? "primary" : (info as BotInfo | undefined)?.preset ?? "custom";
+				msgChildren.push(this.portrait(preset, info?.state ?? "sleeping", item.botId, "sm", avatarId));
+			}
 			if (item.attachments && item.attachments.length > 0) {
 				const attNodes = item.attachments.map((att, idx) =>
 					this.attachmentNode(att, `msg-att-${idx + 1}`, false),
@@ -1797,7 +1817,7 @@ class TernBotHubApp {
 			if (item.text.trim()) {
 				msgChildren.push(uiMd(item.text));
 			}
-			if (msgChildren.length === 0) {
+			if (msgChildren.length === (avatarId ? 1 : 0)) {
 				msgChildren.push(uiMd("(empty message)"));
 			}
 			messages.push(
@@ -1810,6 +1830,7 @@ class TernBotHubApp {
 						author,
 						time: formatShortTime(item.createdAt),
 						continued: previous === author,
+						...(avatarId ? { avatar: avatarId } : {}),
 						...(view ? receiptProps(view, item.id) : {}),
 					},
 					msgChildren,
