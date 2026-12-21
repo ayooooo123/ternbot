@@ -192,9 +192,9 @@ end)
 
 -- Panes at least this many cells wide show the Team rail; narrower ones use the Team sheet.
 local WIDE_COLS = 90
-local GROUP_HEADS = { "Needs you", "Working", "Ready", "Sleeping", "Other" }
+local GROUP_HEADS = { "Needs you", "Working", "Ready", "In OMP", "Sleeping", "Other" }
 local STATUS = {
-	blocked = "Needs you", working = "Working", idle = "Ready", sleeping = "Sleeping",
+	blocked = "Needs you", working = "Working", idle = "Ready", native = "In OMP", sleeping = "Sleeping",
 	offline = "Offline", connecting = "Connecting…",
 }
 local SYMBOL = { primary = "sparkle", scout = "compass", ship = "rocket", lab = "activity", fleet = "layers" }
@@ -293,10 +293,10 @@ local function nextUniqueName(bots: { BotInfo }, base: string): string
 	return base .. "-new"
 end
 
-local PRIORITY: { [string]: number } = { blocked = 1, working = 2, idle = 3, sleeping = 4 }
+local PRIORITY: { [string]: number } = { blocked = 1, working = 2, idle = 3, native = 4, sleeping = 5 }
 
 local function sortByUrgency(a: BotInfo, b: BotInfo): boolean
-	local pa, pb = PRIORITY[a.state] or 5, PRIORITY[b.state] or 5
+	local pa, pb = PRIORITY[a.state] or #GROUP_HEADS, PRIORITY[b.state] or #GROUP_HEADS
 	return if pa == pb then a.id < b.id else pa < pb
 end
 
@@ -435,8 +435,9 @@ end
 type Starter = { label: string, text: string }
 local starters: { [string]: { Starter } } = {
 	primary = {
+		{ label = "Today", text = "Plan today using only tasks and deadlines I’ve shared in this chat. Pick up to three priorities, the first step and any follow-ups due. Ask about missing details. Don’t open other apps or take action." },
 		{ label = "Brief me", text = "Give me a three-line status update." },
-		{ label = "Needs attention", text = "What needs my attention?" },
+		{ label = "Follow up", text = "From this chat, list what I owe people and what I’m waiting on. Draft a short follow-up for the most time-sensitive item. Don’t contact anyone." },
 	},
 	blocked = {
 		{ label = "What’s blocked?", text = "Summarize the blocker in two lines." },
@@ -481,6 +482,10 @@ local function sendText(s: State, text: string, cx: BlockCx)
 		return
 	end
 	local recipient = s.selected
+	local target = if recipient == "primary" then s.primary else findBot(s.bots, recipient)
+	if not target or target.state == "native" then
+		return
+	end
 	local draft = s.drafts[recipient]
 	local revision = draft.revision
 	runCli(s, { "send", recipient, trimmed }, "Sending to @" .. recipient .. "…", cx, function()
@@ -638,24 +643,48 @@ local function portrait(preset: string, state: string): Node
 	})
 end
 
-local function member(s: State, id: string, name: string, preset: string, state: string, session: string): Node
-	local selected = s.selected == id
+local function chatAction(id: string, state: string, pane: string?): string?
+	if state == "sleeping" or type(pane) ~= "string" or not string.match(pane, "^%d+$") then
+		return nil
+	end
+	return "chat:" .. id .. ":" .. pane
+end
+
+local function member(s: State, id: string, name: string, preset: string, state: string, session: string, pane: string?): Node
+	local open = if s.botsTab then chatAction(id, state, pane) else nil
+	local directory = s.botsTab and s.activeSheet == "team"
+	local selected = s.selected == id and not directory
 	local draft = s.drafts[id]
 	local hasDraft = draft and draft.text ~= ""
-	return ui.el("button", {
+	local label = if open then "Open " .. name .. " in OMP" else name .. " · @" .. id
+	local detail = if id == "primary" then (STATUS[state] or state) .. " · " .. session else session
+	if open and directory then
+		detail = "Open in OMP · " .. detail
+	end
+	local contact = ui.el("button", {
 		key = "contact-" .. id, class = if selected then "tb-member tb-selected" else "tb-member",
-		title = name .. " · @" .. id,
-		aria = name .. " · " .. (STATUS[state] or state) .. " · " .. session,
-		attrs = { ["aria-pressed"] = selected },
-		actions = { click = "select:" .. id },
+		title = label, aria = label .. " · " .. (STATUS[state] or state) .. " · " .. session,
+		attrs = if open then { ["aria-disabled"] = s.busy } else { ["aria-pressed"] = selected },
+		actions = if open and s.busy then nil else { click = open or "select:" .. id },
 	}, {
 		portrait(preset, state),
 		ui.el("div", { class = "tb-label" }, {
 			ui.el("span", { class = "tb-name", text = name }),
 			ui.el("span", {
 				class = if hasDraft then "tb-detail tb-draft" else "tb-detail",
-				text = if hasDraft then "Draft" elseif id == "primary" then (STATUS[state] or state) .. " · " .. session else session,
+				text = if hasDraft then "Draft" else detail,
 			}),
+		}),
+	})
+	if not open or state == "native" then
+		return contact
+	end
+	local quick = if hasDraft then "Continue draft for " .. name else "Quick reply to " .. name
+	return ui.node("row", { key = "route-" .. id, role = "tb-route", gap = "none", align = "center" }, {
+		contact,
+		ui.button(if directory then "Reply" else "", {
+			key = "quick-" .. id, icon = "message", title = quick, aria = quick, variant = "quiet",
+			shrink = 0, actions = { click = "select:" .. id },
 		}),
 	})
 end
@@ -663,10 +692,10 @@ end
 local function teamNav(s: State): Node
 	local primary = s.primary
 	local nodes = { member(s, "primary", "Primary", "primary", if primary then primary.state else "sleeping",
-		if primary then primary.ternSession else "TernBot") }
+		if primary then primary.ternSession else "TernBot", if primary then primary.ternPane else nil) }
 	local last = 0
 	for _, bot in s.bots do
-		local group = PRIORITY[bot.state] or 5
+		local group = PRIORITY[bot.state] or #GROUP_HEADS
 		if group ~= last then
 			last = group
 			table.insert(nodes, ui.el("div", {
@@ -674,7 +703,7 @@ local function teamNav(s: State): Node
 				text = GROUP_HEADS[group],
 			}))
 		end
-		table.insert(nodes, member(s, bot.id, bot.name, bot.preset, bot.state, bot.ternSession))
+		table.insert(nodes, member(s, bot.id, bot.name, bot.preset, bot.state, bot.ternSession, bot.ternPane))
 	end
 	return ui.node("col", { key = "team-nav", gap = "none" }, nodes)
 end
@@ -726,7 +755,7 @@ local function nextReview(s: State): Node?
 	})
 end
 
-local function heading(s: State, cols: number, name: string, preset: string, state: string, session: string): Node
+local function heading(s: State, cols: number, name: string, preset: string, state: string, session: string, pane: string?): Node
 	local connected = s.lastSnapshotRaw ~= ""
 	local switcher = connected and cols < WIDE_COLS
 	local status = STATUS[state] or state
@@ -749,12 +778,15 @@ local function heading(s: State, cols: number, name: string, preset: string, sta
 	}
 	if connected then
 		local asleep = state == "sleeping"
-		local act = if s.selected == "primary" then "spawn:primary" else "wake:" .. s.selected
-		local hint = if asleep then "Wake " .. name else "Open the full chat in its tab"
-		table.insert(items, ui.button(if asleep then "Wake" elseif cols < 45 then "" else "Full chat", {
-			key = "full", icon = if asleep then "power" else "open", variant = "quiet",
-			disabled = s.busy, shrink = 0, title = hint, aria = hint, actions = { click = act },
-		}))
+		local act = if asleep then (if s.selected == "primary" then "spawn:primary" else "wake:" .. s.selected)
+			else chatAction(s.selected, state, pane)
+		if act then
+			local hint = if asleep then "Wake " .. name else "Open the full chat in OMP"
+			table.insert(items, ui.button(if asleep then "Wake" elseif cols < 45 then "" else "Full chat", {
+				key = "full", icon = if asleep then "power" else "open", variant = "quiet",
+				disabled = s.busy, shrink = 0, title = hint, aria = hint, actions = { click = act },
+			}))
+		end
 		table.insert(items, ui.button("", {
 			key = "manage", icon = "more", variant = "quiet", title = "Manage " .. name,
 			aria = "Manage " .. name, shrink = 0, actions = { click = "sheet:inspect" },
@@ -783,6 +815,8 @@ local function thread(s: State, recipient: string, name: string, state: string, 
 			text = s.snapshotError or "You can write a draft while you wait."
 		elseif s.feedFor ~= s.selected then
 			title, text = if s.snapshotError then "Messages unavailable" else "Loading messages…", name
+		elseif state == "native" then
+			title, text = "Continue in OMP", "Quick replies are offline. Use the existing tab in Tern."
 		elseif state == "sleeping" then
 			title, text = "This bot is asleep", "Send a message to wake it."
 		elseif state == "blocked" then
@@ -818,6 +852,8 @@ local function composer(s: State, cx: BlockCx, recipient: string, name: string, 
 	local dock: { Node } = {}
 	if s.notice then
 		table.insert(dock, ui.node("shimmer", { key = "progress", text = s.notice }))
+	elseif state == "native" then
+		table.insert(dock, ui.text({ ui.span("Draft only · Reply in the OMP tab", "muted") }))
 	elseif idle and cx.rows >= 22 and s.lastSnapshotRaw ~= "" then
 		local group = if starters[state] then state elseif starters[preset] then preset else "custom"
 		local shortcuts: { Node } = {}
@@ -830,8 +866,8 @@ local function composer(s: State, cx: BlockCx, recipient: string, name: string, 
 		table.insert(dock, ui.node("row", { key = recipient .. "quick-starters", role = "tb-starters", gap = "sm" }, shortcuts))
 	end
 	local connected = s.lastSnapshotRaw ~= ""
-	local available = connected and not s.busy and not s.activeSheet
-	local prompt = if not connected then "Draft for " elseif state == "sleeping" then "Wake and message " else "Message "
+	local available = connected and state ~= "native" and not s.busy and not s.activeSheet
+	local prompt = if not connected or state == "native" then "Draft for " elseif state == "sleeping" then "Wake and message " else "Message "
 	table.insert(dock, ui.node("editor", {
 		key = recipient .. "quick-reply", role = "tb-entry", maxLines = if cx.rows < 22 then 2 else 5,
 		text = draft.text, cursor = draft.cursor,
@@ -995,7 +1031,7 @@ local hub: BlockDef<State> = {
 
 		if s.botsTab and s.activeSheet == "team" and connected and not wide then
 			table.insert(mainNodes, ui.node("row", { key = "head", role = "tb-heading", justify = "between" }, {
-				ui.el("span", { text = "Bots", class = "tb-title" }),
+				ui.el("span", { text = if s.busy and s.notice then s.notice else "Bots", class = "tb-title" }),
 				newBotButton(s),
 			}))
 			table.insert(mainNodes, ui.node("scroll", {
@@ -1004,7 +1040,8 @@ local hub: BlockDef<State> = {
 			return { main = ui.node("col", { gap = "sm", grow = 1 }, mainNodes) }
 		end
 
-		local conversation = { heading(s, cx.cols, selectedName, selectedPreset, selectedState, selectedSession) }
+		local selectedPane = if selectedBot then selectedBot.ternPane elseif s.selected == "primary" and s.primary then s.primary.ternPane else nil
+		local conversation = { heading(s, cx.cols, selectedName, selectedPreset, selectedState, selectedSession, selectedPane) }
 		if not wide then
 			local review = nextReview(s)
 			if review then
@@ -1049,7 +1086,7 @@ local hub: BlockDef<State> = {
 						key = "browser", icon = "globe", disabled = s.busy, actions = { click = "browser:" .. sb.id },
 					}),
 				}
-				if sb.state ~= "sleeping" then
+				if sb.state ~= "sleeping" and sb.state ~= "native" then
 					table.insert(manageBtns, ui.button("Stop", {
 						key = "stop", icon = "stop", disabled = s.busy, actions = { click = "stop:" .. sb.id },
 					}))
@@ -1314,6 +1351,19 @@ local hub: BlockDef<State> = {
 				return
 			elseif name == "create_submit" then
 				submitCustomCreate(s, cx)
+				return
+			elseif string.sub(name, 1, 5) == "chat:" then
+				if s.activeSheet and s.activeSheet ~= "team" then
+					return
+				end
+				local id, pane = string.match(name, "^chat:([%w_-]+):(%d+)$")
+				if id and pane then
+					local args = { "open-chat", id, pane }
+					if type(ev.window) == "string" then
+						table.insert(args, ev.window)
+					end
+					runCli(s, args, "Opening OMP…", cx)
+				end
 				return
 			elseif name == "spawn:primary" then
 				closeSheet(s)
