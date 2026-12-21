@@ -60,6 +60,8 @@ export interface TernBotRuntimeRecord {
 	activity?: string;
 	lastSummary?: string;
 	recordsReplies?: boolean;
+	/** The registered session whose Hub thread the harness writes replies to: the bot's own, or the one its live session continues after compaction. */
+	threadSessionId?: string;
 	updatedAt: string;
 }
 
