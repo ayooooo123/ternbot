@@ -349,11 +349,14 @@ function sessionHeader(file: string): { id?: string; continuationOf?: string } |
 }
 
 // Compaction starts a new file whose header continues the old session. True when
-// `file` is session `id` or continues it through files in the same folder.
+// `file` is session `id` or continues it through files in the same folder. A long-lived
+// bot compacts without limit, so the walk ends only at the chain's root or a repeated file.
 export function continuesSession(file: string, id: string): boolean {
 	const dir = dirname(file);
+	const seen = new Set<string>();
 	let names: string[] | null = null;
-	for (let path: string | undefined = file, hops = 0; path && hops < 16; hops++) {
+	for (let path: string | undefined = file; path && !seen.has(path); ) {
+		seen.add(path);
 		const head = sessionHeader(path);
 		if (head?.id === id) return true;
 		const prev = head?.continuationOf;
