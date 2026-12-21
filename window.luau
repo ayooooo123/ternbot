@@ -18,14 +18,22 @@ end
 local function openOrFocusHub(cx: WindowCx): boolean
 	local fallback: number? = nil
 	for _, pane in cx.session:panes() do
-		if pane.block == HUB then
-			cx.layout:focus(pane.pane)
-			return true
-		end
-		-- Older pane listings may omit the qualified block kind.
-		if pane.block == nil and (pane.kind == "plugin" or (pane.kind == nil and pane.program == nil))
-			and isHubTitle(pane.title) then
-			fallback = pane.pane
+		local unidentified = not pane.block and (pane.kind == "plugin" or (not pane.kind and not pane.program))
+			and isHubTitle(pane.title)
+		if pane.block == HUB or unidentified then
+			-- A package reload can leave the old surface in an existing tab.
+			-- Inspect only layout keys, not messages or drafts.
+			local tree = cx.session:surface(pane.pane, { depth = 1, nodes = 5 })
+			if type(tree) == "table" and tree.main and tree.main.c then
+				for _, child in tree.main.c do
+					if child.id == "main.conversation" or child.id == "main.body" then
+						cx.layout:focus(pane.pane)
+						return true
+					end
+				end
+			else
+				fallback = pane.pane
+			end
 		end
 	end
 	if fallback then

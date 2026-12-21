@@ -63,6 +63,8 @@ type State = {
 	bots: { BotInfo },
 	sessions: { string },
 	feed: { FeedItem },
+	feedFor: string?,
+	botsTab: boolean?,
 	suggestions: { Suggestion },
 	lastSnapshotRaw: string,
 	snapshotVersion: number,
@@ -349,11 +351,12 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 	end
 	s.snapshotVersion += 1
 	local version = s.snapshotVersion
-	tern.process.run({ BUN_BIN, CLI_PATH, "snapshot" }, { timeout_ms = 4000 }, function(res)
+	local recipient = s.selected
+	tern.process.run({ BUN_BIN, CLI_PATH, "snapshot", recipient }, { timeout_ms = 4000 }, function(res)
 		if s.unmounted or version ~= s.snapshotVersion then
 			return
 		end
-		if not forceRender and not s.snapshotError and res.status == 0
+		if not forceRender and not s.snapshotError and res.status == 0 and s.feedFor == recipient
 			and s.lastSnapshotRaw ~= "" and res.stdout == s.lastSnapshotRaw then
 			return
 		end
@@ -370,6 +373,7 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 			table.sort(s.bots, sortByUrgency)
 			s.sessions = parsed.sessions or { "TernBot" }
 			s.feed = parsed.feed or {}
+			s.feedFor = recipient
 			s.suggestions = parsed.suggestions or {}
 			s.snapshotError = nil
 
@@ -382,6 +386,7 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 			if not s.drafts[s.selected] then
 				selectBot(s, "primary")
 				cx:save()
+				refreshSnapshot(s, cx, true)
 			end
 			updateWidgetFromSnapshot(s.primary, s.bots)
 		else
@@ -776,6 +781,8 @@ local function thread(s: State, recipient: string, name: string, state: string, 
 		if s.lastSnapshotRaw == "" then
 			title = if s.snapshotError then "No connection" else "Getting your team…"
 			text = s.snapshotError or "You can write a draft while you wait."
+		elseif s.feedFor ~= s.selected then
+			title, text = if s.snapshotError then "Messages unavailable" else "Loading messages…", name
 		elseif state == "sleeping" then
 			title, text = "This bot is asleep", "Send a message to wake it."
 		elseif state == "blocked" then
@@ -848,7 +855,7 @@ local function composer(s: State, cx: BlockCx, recipient: string, name: string, 
 end
 
 local features: { "edit" | "send" | "undo" } = { "edit", "send" }
-tern.block.define("hub", {
+local hub: BlockDef<State> = {
 	mode = "screen",
 	font = "sans",
 	features = features,
@@ -943,7 +950,7 @@ tern.block.define("hub", {
 	end,
 
 	view = function(s: State, cx)
-		local okView, resView = pcall(function()
+		local okView, resView = pcall(function(): BlockView
 		local mainNodes: { Node } = {}
 		local connected = s.lastSnapshotRaw ~= ""
 		local wide = connected and cx.cols >= WIDE_COLS
@@ -984,6 +991,17 @@ tern.block.define("hub", {
 					ui.text({ ui.span(errorText, "muted") }),
 				})
 			)
+		end
+
+		if s.botsTab and s.activeSheet == "team" and connected and not wide then
+			table.insert(mainNodes, ui.node("row", { key = "head", role = "tb-heading", justify = "between" }, {
+				ui.el("span", { text = "Bots", class = "tb-title" }),
+				newBotButton(s),
+			}))
+			table.insert(mainNodes, ui.node("scroll", {
+				key = "contacts", role = "tb-directory", grow = 1, basis = 0, aria = "Bots",
+			}, { teamNav(s) }))
+			return { main = ui.node("col", { gap = "sm", grow = 1 }, mainNodes) }
 		end
 
 		local conversation = { heading(s, cx.cols, selectedName, selectedPreset, selectedState, selectedSession) }
@@ -1111,7 +1129,7 @@ tern.block.define("hub", {
 					ui.node("col", { key = "manage-body", gap = "md" }, sheetBody),
 				}),
 			})
-		elseif s.activeSheet == "team" and not wide then
+		elseif s.activeSheet == "team" and connected and not wide then
 			layerNode = ui.col({
 				ui.node("overlay", {
 					key = "team-sheet",
@@ -1271,9 +1289,13 @@ tern.block.define("hub", {
 				if s.activeSheet and s.activeSheet ~= "team" then
 					return
 				end
+				local before = s.selected
 				selectBot(s, string.sub(name, 8))
 				closeSheet(s)
 				cx:render()
+				if before ~= s.selected then
+					refreshSnapshot(s, cx, true)
+				end
 				return
 			elseif s.busy then
 				return
@@ -1389,6 +1411,7 @@ tern.block.define("hub", {
 					idx = idx < #ids and (idx + 1) or 1
 				end
 				selectBot(s, ids[idx])
+				refreshSnapshot(s, cx, true)
 				return true
 			end
 			return false
@@ -1472,6 +1495,27 @@ tern.block.define("hub", {
 	end,
 
 	save = function(s: State)
-		return { selected = s.selected, targetSession = s.targetSession }
+		return { selected = s.selected, targetSession = s.targetSession, browsing = s.botsTab and s.activeSheet == "team" }
 	end,
-})
+}
+
+tern.block.define("hub", hub)
+
+-- Remote clients get manifest blocks from the host, not its window commands.
+local bots: BlockDef<State> = table.clone(hub)
+bots.init = function(cx, args, saved)
+	local s = hub.init(cx, args, saved)
+	s.botsTab = true
+	if cx.cols < WIDE_COLS and (not saved or saved.browsing) then
+		s.activeSheet = "team"
+	end
+	return s
+end
+bots.title = function(s)
+	if s.activeSheet == "team" then
+		return "Bots"
+	end
+	local bot = findBot(s.bots, s.selected)
+	return "Bots · " .. (if bot then bot.name elseif s.selected == "primary" then "Primary" else "@" .. s.selected)
+end
+tern.block.define("bots", bots)
