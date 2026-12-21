@@ -5,6 +5,7 @@ local HOME = tern.getenv("HOME") or ""
 local BUN_BIN = tern.getenv("TERNBOT_BUN") or (if tern.runtime.os == "macos" then "/opt/homebrew/bin/bun" else "bun")
 local CLI_PATH = HOME .. "/.omp/agent/ternbot/cli.ts"
 local HUB = "ternbot.hub"
+local HUB_CMD = 'exec "${TERNBOT_HUB_LAUNCH:-$HOME/.omp/agent/ternbot/hub-launch.sh}"'
 local HUB_UNAVAILABLE = "The TernBot host plugin is not loaded on this host."
 
 local function isHubTitle(title: string): boolean
@@ -15,30 +16,44 @@ local function isHubTitle(title: string): boolean
 	return state == "live" or state == "working" or state == "blocked"
 end
 
+local function isHubSurface(cx: WindowCx, paneId: number): boolean
+	-- Inspect only top-level layout keys, never messages or drafts.
+	local tree = cx.session:surface(paneId, { depth = 1, nodes = 5 })
+	if type(tree) == "table" and tree.main and tree.main.c then
+		for _, child in tree.main.c do
+			if child.id == "main.conversation" or child.id == "main.body" then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 local function openOrFocusHub(cx: WindowCx): boolean
 	local fallback: number? = nil
+	-- Prefer an existing PTY TSP Hub tab (supports native iOS/Android/Web + picker & OSC 5522 paste).
 	for _, pane in cx.session:panes() do
-		local unidentified = not pane.block and (pane.kind == "plugin" or (not pane.kind and not pane.program))
-			and isHubTitle(pane.title)
-		if pane.block == HUB or unidentified then
-			-- A package reload can leave the old surface in an existing tab.
-			-- Inspect only layout keys, not messages or drafts.
-			local tree = cx.session:surface(pane.pane, { depth = 1, nodes = 5 })
-			if type(tree) == "table" and tree.main and tree.main.c then
-				for _, child in tree.main.c do
-					if child.id == "main.conversation" or child.id == "main.body" then
-						cx.layout:focus(pane.pane)
-						return true
-					end
-				end
-			else
-				fallback = pane.pane
+		local isPtyHub = not pane.block and (pane.program == "ternbot" or isHubTitle(pane.title))
+		if isPtyHub then
+			if isHubSurface(cx, pane.pane) then
+				cx.layout:focus(pane.pane)
+				return true
 			end
+			fallback = pane.pane
 		end
 	end
 	if fallback then
 		cx.layout:focus(fallback)
 		return true
+	end
+	-- Open the native PTY TSP Hub on the connected host (works from Mac, iOS, Android, and Web).
+	if cx.hosts and cx.hosts.terminal then
+		local ok, paneId = pcall(function()
+			return cx.hosts:terminal(nil, { command = HUB_CMD })
+		end)
+		if ok and paneId ~= nil then
+			return true
+		end
 	end
 	if cx:new_block(HUB, nil, "tab") == nil then
 		cx:toast("error", "TernBot Hub is unavailable", HUB_UNAVAILABLE)
