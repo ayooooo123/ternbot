@@ -326,15 +326,39 @@ if tern.carly and tern.carly.export then
 	end)
 
 	tern.carly.export("send_bot", {
-		sig = "send_bot(bot: string, text: string) -> string",
-		doc = "Steer a TernBot (e.g. 'primary', 'scout') immediately over Unix socket, waking it if sleeping.",
-	}, function(bot, text, cx, call)
-		local target = tostring(bot or "primary")
-		local msg = tostring(text or "")
-		if #msg == 0 then
-			return call:fail("text is required")
+		sig = "send_bot(bot: string, text: string, attachments?: { string }) -> string",
+		doc = "Steer a TernBot (e.g. 'primary', 'scout') immediately over Unix socket, with optional file/image attachment paths, waking it if sleeping.",
+	}, function(...: any)
+		local n = select("#", ...)
+		if n < 2 then
+			return
 		end
-		return control(cx, { BUN_BIN, CLI_PATH, "send", target, msg }, 15000, call)
+		local cx = select(n - 1, ...)
+		local call = select(n, ...)
+		local bot = if n >= 3 then select(1, ...) else nil
+		local text = if n >= 4 then select(2, ...) else nil
+		local attachments = if n >= 5 then select(3, ...) else nil
+		local target = tostring(bot or "primary")
+		local msg = if type(text) == "string" then text else ""
+		local argv = { BUN_BIN, CLI_PATH, "send", target }
+		local attachCount = 0
+		if type(attachments) == "table" then
+			for _, p in attachments do
+				if type(p) == "string" and #p > 0 then
+					table.insert(argv, "--attach")
+					table.insert(argv, p)
+					attachCount += 1
+				end
+			end
+		end
+		if #msg == 0 and attachCount == 0 then
+			return call:fail("text or attachments is required")
+		end
+		if #msg > 0 then
+			table.insert(argv, "--")
+			table.insert(argv, msg)
+		end
+		return control(cx, argv, 15000, call)
 	end)
 
 	tern.carly.export("wake_bot", {

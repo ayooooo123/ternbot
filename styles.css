@@ -255,6 +255,14 @@
   font-weight: 500;
 }
 [data-surface^="plugin.ternbot."] [data-role="tb-starters"] .sf-button:hover { background: var(--fill-2); color: var(--t1); }
+[data-surface^="plugin.ternbot."] [data-role="tb-attachments"] {
+  padding: 2px 2px 0;
+  gap: 6px;
+}
+[data-surface^="plugin.ternbot."] [data-role="tb-msg-attachments"] {
+  margin-bottom: 6px;
+  gap: 6px;
+}
 [data-surface^="plugin.ternbot."].sf-dock .sf-editor[data-role="tb-entry"] {
   align-items: center;
   background: var(--fill-1);

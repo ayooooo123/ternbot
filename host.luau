@@ -30,6 +30,16 @@ type PrimaryInfo = {
 	ternPane: string?,
 }
 
+type Attachment = {
+	path: string,
+	name: string,
+	mimeType: string,
+	size: number,
+	kind: string, -- "image" | "file"
+	source: string?,
+	label: string?,
+}
+
 type FeedItem = {
 	id: string,
 	botId: string,
@@ -37,6 +47,7 @@ type FeedItem = {
 	icon: string,
 	side: string,
 	text: string,
+	attachments: { Attachment }?,
 	ternSession: string,
 	createdAt: string,
 }
@@ -56,6 +67,7 @@ type Draft = {
 	text: string,
 	cursor: number,
 	revision: number,
+	attachments: { Attachment },
 }
 
 type State = {
@@ -72,12 +84,18 @@ type State = {
 	targetSession: string,
 	selected: string,
 	selectionVersion: number,
-	activeSheet: string?, -- nil | "spawn" | "inspect" (Manage) | "team" (narrow switcher)
+	activeSheet: string?, -- nil | "spawn" | "inspect" (Manage) | "team" (narrow switcher) | "attach"
 	confirmDelete: string?,
 	openMenu: string?,
 	drafts: { [string]: Draft },
 	focusedField: string,
 	form: { [string]: Draft },
+	attachInput: Draft,
+	attachError: string?,
+	recentFiles: { Attachment },
+	recentLoading: boolean,
+	blobCache: { [string]: string },
+	blobCacheOrder: { string },
 	newPreset: string,
 	project: Suggestion?,
 	busy: boolean,
@@ -300,6 +318,224 @@ local function sortByUrgency(a: BotInfo, b: BotInfo): boolean
 	return if pa == pb then a.id < b.id else pa < pb
 end
 
+local MAX_ATTACHMENTS = 12
+local MAX_PREVIEW_BYTES = 4 * 1024 * 1024
+local MAX_BLOB_CACHE = 128
+
+local function newEmptyDraft(): Draft
+	return { text = "", cursor = 0, revision = 0, attachments = {} }
+end
+
+local function targetCwd(s: State): string
+	local bot = if s.selected ~= "primary" then findBot(s.bots, s.selected) else nil
+	if bot and type(bot.cwd) == "string" and #bot.cwd > 0 then
+		return bot.cwd
+	end
+	if s.primary and type(s.primary.cwd) == "string" and #s.primary.cwd > 0 then
+		return s.primary.cwd
+	end
+	return HOME
+end
+
+local function formatByteSize(bytes: number?): string
+	local n = tonumber(bytes) or 0
+	if n < 1000 then
+		return string.format("%d B", math.floor(n))
+	elseif n < 1000000 then
+		return string.format("%.1f KB", n / 1000)
+	elseif n < 1000000000 then
+		return string.format("%.1f MB", n / 1000000)
+	end
+	return string.format("%.2f GB", n / 1000000000)
+end
+
+local function cacheBlobEntry(s: State, cacheKey: string, val: string)
+	if s.blobCache[cacheKey] == nil then
+		while #s.blobCacheOrder >= MAX_BLOB_CACHE do
+			local oldest = table.remove(s.blobCacheOrder, 1)
+			if oldest then
+				s.blobCache[oldest] = nil
+			end
+		end
+		table.insert(s.blobCacheOrder, cacheKey)
+	end
+	s.blobCache[cacheKey] = val
+end
+
+local function imageBlob(s: State, cx: BlockCx, att: Attachment): string?
+	if att.kind ~= "image" or type(att.path) ~= "string" or #att.path == 0 then
+		return nil
+	end
+	local size = tonumber(att.size) or 0
+	if size <= 0 or size > MAX_PREVIEW_BYTES then
+		return nil
+	end
+	local cacheKey = att.path .. ":" .. tostring(size)
+	local cached = s.blobCache[cacheKey]
+	if cached ~= nil then
+		return if cached ~= "" then cached else nil
+	end
+	local okRead, bytes = pcall(tern.fs.read, att.path, MAX_PREVIEW_BYTES)
+	if okRead and type(bytes) == "string" and #bytes > 0 then
+		local mime = if type(att.mimeType) == "string" and #att.mimeType > 0 then att.mimeType else "image/png"
+		local okBlob, id = pcall(function()
+			return cx:blob(bytes, mime)
+		end)
+		if okBlob and type(id) == "string" and #id > 0 then
+			cacheBlobEntry(s, cacheKey, id)
+			return id
+		end
+	end
+	cacheBlobEntry(s, cacheKey, "")
+	return nil
+end
+
+local function addAttachmentsToDraft(draft: Draft, incoming: { Attachment }): (number, string?)
+	local added = 0
+	for _, att in incoming do
+		local exists = false
+		for _, cur in draft.attachments do
+			if cur.path == att.path then
+				exists = true
+				break
+			end
+		end
+		if not exists then
+			if #draft.attachments >= MAX_ATTACHMENTS then
+				return added, string.format("At most %d attachments per message.", MAX_ATTACHMENTS)
+			end
+			table.insert(draft.attachments, att)
+			added += 1
+		end
+	end
+	if added > 0 then
+		draft.revision += 1
+	end
+	return added, nil
+end
+
+local function attachmentKey(att: Attachment): string
+	return string.sub(tern.sha256(att.path), 1, 12)
+end
+
+local function removeAttachmentFromDraft(draft: Draft, idx: number): boolean
+	if idx < 1 or idx > #draft.attachments then
+		return false
+	end
+	table.remove(draft.attachments, idx)
+	draft.revision += 1
+	return true
+end
+
+local function removeAttachmentByKey(draft: Draft, keyHex: string): boolean
+	for idx, att in draft.attachments do
+		if attachmentKey(att) == keyHex then
+			return removeAttachmentFromDraft(draft, idx)
+		end
+	end
+	return false
+end
+
+local function decodePercent(s: string): string
+	return (string.gsub(s, "%%(%x%x)", function(hex)
+		local n = tonumber(hex, 16)
+		return if n then string.char(n) else "%" .. hex
+	end))
+end
+
+local function splitShellTokens(raw: string): { string }
+	local tokens: { string } = {}
+	local i = 1
+	local len = #raw
+	while i <= len do
+		while i <= len and string.match(string.sub(raw, i, i), "%s") do
+			i += 1
+		end
+		if i > len then
+			break
+		end
+		local parts: { string } = {}
+		local quote: string? = nil
+		while i <= len do
+			local ch = string.sub(raw, i, i)
+			if quote then
+				if ch == quote then
+					quote = nil
+					i += 1
+				elseif ch == "\\" and quote == "\"" and i < len then
+					table.insert(parts, string.sub(raw, i + 1, i + 1))
+					i += 2
+				else
+					table.insert(parts, ch)
+					i += 1
+				end
+			else
+				if string.match(ch, "%s") then
+					break
+				elseif ch == "'" or ch == "\"" then
+					quote = ch
+					i += 1
+				elseif ch == "\\" and i < len then
+					table.insert(parts, string.sub(raw, i + 1, i + 1))
+					i += 2
+				else
+					table.insert(parts, ch)
+					i += 1
+				end
+			end
+		end
+		local tok = table.concat(parts)
+		if #tok > 0 then
+			table.insert(tokens, tok)
+		end
+	end
+	return tokens
+end
+
+local function normalizePathCandidate(token: string, cwd: string): string?
+	if string.sub(token, 1, 7) == "file://" then
+		local rest = string.sub(token, 8)
+		if string.sub(rest, 1, 9) == "localhost" then
+			rest = string.sub(rest, 10)
+		end
+		if string.sub(rest, 1, 1) == "/" then
+			return decodePercent(rest)
+		end
+		return nil
+	end
+	if string.sub(token, 1, 2) == "~/" and #HOME > 0 then
+		return HOME .. string.sub(token, 2)
+	end
+	if string.sub(token, 1, 1) == "/" then
+		return token
+	end
+	if (string.find(token, "/", 1, true) or string.find(token, ".", 1, true)) and #cwd > 0 then
+		return cwd .. "/" .. token
+	end
+	return nil
+end
+
+local function extractCandidatePaths(s: State, raw: string): { string }?
+	local tokens = splitShellTokens(raw)
+	if #tokens == 0 or #tokens > MAX_ATTACHMENTS then
+		return nil
+	end
+	local cwd = targetCwd(s)
+	local paths: { string } = {}
+	for _, tok in tokens do
+		local resolved = normalizePathCandidate(tok, cwd)
+		if not resolved then
+			return nil
+		end
+		local okExists, exists = pcall(tern.fs.exists, resolved)
+		if not okExists or not exists then
+			return nil
+		end
+		table.insert(paths, resolved)
+	end
+	return paths
+end
+
 local function selectBot(s: State, id: string, allowMissing: boolean?)
 	if id ~= "primary" and not allowMissing and not findBot(s.bots, id) then
 		return
@@ -310,7 +546,7 @@ local function selectBot(s: State, id: string, allowMissing: boolean?)
 		s.confirmDelete = nil
 	end
 	if not s.drafts[id] then
-		s.drafts[id] = { text = "", cursor = 0, revision = 0 }
+		s.drafts[id] = newEmptyDraft()
 	end
 end
 
@@ -326,6 +562,7 @@ local function closeSheet(s: State)
 	s.activeSheet = nil
 	s.confirmDelete = nil
 	s.openMenu = nil
+	s.attachError = nil
 	s.focusedField = "draft"
 end
 
@@ -473,12 +710,136 @@ local function trim(text: string): string
 	return (string.gsub(text, "^%s*(.-)%s*$", "%1"))
 end
 
-local function sendText(s: State, text: string, cx: BlockCx)
-	if s.activeSheet or s.busy then
+local function runAttachCli(
+	s: State,
+	argv: { string },
+	notice: string,
+	cx: BlockCx,
+	onDone: (parsed: any?, err: string?) -> (),
+	timeoutMs: number?
+)
+	if s.unmounted or s.busy then
 		return
 	end
-	local trimmed = trim(text)
-	if trimmed == "" then
+	s.busy = true
+	s.notice = notice
+	s.attachError = nil
+	s.lastError = nil
+	cx:render()
+	local full = { BUN_BIN, CLI_PATH }
+	for _, a in argv do
+		table.insert(full, a)
+	end
+	tern.process.run(full, { timeout_ms = timeoutMs or 15000 }, function(res)
+		if s.unmounted then
+			return
+		end
+		local parsed, err = decodeResult(res)
+		s.busy = false
+		s.notice = nil
+		onDone(parsed, err)
+		cx:render()
+	end)
+end
+
+local function loadRecentFiles(s: State, cx: BlockCx)
+	if s.unmounted then
+		return
+	end
+	s.recentLoading = true
+	local recipient = s.selected
+	tern.process.run({ BUN_BIN, CLI_PATH, "attach-recent", "--bot", recipient }, { timeout_ms = 5000 }, function(res)
+		if s.unmounted then
+			return
+		end
+		s.recentLoading = false
+		local parsed = decodeResult(res)
+		if parsed and type(parsed.items) == "table" then
+			s.recentFiles = parsed.items
+		end
+		cx:render()
+	end)
+end
+
+local function attachPathsFromText(
+	s: State,
+	cx: BlockCx,
+	paths: { string },
+	fallbackText: string?,
+	fallbackFrom: number?,
+	fallbackTo: number?
+)
+	local recipient = s.selected
+	local draft = s.drafts[recipient]
+	local argv = { "attach-inspect", "--cwd", targetCwd(s) }
+	for _, p in paths do
+		table.insert(argv, p)
+	end
+	runAttachCli(s, argv, "Attaching…", cx, function(parsed, err)
+		if parsed and type(parsed.attachments) == "table" and #parsed.attachments > 0 then
+			local _, capErr = addAttachmentsToDraft(draft, parsed.attachments)
+			if capErr then
+				s.lastError = capErr
+			end
+		elseif fallbackText and s.selected == recipient then
+			local fromU16 = fallbackFrom or draft.cursor
+			local toU16 = fallbackTo or draft.cursor
+			local updated, cur = applyUtf16Splice(draft.text, fromU16, toU16, fallbackText)
+			setDraft(draft, updated, cur)
+		elseif err then
+			s.lastError = err
+		end
+	end, 8000)
+end
+
+local function captureClipboardIntoDraft(s: State, cx: BlockCx, fromSheet: boolean?)
+	local recipient = s.selected
+	local draft = s.drafts[recipient]
+	runAttachCli(s, { "attach-clipboard" }, "Reading clipboard…", cx, function(parsed, err)
+		if parsed and type(parsed.attachments) == "table" and #parsed.attachments > 0 then
+			local _, capErr = addAttachmentsToDraft(draft, parsed.attachments)
+			if capErr then
+				if fromSheet then
+					s.attachError = capErr
+				else
+					s.lastError = capErr
+				end
+			elseif fromSheet then
+				closeSheet(s)
+			end
+		elseif fromSheet then
+			s.attachError = err or "Clipboard has no image or file."
+		end
+	end, 8000)
+end
+
+local function submitAttachPath(s: State, cx: BlockCx)
+	if s.busy or s.activeSheet ~= "attach" then
+		return
+	end
+	local raw = trim(s.attachInput.text)
+	if raw == "" then
+		return
+	end
+	local recipient = s.selected
+	local draft = s.drafts[recipient]
+	runAttachCli(s, { "attach-inspect", "--cwd", targetCwd(s), raw }, "Attaching…", cx, function(parsed, err)
+		if parsed and type(parsed.attachments) == "table" and #parsed.attachments > 0 then
+			local _, capErr = addAttachmentsToDraft(draft, parsed.attachments)
+			if capErr then
+				s.attachError = capErr
+			else
+				setDraft(s.attachInput, "", 0)
+				closeSheet(s)
+			end
+		else
+			s.attachError = err or "Could not attach file."
+		end
+	end, 8000)
+end
+
+local function sendText(s: State, text: string, cx: BlockCx)
+	if s.activeSheet or s.busy then
 		return
 	end
 	local recipient = s.selected
@@ -487,9 +848,26 @@ local function sendText(s: State, text: string, cx: BlockCx)
 		return
 	end
 	local draft = s.drafts[recipient]
+	local trimmed = trim(text)
+	if trimmed == "" and #draft.attachments == 0 then
+		return
+	end
 	local revision = draft.revision
-	runCli(s, { "send", recipient, trimmed }, "Sending to @" .. recipient .. "…", cx, function()
+	local argv = { "send", recipient }
+	for _, att in draft.attachments do
+		table.insert(argv, "--attach")
+		table.insert(argv, att.path)
+	end
+	if trimmed ~= "" then
+		table.insert(argv, "--")
+		table.insert(argv, trimmed)
+	end
+	local sendLabel = if #draft.attachments > 0
+		then string.format("Sending %d %s to @%s…", #draft.attachments, if #draft.attachments == 1 then "file" else "files", recipient)
+		else "Sending to @" .. recipient .. "…"
+	runCli(s, argv, sendLabel, cx, function()
 		if draft.revision == revision and text == draft.text then
+			draft.attachments = {}
 			setDraft(draft, "", 0)
 		end
 	end)
@@ -505,9 +883,9 @@ local presetOptions = {
 
 local function newForm(): { [string]: Draft }
 	return {
-		name = { text = "", cursor = 0, revision = 0 },
-		task = { text = "", cursor = 0, revision = 0 },
-		role = { text = "", cursor = 0, revision = 0 },
+		name = newEmptyDraft(),
+		task = newEmptyDraft(),
+		role = newEmptyDraft(),
 	}
 end
 
@@ -655,7 +1033,7 @@ local function member(s: State, id: string, name: string, preset: string, state:
 	local directory = s.botsTab and s.activeSheet == "team"
 	local selected = s.selected == id and not directory
 	local draft = s.drafts[id]
-	local hasDraft = draft and draft.text ~= ""
+	local hasDraft = draft and (draft.text ~= "" or #draft.attachments > 0)
 	local label = if open then "Open " .. name .. " in OMP" else name .. " · @" .. id
 	local detail = if id == "primary" then (STATUS[state] or state) .. " · " .. session else session
 	if open and directory then
@@ -795,16 +1173,55 @@ local function heading(s: State, cols: number, name: string, preset: string, sta
 	return ui.node("row", { key = "head", role = "tb-heading", gap = "xs" }, items)
 end
 
-local function thread(s: State, recipient: string, name: string, state: string, wide: boolean): Node
+local function attachmentNode(s: State, cx: BlockCx, att: Attachment, key: string, inComposer: boolean): Node
+	local blob = imageBlob(s, cx, att)
+	local variant = if inComposer
+		then (if blob then "chip" else "pill")
+		else (if blob then "tile" else "chip")
+	local props: { [string]: any } = {
+		key = key,
+		variant = variant,
+		name = att.name,
+		mime = att.mimeType,
+		size = att.size,
+		path = att.path,
+		removable = inComposer and not s.busy,
+	}
+	if blob then
+		props.blob = blob
+	end
+	return ui.node("attachment", props)
+end
+
+local function thread(s: State, cx: BlockCx, recipient: string, name: string, state: string, wide: boolean): Node
 	local messages: { Node } = {}
 	local previous: string? = nil
 	for _, item in s.feed do
 		if item.botId == s.selected then
 			local author = if item.side == "end" then "You" else item.author
+			local msgChildren: { Node } = {}
+			if item.attachments and #item.attachments > 0 then
+				local attNodes: { Node } = {}
+				for idx, att in item.attachments do
+					table.insert(attNodes, attachmentNode(s, cx, att, "msg-att-" .. idx, false))
+				end
+				table.insert(msgChildren, ui.node("row", {
+					key = "msg-atts-" .. item.id,
+					role = "tb-msg-attachments",
+					gap = "xs",
+					wrap = true,
+				}, attNodes))
+			end
+			if trim(item.text) ~= "" then
+				table.insert(msgChildren, ui.md(item.text, { run = false }))
+			end
+			if #msgChildren == 0 then
+				table.insert(msgChildren, ui.md("(empty message)", { run = false }))
+			end
 			table.insert(messages, ui.node("message", {
 				key = "message-" .. item.id, variant = "auto", side = item.side, author = author,
 				time = formatShortTime(item.createdAt), continued = previous == author,
-			}, { ui.md(item.text, { run = false }) }))
+			}, msgChildren))
 			previous = author
 		end
 	end
@@ -846,9 +1263,111 @@ local function thread(s: State, recipient: string, name: string, state: string, 
 	}, messages)
 end
 
+local function attachSheet(s: State, cx: BlockCx): Node
+	local draft = s.drafts[s.selected]
+	local body: { Node } = {}
+	if tern.runtime.os == "macos" then
+		table.insert(body, ui.node("row", { key = "attach-quick", gap = "sm", wrap = true }, {
+			ui.button("Choose files…", {
+				key = "attach-pick",
+				icon = "folder",
+				variant = "primary",
+				disabled = s.busy,
+				actions = { click = "attach:pick" },
+			}),
+			ui.button("Paste Mac clipboard", {
+				key = "attach-clip",
+				icon = "clipboard",
+				disabled = s.busy,
+				actions = { click = "attach:clipboard" },
+			}),
+		}))
+	end
+
+	table.insert(body, ui.node("field", { key = "attach-path-field", label = "Attach by path" }, {
+		ui.node("row", { key = "attach-path-row", gap = "xs", align = "center" }, {
+			ui.node("input", {
+				key = "attach-path",
+				aria = "File path to attach",
+				text = s.attachInput.text,
+				cursor = s.attachInput.cursor,
+				placeholder = "~/Desktop/screenshot.png or relative path…",
+				clear = not s.busy,
+				readonly = s.busy,
+				grow = 1,
+			}),
+			ui.button("Add", {
+				key = "attach-add-path",
+				variant = "primary",
+				disabled = s.busy or trim(s.attachInput.text) == "",
+				shrink = 0,
+				actions = { click = "attach:add_path" },
+			}),
+		}),
+	}))
+
+	if s.attachError then
+		table.insert(body, ui.text({ ui.span(s.attachError, "error") }))
+	end
+
+	if #draft.attachments > 0 then
+		local queuedNodes: { Node } = {}
+		for _, att in draft.attachments do
+			table.insert(queuedNodes, attachmentNode(s, cx, att, "sheet-att-" .. attachmentKey(att), true))
+		end
+		table.insert(body, ui.node("section", {
+			key = "attach-queued",
+			head = string.format("Attached (%d/%d)", #draft.attachments, MAX_ATTACHMENTS),
+		}, {
+			ui.node("row", { key = "sheet-att-row", role = "tb-attachments", gap = "xs", align = "center", wrap = true }, queuedNodes),
+		}))
+	end
+
+	local recentItems: { Node } = {}
+	for idx, item in s.recentFiles do
+		local sourceTag = if item.source then " · " .. item.source else ""
+		local detail = string.format("%s · %s%s", item.kind == "image" and "image" or "file", formatByteSize(item.size), sourceTag)
+		table.insert(recentItems, ui.node("item", {
+			key = "recent-" .. idx,
+			label = item.label or item.name,
+			detail = detail,
+			icon = if item.kind == "image" then "image" else "file",
+			actions = { click = "attach:recent:" .. idx },
+		}))
+	end
+	local emptyRecent = if s.recentLoading then "Scanning recent files…" else "No recent files found."
+	table.insert(body, ui.node("section", { key = "attach-recent", head = "Recent files" }, {
+		ui.node("list", {
+			key = "recent-list",
+			empty = { ui.span(emptyRecent, "muted") },
+		}, recentItems),
+	}))
+
+	return ui.col({
+		ui.node("overlay", {
+			key = "attach-sheet",
+			head = "Attach to message",
+			modal = true,
+			size = "md",
+			["end"] = "layer.attach-sheet.close-attach",
+			actions = { outside = "sheet:close" },
+		}, {
+			ui.button("Done", {
+				key = "close-attach",
+				size = "sm",
+				variant = "quiet",
+				actions = { click = "sheet:close" },
+			}),
+			ui.node("col", { key = "attach-body", gap = "md" }, body),
+		}),
+	})
+end
+
 local function composer(s: State, cx: BlockCx, recipient: string, name: string, state: string, preset: string): Node
 	local draft = s.drafts[s.selected]
-	local idle = draft.text == ""
+	local hasAttachments = #draft.attachments > 0
+	local hasContent = trim(draft.text) ~= "" or hasAttachments
+	local idle = draft.text == "" and not hasAttachments
 	local dock: { Node } = {}
 	if s.notice then
 		table.insert(dock, ui.node("shimmer", { key = "progress", text = s.notice }))
@@ -865,17 +1384,36 @@ local function composer(s: State, cx: BlockCx, recipient: string, name: string, 
 		end
 		table.insert(dock, ui.node("row", { key = recipient .. "quick-starters", role = "tb-starters", gap = "sm" }, shortcuts))
 	end
+	if hasAttachments then
+		local pills: { Node } = {}
+		for _, att in draft.attachments do
+			table.insert(pills, attachmentNode(s, cx, att, "draft-att-" .. attachmentKey(att), true))
+		end
+		table.insert(dock, ui.node("row", {
+			key = recipient .. "attach-tray",
+			role = "tb-attachments",
+			gap = "xs",
+			align = "center",
+			wrap = true,
+		}, pills))
+	end
 	local connected = s.lastSnapshotRaw ~= ""
 	local available = connected and state ~= "native" and not s.busy and not s.activeSheet
 	local prompt = if not connected or state == "native" then "Draft for " elseif state == "sleeping" then "Wake and message " else "Message "
+	local placeholder = if hasAttachments
+		then "Add a note or press Send…"
+		elseif utf8.len(name) > 18 then (if state == "sleeping" then "Send to wake…" else "Write a message…")
+		else prompt .. name .. "…"
 	table.insert(dock, ui.node("editor", {
 		key = recipient .. "quick-reply", role = "tb-entry", maxLines = if cx.rows < 22 then 2 else 5,
 		text = draft.text, cursor = draft.cursor,
-		placeholder = if utf8.len(name) > 18 then (if state == "sleeping" then "Send to wake…" else "Write a message…") else prompt .. name .. "…",
+		placeholder = placeholder,
 		aria = prompt .. name, sendable = available, readonly = s.activeSheet ~= nil,
 		buttons = {
+			{ act = "sheet:attach", icon = "plus", title = "Attach file or image", variant = "quiet",
+				disabled = not available },
 			{ act = "send_draft", icon = "arrow-up", title = "Send to " .. name, variant = "primary",
-				disabled = not available or idle },
+				disabled = not available or not hasContent },
 		},
 	}))
 	local body = ui.node("col", { key = "compose", role = "tb-composer", gap = "sm", grow = 1, basis = 0 }, dock)
@@ -945,6 +1483,12 @@ local hub: BlockDef<State> = {
 			drafts = {},
 			focusedField = "draft",
 			form = newForm(),
+			attachInput = newEmptyDraft(),
+			attachError = nil,
+			recentFiles = {},
+			recentLoading = false,
+			blobCache = {},
+			blobCacheOrder = {},
 			newPreset = "scout",
 			project = nil,
 			busy = false,
@@ -1048,7 +1592,7 @@ local hub: BlockDef<State> = {
 				table.insert(conversation, review)
 			end
 		end
-		table.insert(conversation, thread(s, recipientKey, selectedName, selectedState, wide))
+		table.insert(conversation, thread(s, cx, recipientKey, selectedName, selectedState, wide))
 		local body = ui.node("col", {
 			key = "conversation", role = "tb-convo", gap = "none", grow = 1,
 			basis = if wide then 0 else nil,
@@ -1064,6 +1608,8 @@ local hub: BlockDef<State> = {
 		local layerNode: any = nil
 		if s.activeSheet == "spawn" then
 			layerNode = spawnSheet(s)
+		elseif s.activeSheet == "attach" then
+			layerNode = attachSheet(s, cx)
 		elseif s.activeSheet == "inspect" then
 			local sheetBody: { Node } = {
 				ui.el("div", { class = "tb-profile" }, {
@@ -1222,6 +1768,22 @@ local hub: BlockDef<State> = {
 		if s.activeSheet and selection then
 			return
 		end
+		local isAttachPath = string.match(source, "%.attach%-path$") ~= nil
+		if isAttachPath then
+			if s.activeSheet ~= "attach" or s.busy then
+				return
+			end
+			s.focusedField = "attach_path"
+			if kind == "focus" then
+				cx:frame({ { "focus", source } })
+				return
+			elseif kind == "action" and ev.act == "clear" then
+				setDraft(s.attachInput, "", 0)
+				s.attachError = nil
+				cx:render()
+				return
+			end
+		end
 		local field = string.match(source, "%.new%-bot%-(%w+)$")
 		if field then
 			if s.activeSheet ~= "spawn" or s.busy or not s.form[field] then
@@ -1303,6 +1865,61 @@ local hub: BlockDef<State> = {
 				chooseTemplate(s, s.newPreset, s.project)
 				s.focusedField = "task"
 				cx:render()
+				return
+			elseif name == "sheet:attach" and not s.busy then
+				s.activeSheet = "attach"
+				s.confirmDelete = nil
+				s.openMenu = nil
+				s.attachError = nil
+				s.focusedField = "attach_path"
+				cx:render()
+				loadRecentFiles(s, cx)
+				return
+			elseif name == "attach:pick" and not s.busy then
+				local recipient = s.selected
+				local targetDraft = s.drafts[recipient]
+				runAttachCli(s, { "attach-pick", "--cwd", targetCwd(s) }, "Choosing files…", cx, function(parsed, err)
+					if parsed and parsed.cancelled then
+						return
+					end
+					if parsed and type(parsed.attachments) == "table" and #parsed.attachments > 0 then
+						local _, capErr = addAttachmentsToDraft(targetDraft, parsed.attachments)
+						if capErr then
+							s.attachError = capErr
+						else
+							closeSheet(s)
+						end
+					elseif err then
+						s.attachError = err
+					end
+				end, 120000)
+				return
+			elseif name == "attach:clipboard" and not s.busy then
+				captureClipboardIntoDraft(s, cx, true)
+				return
+			elseif name == "attach:add_path" and not s.busy then
+				submitAttachPath(s, cx)
+				return
+			elseif string.sub(name, 1, 14) == "attach:recent:" and not s.busy then
+				local idx = tonumber(string.sub(name, 15))
+				local chosen = if idx then s.recentFiles[idx] else nil
+				if chosen then
+					local _, capErr = addAttachmentsToDraft(draft, { chosen })
+					if capErr then
+						s.attachError = capErr
+					else
+						closeSheet(s)
+					end
+					cx:render()
+				end
+				return
+			elseif name == "remove" and not s.busy then
+				local keyHex = string.match(source, "draft%-att%-([%x]+)$")
+					or string.match(source, "sheet%-att%-([%x]+)$")
+				if keyHex and removeAttachmentByKey(draft, keyHex) then
+					s.attachError = nil
+					cx:render()
+				end
 				return
 			elseif name == "sheet:inspect" then
 				s.activeSheet = "inspect"
@@ -1394,18 +2011,28 @@ local hub: BlockDef<State> = {
 			sendText(s, tostring(ev.text or draft.text), cx)
 			return
 		elseif kind == "edit" then
-			if s.activeSheet and not field then
+			if s.activeSheet and not field and not isAttachPath then
 				return
 			end
-			local target = if field then s.form[field] else draft
+			local target = if isAttachPath then s.attachInput elseif field then s.form[field] else draft
 			if type(ev.text) == "string" and type(ev.from) == "number" and type(ev.to) == "number" then
 				if ev.len and ev.len ~= utf16Length(target.text) then
 					return
+				end
+				if not s.activeSheet and not s.busy and #ev.text >= 3 then
+					local candidates = extractCandidatePaths(s, ev.text)
+					if candidates then
+						attachPathsFromText(s, cx, candidates, ev.text, ev.from, ev.to)
+						return
+					end
 				end
 				local updated, cursor = applyUtf16Splice(target.text, ev.from, ev.to, ev.text)
 				setDraft(target, updated, ev.cursor or cursor)
 			elseif type(ev.text) == "string" then
 				setDraft(target, ev.text, utf16Length(ev.text))
+			end
+			if isAttachPath then
+				s.attachError = nil
 			end
 			cx:render()
 			return
@@ -1442,7 +2069,7 @@ local hub: BlockDef<State> = {
 		end
 
 		-- Tab / Shift+Tab walks the team in rail order when no sheet is open and the draft is empty
-		if kname == "tab" and s.activeSheet == nil and #draft.text == 0 then
+		if kname == "tab" and s.activeSheet == nil and #draft.text == 0 and #draft.attachments == 0 then
 			local ids: { string } = { "primary" }
 			for _, b in s.bots do
 				table.insert(ids, b.id)
@@ -1468,10 +2095,11 @@ local hub: BlockDef<State> = {
 		end
 
 		local creating = s.activeSheet == "spawn"
-		if (s.activeSheet and not creating) or s.openMenu or (creating and s.busy) then
+		local attaching = s.activeSheet == "attach"
+		if (s.activeSheet and not creating and not attaching) or s.openMenu or ((creating or attaching) and s.busy) then
 			return false
 		end
-		local field = if creating then s.form[s.focusedField] else draft
+		local field = if attaching then s.attachInput elseif creating then s.form[s.focusedField] else draft
 		if not field then
 			return false
 		end
@@ -1480,10 +2108,50 @@ local hub: BlockDef<State> = {
 		end
 		local function setField(val: string, cur: number)
 			setDraft(field, val, cur)
+			if attaching then
+				s.attachError = nil
+			end
 		end
 
-		if kname == "enter" then
-			if not creating and k.shift then
+		if kname == "paste" then
+			local pasted = tostring(k.text or "")
+			if not creating and not attaching then
+				if pasted == "" then
+					-- Remote clients (iOS/web) strip image flavors before BlockPaste; never silently read the host Mac clipboard.
+					if not s.busy and s.lastSnapshotRaw ~= "" then
+						s.activeSheet = "attach"
+						s.confirmDelete = nil
+						s.openMenu = nil
+						s.attachError = nil
+						s.focusedField = "attach_path"
+						loadRecentFiles(s, cx)
+						return true
+					end
+					return false
+				end
+				if not s.busy then
+					local candidates = extractCandidatePaths(s, pasted)
+					if candidates then
+						attachPathsFromText(s, cx, candidates, pasted, draft.cursor, draft.cursor)
+						return true
+					end
+				end
+				local clean = string.gsub(pasted, "\r\n", "\n")
+				clean = string.gsub(clean, "\r", "\n")
+				local val, cur = getField()
+				local nextVal, nextCur = applyUtf16Splice(val, cur, cur, clean)
+				setField(nextVal, nextCur)
+				return true
+			end
+			local clean = string.gsub(pasted, "[\r\n]+", " ")
+			local val, cur = getField()
+			local nextVal, nextCur = applyUtf16Splice(val, cur, cur, clean)
+			setField(nextVal, nextCur)
+			return true
+		elseif kname == "enter" then
+			if attaching then
+				submitAttachPath(s, cx)
+			elseif not creating and k.shift then
 				setDraft(draft, applyUtf16Splice(draft.text, draft.cursor, draft.cursor, "\n"))
 			elseif not creating then
 				sendText(s, draft.text, cx)
@@ -1496,6 +2164,9 @@ local hub: BlockDef<State> = {
 			if cur > 0 then
 				local nextVal, nextCur = applyUtf16Splice(val, adjacentCursor(val, cur, false), cur, "")
 				setField(nextVal, nextCur)
+				return true
+			elseif not creating and not attaching and #draft.text == 0 and #draft.attachments > 0 and not s.busy then
+				removeAttachmentFromDraft(draft, #draft.attachments)
 				return true
 			end
 			return false
