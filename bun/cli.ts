@@ -27,6 +27,7 @@ import {
 	PRESETS,
 	readRuntimeRecord,
 	rememberReplies,
+	removeRuntimeRecord,
 	resolveBotByToken,
 	saveRegistry,
 } from "./registry.ts";
@@ -56,7 +57,7 @@ function requireDirCwd(cwd: string): string {
 	return cwd;
 }
 
-type OmpPane = { pane: number; omp_session_file: string; hibernated?: boolean };
+type OmpPane = { pane: number; omp_session_file: string; hibernated?: boolean; working?: boolean; quiet_ms?: number };
 
 function inspectTern(windowArgs: string[] = []) {
 	try {
@@ -99,6 +100,95 @@ function requireClosed(botId: string, sessionId: string): void {
 			: "Could not check open tabs in Tern. No bot was started." });
 		process.exit(1);
 	}
+}
+
+/** A runtime record counts only while its bot answers on its socket: after a reboot its pid can belong to another process. */
+async function liveRuntime(botId: string) {
+	const rec = readRuntimeRecord(botId);
+	if (!rec) return null;
+	if ((await sendBotIpc(botId, { type: "ping" }, 1500)).ok) return rec;
+	removeRuntimeRecord(botId);
+	return null;
+}
+
+/** A tab counts as quiet once Tern reports it idle for this long. */
+const RECONNECT_QUIET_MS = 60_000;
+
+async function waitFor(check: () => boolean | Promise<boolean>, ms: number): Promise<boolean> {
+	for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(250)) {
+		if (await check()) return true;
+	}
+	return check();
+}
+
+type ReconnectResult =
+	| { ok: true; botId: string; alreadyLive?: true; reconnected?: true; block?: string; noTab?: true }
+	| { ok: false; botId: string; waiting?: true; error: string };
+
+// A tab Tern restored before TernBot loaded runs the bot's session without its IPC.
+// Once the tab is quiet, close it and start the bot again on the same session.
+async function reconnectBot(botId: string, sessionId: string, launchIfNoTab: boolean): Promise<ReconnectResult> {
+	if (await liveRuntime(botId)) return { ok: true, botId, alreadyLive: true };
+	const { panes, inspected } = inspectTern();
+	if (!inspected) return { ok: false, botId, error: "Could not check open tabs in Tern." };
+	const mine = panes.filter((p) => matchesBotSession(p.omp_session_file, { botId, sessionId }, botId));
+	if (mine.length > 1) return { ok: false, botId, error: "This chat is open in more than one tab. Close the extra tabs in Tern." };
+	const pane = mine[0];
+	if (!pane && !launchIfNoTab) return { ok: true, botId, noTab: true };
+	if (pane) {
+		if (!pane.hibernated && (pane.working !== false || (pane.quiet_ms ?? 0) < RECONNECT_QUIET_MS)) {
+			return { ok: false, botId, waiting: true, error: `@${botId} is busy. TernBot reconnects it after a minute of quiet.` };
+		}
+		execFileSync(TERN_BIN, ["close", String(pane.pane)], { timeout: 5000, stdio: "ignore" });
+		const gone = await waitFor(() => !inspectTern().panes.some((p) => p.pane === pane.pane), 10_000);
+		if (!gone) return { ok: false, botId, error: "The old tab did not close. Close it in Tern, then wake the bot." };
+	}
+	const block = execFileSync(LAUNCHER_PATH, ["bot", botId], { encoding: "utf8", timeout: 15000 }).trim();
+	return { ok: true, botId, reconnected: true, block };
+}
+
+if (cmd === "reconnect") {
+	const bot = resolveBotByToken(args[0] || "", loadRegistry());
+	if (!bot) {
+		printJson({ ok: false, error: `Unknown bot: ${args[0] || ""}` });
+		process.exit(1);
+	}
+	const res = await reconnectBot(bot.id, bot.sessionId, true);
+	printJson(res);
+	process.exit(res.ok ? 0 : 1);
+}
+
+// After an install, restart every quiet bot so it loads the new extension: idle bots
+// with IPC sleep and wake, quiet tabs without IPC reconnect. Busy bots and the caller stay.
+if (cmd === "reload") {
+	const reg = loadRegistry();
+	const self = process.env.TERNBOT_BOT_ID || "";
+	const reloaded: string[] = [];
+	const skipped: string[] = [];
+	for (const bot of Object.values(reg.bots)) {
+		if (bot.id === self) {
+			skipped.push(`${bot.id}(self)`);
+			continue;
+		}
+		const rec = await liveRuntime(bot.id);
+		if (rec) {
+			if (rec.state !== "idle") {
+				skipped.push(`${bot.id}(${rec.state})`);
+				continue;
+			}
+			await sendBotIpc(bot.id, { type: "sleep", from: "hub" }, 4000);
+			const closed = await waitFor(async () => !(await liveRuntime(bot.id)) && !savedChat(inspectTern().panes, bot.id, bot.sessionId), 10_000);
+			if (!closed) {
+				skipped.push(`${bot.id}(did not sleep)`);
+				continue;
+			}
+		}
+		const res = await reconnectBot(bot.id, bot.sessionId, rec !== null);
+		if (res.ok && res.reconnected) reloaded.push(bot.id);
+		else if (!res.ok) skipped.push(`${bot.id}(${res.waiting ? "busy" : res.error})`);
+	}
+	printJson({ ok: true, reloaded, skipped });
+	process.exit(0);
 }
 
 // Opening a chat is navigation only. A stale row must never wake a bot or
@@ -384,7 +474,7 @@ if (cmd === "spawn-preset") {
 		ternSession: sessionName,
 		goal: goal || undefined,
 	});
-	const existing = readRuntimeRecord(bot.id);
+	const existing = await liveRuntime(bot.id);
 	if (existing) {
 		focusPaneBestEffort(existing.ternPane);
 		printJson({
@@ -414,7 +504,7 @@ if (cmd === "wake") {
 		printJson({ ok: false, error: `Unknown bot: ${botId}` });
 		process.exit(1);
 	}
-	const existing = readRuntimeRecord(bot.id);
+	const existing = await liveRuntime(bot.id);
 	if (existing) {
 		focusPaneBestEffort(existing.ternPane);
 		printJson({
