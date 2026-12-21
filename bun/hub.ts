@@ -11,6 +11,7 @@ import {
 	saveAttachmentBuffer,
 	type RecentAttachableItem,
 } from "./attachments.ts";
+import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
 import { TERNBOT_DIR } from "./registry.ts";
 import {
 	adjacentUtf16Cursor,
@@ -369,6 +370,25 @@ function savedDrafts(drafts: Record<string, Draft>): Record<string, SavedDraft> 
 	return out;
 }
 
+const HIVE_INTERVAL_MS = 15 * 60 * 1000;
+let hiveMissingLogged = false;
+
+/** One read-only pass of the X likes DB into hive.jsonl; a missing DB logs once and is skipped. */
+function runHiveIngest(): void {
+	const { dbPath } = hivePaths();
+	if (!existsSync(dbPath)) {
+		if (!hiveMissingLogged) console.error(`hive: no X likes DB at ${dbPath}; skipping ingest`);
+		hiveMissingLogged = true;
+		return;
+	}
+	hiveMissingLogged = false;
+	try {
+		hiveIngest();
+	} catch (err) {
+		console.error(`hive: ingest failed: ${err instanceof Error ? err.message : String(err)}`);
+	}
+}
+
 function loadSavedState(): { selected?: string; targetSession?: string; drafts: Record<string, Draft> } {
 	try {
 		if (!existsSync(STATE_PATH)) return { drafts: {} };
@@ -690,6 +710,8 @@ class TernBotHubApp {
 		this.render();
 		void this.refreshSnapshot(true);
 		this.schedulePoll();
+		setTimeout(runHiveIngest, 2000);
+		setInterval(runHiveIngest, HIVE_INTERVAL_MS);
 
 		const exitClean = () => this.shutdown(0);
 		process.on("SIGINT", exitClean);

@@ -37,6 +37,7 @@ import type {
 	TernBotRecord,
 	TernBotRunState,
 } from "./types.ts";
+import { hiveContextFor, PRIMARY_ID } from "./hive.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = join(TERNBOT_DIR, "cli.ts");
@@ -593,7 +594,13 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		const tail = buildPersonaTail(role, botId);
 		const sp = event?.systemPrompt;
 		const base = Array.isArray(sp) ? sp : typeof sp === "string" ? [sp] : [];
-		return { systemPrompt: [...base, tail] };
+		let hive = "";
+		try {
+			hive = hiveContextFor(role === "primary" ? PRIMARY_ID : botId);
+		} catch {
+			// The feed is optional context; a bad hive.jsonl never blocks a turn.
+		}
+		return { systemPrompt: hive ? [...base, tail, hive] : [...base, tail] };
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
