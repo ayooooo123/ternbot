@@ -17,6 +17,7 @@ import {
 	identityForSessionFile,
 	hostRule,
 	LAUNCHER_PATH,
+	markReceipts,
 	listLiveRuntimes,
 	loadRegistry,
 	normalizeBotId,
@@ -547,8 +548,23 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("before_agent_start", async (event) => {
+	// Receipts follow the harness, not the model: a run starting means the bot
+	// has read every message sent so far; a run ending means it answered them.
+	const raiseReceipts = (ctx: ExtensionCtx | null | undefined, to: "seen" | "done") => {
 		if (!role || !isMainSession) return;
+		try {
+			const reg = loadRegistry(ctx?.cwd);
+			const bot = role === "bot" ? reg.bots[botId] : null;
+			if (role === "bot" && !bot) return;
+			markReceipts((bot ?? reg.primary).sessionId, null, to);
+		} catch {
+			// Receipts are status only; never fail a run over them.
+		}
+	};
+
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (!role || !isMainSession) return;
+		raiseReceipts(ctx, "seen");
 		const tail = buildPersonaTail(role, botId);
 		const sp = event?.systemPrompt;
 		const base = Array.isArray(sp) ? sp : typeof sp === "string" ? [sp] : [];
@@ -581,6 +597,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_end", async (_event, ctx) => {
 		updateTitleAndRuntime(ctx, "idle");
+		raiseReceipts(ctx, "done");
 	});
 
 	pi.on("tool_approval_requested", async (_event, ctx) => {

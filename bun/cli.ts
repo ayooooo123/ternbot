@@ -15,7 +15,10 @@ import { sendBotIpc } from "./ipc.ts";
 import {
 	appendFeedItem,
 	createOrUpdateBot,
+	isClientId,
 	LAUNCHER_PATH,
+	loadReceipts,
+	markReceipts,
 	listLiveRuntimes,
 	loadFeed,
 	loadRegistry,
@@ -197,7 +200,11 @@ if (cmd === "snapshot" || cmd === "roster") {
 		if (!target?.sessionId) continue;
 		const replies = loadThread(target.sessionId, "start");
 		if (id === selected && current) replies.push(...current);
-		const rows = replies.concat(loadThread(target.sessionId, "end"));
+		const receipts = loadReceipts(target.sessionId);
+		const sent = loadThread(target.sessionId, "end").map((row) =>
+			receipts[row.id] ? { ...row, receipt: receipts[row.id] } : row,
+		);
+		const rows = replies.concat(sent);
 		for (const row of previous) {
 			if (row.botId !== id) continue;
 			// Running older extensions still write a truncated copy at agent_end.
@@ -511,10 +518,19 @@ if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
 	const rawAttachPaths: string[] = [];
 	const textParts: string[] = [];
 	let restOnly = false;
+	let clientId: string | undefined;
 	for (let i = 1; i < args.length; i++) {
 		const token = args[i];
 		if (!restOnly && token === "--") {
 			restOnly = true;
+			continue;
+		}
+		if (!restOnly && cmd === "send" && token === "--client-id") {
+			if (!isClientId(args[i + 1])) {
+				printJson({ ok: false, error: "--client-id needs 6-40 letters, digits or dashes" });
+				process.exit(1);
+			}
+			clientId = args[++i];
 			continue;
 		}
 		if (!restOnly && cmd === "send" && token === "--attach") {
@@ -575,6 +591,9 @@ if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
 		printJson({ ok: false, error: "Empty message" });
 		process.exit(1);
 	}
+	const receiptSession = bot?.sessionId ?? reg.primary.sessionId;
+	// Written before delivery so a bot that starts its run first can still raise it.
+	if (clientId) markReceipts(receiptSession, [clientId], "sent");
 	let result;
 	if (rt) {
 		try {
@@ -619,7 +638,9 @@ if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
 		}
 	}
 
-	appendFeedItem(bot?.sessionId ?? reg.primary.sessionId, {
+	if (clientId) markReceipts(receiptSession, [clientId], "delivered");
+	appendFeedItem(receiptSession, {
+		...(clientId ? { id: clientId } : {}),
 		botId: targetId,
 		author: `You → @${targetId}`,
 		icon: bot?.icon ?? "✨",

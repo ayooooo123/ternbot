@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,7 +22,7 @@ import {
 	type TspTreeNode,
 	utf16Splice,
 } from "./tsp.ts";
-import type { TernBotAttachment } from "./types.ts";
+import type { TernBotAttachment, TernBotReceipt } from "./types.ts";
 
 const HOME = homedir();
 const CLI_PATH = join(import.meta.dir, "cli.ts");
@@ -152,6 +152,41 @@ interface FeedItem {
 	text: string;
 	attachments?: TernBotAttachment[];
 	createdAt: string;
+	receipt?: TernBotReceipt;
+}
+
+/** A message the Hub showed at once, before the bot confirmed it. */
+interface Outgoing {
+	clientId: string;
+	botId: string;
+	text: string;
+	attachments: TernBotAttachment[];
+	createdAt: string;
+	phase: "sending" | "delivered" | "failed";
+	error?: string;
+}
+
+type ReceiptView = "sending" | "failed" | TernBotReceipt;
+
+/** Status line and chip for each receipt step; `count: 0` reads as status, not a vote. */
+function receiptProps(view: ReceiptView, clientId: string): Record<string, unknown> {
+	switch (view) {
+		case "sending":
+			return { pending: true, status: "Sending…", reactions: [{ text: "🕓", count: 0 }] };
+		case "failed":
+			return {
+				status: "Not delivered",
+				reactions: [{ text: "⚠️", count: 0 }],
+				actions: [{ act: `retry:${clientId}`, icon: "refresh", title: "Retry" }],
+			};
+		case "sent":
+		case "delivered":
+			return { status: "Delivered", reactions: [{ text: "👀", count: 0 }] };
+		case "seen":
+			return { status: "Seen", reactions: [{ text: "👀", count: 0 }] };
+		case "done":
+			return { reactions: [{ text: "✅", count: 0 }] };
+	}
 }
 
 interface Suggestion {
@@ -552,6 +587,9 @@ class TernBotHubApp {
 	private readonly tsp: TspSession;
 	private pollTimer: NodeJS.Timeout | undefined = undefined;
 	private snapInFlight = false;
+	private outbox: Outgoing[] = [];
+	/** Sends to one bot run in order; other bots are not held up. */
+	private sendChains = new Map<string, Promise<void>>();
 	private unmounted = false;
 
 	constructor() {
@@ -734,6 +772,9 @@ class TernBotHubApp {
 			Array.isArray(p.sessions) && p.sessions.length > 0 ? (p.sessions as string[]) : ["TernBot"];
 		this.s.feed = Array.isArray(p.feed) ? (p.feed as FeedItem[]) : [];
 		this.s.feedFor = requestedFor;
+		this.outbox = this.outbox.filter(
+			(o) => o.phase !== "delivered" || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
+		);
 		this.s.suggestions = Array.isArray(p.suggestions) ? (p.suggestions as Suggestion[]) : [];
 		if (!this.s.sessions.includes(this.s.targetSession)) {
 			this.s.targetSession = this.s.sessions[0] ?? "TernBot";
@@ -784,35 +825,50 @@ class TernBotHubApp {
 		this.render();
 	}
 
-	private async sendDraft(): Promise<void> {
+	// The bubble shows in the same frame as the tap; delivery runs behind it.
+	private sendDraft(): void {
 		const draft = this.currentDraft();
 		const text = draft.text.trim();
 		const attachments = [...draft.attachments];
-		if ((!text && attachments.length === 0) || this.s.busy) return;
-		const recipient = this.s.selected;
-		const revision = draft.revision;
-		const bot = findBot(this.s.bots, recipient);
-		const label = bot ? bot.name : recipient === "primary" ? "Primary" : `@${recipient}`;
-		const argv = ["send", recipient];
-		for (const att of attachments) {
-			argv.push("--attach", att.path);
+		if (!text && attachments.length === 0) return;
+		const out: Outgoing = {
+			clientId: randomUUID(),
+			botId: this.s.selected,
+			text,
+			attachments,
+			createdAt: new Date().toISOString(),
+			phase: "sending",
+		};
+		this.outbox.push(out);
+		setDraft(draft, "", 0, false);
+		draft.attachments = [];
+		draft.undo = [];
+		this.render();
+		this.queueDelivery(out);
+	}
+
+	private queueDelivery(out: Outgoing): void {
+		const prev = this.sendChains.get(out.botId) ?? Promise.resolve();
+		const next = prev.then(() => this.deliver(out));
+		this.sendChains.set(out.botId, next);
+	}
+
+	private async deliver(out: Outgoing): Promise<void> {
+		const argv = ["send", out.botId, "--client-id", out.clientId];
+		for (const att of out.attachments) argv.push("--attach", att.path);
+		if (out.text) argv.push("--", out.text);
+		const res = await execCli(argv, 20000);
+		if (this.unmounted) return;
+		if (!res.ok || !res.parsed) {
+			// The failed bubble keeps the text and offers Retry, so nothing is lost.
+			out.phase = "failed";
+			out.error = res.error ?? "Not delivered";
+			this.render();
+			return;
 		}
-		if (text) {
-			argv.push("--", text);
-		}
-		await this.runAction(
-			argv,
-			attachments.length > 0 ? `Sending to ${label}…` : `Delivering to ${label}…`,
-			() => {
-				const d = this.s.drafts[recipient];
-				if (d && d.revision === revision) {
-					setDraft(d, "", 0, false);
-					d.attachments = [];
-					d.undo = [];
-				}
-			},
-			20000,
-		);
+		out.phase = "delivered";
+		this.render();
+		await this.refreshSnapshot(true);
 	}
 
 	private createProblem(): string | null {
@@ -1250,7 +1306,17 @@ class TernBotHubApp {
 		}
 
 		if (act === "send_draft") {
-			void this.sendDraft();
+			this.sendDraft();
+			return;
+		}
+		if (act.startsWith("retry:")) {
+			const out = this.outbox.find((o) => o.clientId === act.slice(6) && o.phase === "failed");
+			if (out) {
+				out.phase = "sending";
+				out.error = undefined;
+				this.render();
+				this.queueDelivery(out);
+			}
 			return;
 		}
 		if (act === "retry_sync") {
@@ -1651,9 +1717,26 @@ class TernBotHubApp {
 	private thread(recipientKey: string, name: string, state: string, wide: boolean): TspTreeNode {
 		const messages: TspTreeNode[] = [];
 		let previous: string | null = null;
-		for (const item of this.s.feed) {
-			if (item.botId !== this.s.selected) continue;
+		const shown = this.s.feed.filter((item) => item.botId === this.s.selected);
+		const views = new Map<string, ReceiptView>();
+		for (const item of shown) if (item.side === "end" && item.receipt) views.set(item.id, item.receipt);
+		for (const out of this.outbox) {
+			if (out.botId !== this.s.selected) continue;
+			if (out.phase === "delivered" && shown.some((f) => f.id === out.clientId)) continue;
+			shown.push({
+				id: out.clientId,
+				botId: out.botId,
+				author: "You",
+				side: "end",
+				text: out.text,
+				attachments: out.attachments,
+				createdAt: out.createdAt,
+			});
+			views.set(out.clientId, out.phase);
+		}
+		for (const item of shown) {
 			const author = item.side === "end" ? "You" : item.author;
+			const view = views.get(item.id);
 			const msgChildren: TspTreeNode[] = [];
 			if (item.attachments && item.attachments.length > 0) {
 				const attNodes = item.attachments.map((att, idx) =>
@@ -1684,6 +1767,7 @@ class TernBotHubApp {
 						author,
 						time: formatShortTime(item.createdAt),
 						continued: previous === author,
+						...(view ? receiptProps(view, item.id) : {}),
 					},
 					msgChildren,
 				),
