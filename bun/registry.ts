@@ -16,6 +16,7 @@ import { basename, dirname, join } from "node:path";
 import type {
 	TernBotFeedItem,
 	TernBotLibraryItem,
+	TernBotReceipt,
 	TernBotPresetName,
 	TernBotRecord,
 	TernBotRegistryFile,
@@ -403,6 +404,47 @@ export function loadThread(sessionId: string, side: TernBotFeedItem["side"]): Te
 	return loadFeed(threadPath(sessionId, side));
 }
 
+// Receipts: the CLI writes "sent" before delivery and "delivered" on the
+// socket ack; the bot's extension moves them to "seen" when a run starts and
+// "done" when it ends. Ranks only rise, so the two writers cannot undo each other.
+const RECEIPT_RANK: Record<TernBotReceipt, number> = { sent: 0, delivered: 1, seen: 2, done: 3 };
+
+export function isClientId(id: unknown): id is string {
+	return typeof id === "string" && /^[a-zA-Z0-9-]{6,40}$/.test(id);
+}
+
+function receiptsPath(sessionId: string): string {
+	if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) throw new Error("Invalid TernBot session id");
+	return join(TERNBOT_DIR, `receipts-${sessionId}.json`);
+}
+
+export function loadReceipts(sessionId: string): Record<string, TernBotReceipt> {
+	try {
+		const parsed = JSON.parse(readFileSync(receiptsPath(sessionId), "utf8"));
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+	} catch {
+		return {};
+	}
+}
+
+/** Raises `ids` (or, when `ids` is null, every receipt below `to`) to `to`. */
+export function markReceipts(sessionId: string, ids: string[] | null, to: TernBotReceipt): void {
+	const all = loadReceipts(sessionId);
+	let changed = false;
+	for (const id of ids ?? Object.keys(all)) {
+		const cur = all[id];
+		if (cur !== undefined && RECEIPT_RANK[cur] >= RECEIPT_RANK[to]) continue;
+		if (cur === undefined && ids === null) continue;
+		delete all[id];
+		all[id] = to;
+		changed = true;
+	}
+	if (!changed) return;
+	const keys = Object.keys(all);
+	const kept = Object.fromEntries(keys.slice(-50).map((k) => [k, all[k]]));
+	atomicWriteJson(receiptsPath(sessionId), kept);
+}
+
 // Older running bots don't write this file. Keep what the Hub already recovered
 // when a large tool result pushes a public reply outside the next bounded read.
 export function rememberReplies(sessionId: string, incoming: TernBotFeedItem[]): void {
@@ -413,12 +455,15 @@ export function rememberReplies(sessionId: string, incoming: TernBotFeedItem[]):
 	if (added.length) atomicWriteJson(threadPath(sessionId, "start"), saved.concat(added).slice(-12));
 }
 
-export function appendFeedItem(sessionId: string, item: Omit<TernBotFeedItem, "id" | "createdAt">): TernBotFeedItem {
+export function appendFeedItem(
+	sessionId: string,
+	item: Omit<TernBotFeedItem, "id" | "createdAt"> & { id?: string },
+): TernBotFeedItem {
 	const file = threadPath(sessionId, item.side);
 	const list = loadFeed(file);
 	const entry: TernBotFeedItem = {
 		...item,
-		id: randomUUID().slice(0, 8),
+		id: item.id ?? randomUUID().slice(0, 8),
 		createdAt: new Date().toISOString(),
 	};
 	list.push(entry);
