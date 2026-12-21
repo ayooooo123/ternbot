@@ -1,0 +1,14 @@
+schema = 1
+id = "ternbot"
+name = "TernBot"
+version = "0.4.0"
+description = "Talk to your team, review blocked work and assign tasks. Requires Bun and the TernBot companion for OMP on the host."
+icon = "sparkles"
+host = "host.luau"
+window = "window.luau"
+styles = ["styles.css"]
+
+[[blocks]]
+id = "hub"
+title = "✨ TernBot Hub"
+icon = "sparkles"

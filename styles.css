@@ -1,0 +1,312 @@
+/* Tern loads manifest styles in every attached window, including remote clients. */
+[data-surface="plugin.ternbot.hub"] {
+  --tb-rail: 228px;
+  --tb-column: 736px;
+  --tb-gap: 6px;
+}
+/* The outer screen must stay put. Only the contact list and history scroll. */
+[data-surface="plugin.ternbot.hub"].sf-main {
+  overflow: hidden;
+  gap: 6px;
+}
+[data-surface="plugin.ternbot.hub"].sf-main > [data-role="tb-wide"],
+[data-surface="plugin.ternbot.hub"].sf-main > [data-role="tb-convo"] {
+  /* Start at zero, then grow into the space above the dock. A percent basis measures the full log. */
+  height: 0;
+  flex: 1 1 0px;
+  min-height: 0;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-rail"],
+[data-surface="plugin.ternbot.hub"] [data-role="tb-convo"],
+[data-surface="plugin.ternbot.hub"] .sf-scroll {
+  min-height: 0;
+  min-width: 0;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-empty"] > .sf-scroll-view {
+  flex-grow: 1;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-rail"] .sf-scroll-view.down {
+  mask-image: linear-gradient(to bottom, black calc(100% - 26px), transparent 100%);
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-thread"] .sf-scroll-view.up {
+  mask-image: linear-gradient(to bottom, transparent, black 14px);
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-wide"],
+[data-surface="plugin.ternbot.hub"] .tb-rail-foot + [data-role="tb-composer"] {
+  --tb-gap: 24px;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-rail"],
+[data-surface="plugin.ternbot.hub"] .tb-rail-foot {
+  width: var(--tb-rail);
+  flex-shrink: 0;
+  padding-right: 12px;
+  box-shadow: inset -1px 0 var(--l1);
+}
+[data-surface="plugin.ternbot.hub"] .tb-rail-foot {
+  display: flex;
+  align-self: stretch;
+  align-items: center;
+  box-shadow: inset -1px 0 var(--l1), inset 0 1px var(--l1);
+}
+[data-surface="plugin.ternbot.hub"] .tb-rail-foot .sf-button {
+  width: 100%;
+  min-height: 42px;
+  color: var(--accent-ink);
+  background: var(--accent-tint);
+  border-radius: 13px;
+}
+[data-surface="plugin.ternbot.hub"] .tb-rail-foot .sf-button:hover { background: var(--fill-2); }
+[data-surface="plugin.ternbot.hub"] .tb-count {
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--t2);
+  background: var(--fill-1);
+  border-radius: 12px;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-heading"] {
+  min-height: 58px;
+  padding: 0 var(--tb-gap) 6px;
+  box-shadow: inset 0 -1px var(--l1);
+  flex-shrink: 0;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-rail"] [data-role="tb-heading"] {
+  padding: 0 10px 6px;
+  margin-bottom: 8px;
+  box-shadow: none;
+}
+[data-surface="plugin.ternbot.hub"] .tb-title {
+  font-size: 18px;
+  font-weight: 650;
+  line-height: 24px;
+  letter-spacing: -0.4px;
+  color: var(--t1);
+}
+[data-surface="plugin.ternbot.hub"] .sf-button,
+[data-surface="plugin.ternbot.hub"] .sf-select {
+  border-radius: 10px;
+  min-height: 36px;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-heading"] .sf-button.quiet {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 8px;
+}
+[data-surface="plugin.ternbot.hub"] .tb-group {
+  padding: 18px 10px 6px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  color: var(--t2);
+}
+[data-surface="plugin.ternbot.hub"] .tb-important { color: var(--warn); }
+[data-surface="plugin.ternbot.hub"] .tb-member,
+[data-surface="plugin.ternbot.hub"] .tb-identity,
+[data-surface="plugin.ternbot.hub"] .tb-profile {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  text-align: left;
+  color: var(--t1);
+  background: transparent;
+  box-shadow: none;
+  gap: 10px;
+  height: auto;
+  min-height: 48px;
+  min-width: 0;
+  border-radius: 12px;
+  padding: 0;
+}
+[data-surface="plugin.ternbot.hub"] .tb-member {
+  width: 100%;
+  max-width: 100%;
+  align-self: stretch;
+  padding: 7px 10px;
+  margin: 1px 0;
+  flex-shrink: 0;
+}
+[data-surface="plugin.ternbot.hub"] .tb-member:hover,
+[data-surface="plugin.ternbot.hub"] button.tb-identity:hover { background: var(--fill-1); }
+[data-surface="plugin.ternbot.hub"] .tb-member.tb-selected { background: var(--accent-tint); }
+[data-surface="plugin.ternbot.hub"] .tb-selected .tb-name,
+[data-surface="plugin.ternbot.hub"] .tb-detail.tb-draft { color: var(--accent-ink); }
+[data-surface="plugin.ternbot.hub"] .tb-portrait {
+  width: 32px;
+  height: 32px;
+  display: flex;
+  flex-shrink: 0;
+  position: relative;
+  align-items: center;
+  justify-content: center;
+  border-radius: 11px;
+  background: var(--fill-2);
+  color: var(--t2);
+}
+[data-surface="plugin.ternbot.hub"] .tb-identity .tb-portrait,
+[data-surface="plugin.ternbot.hub"] .tb-profile .tb-portrait { width: 38px; height: 38px; border-radius: 13px; }
+[data-surface="plugin.ternbot.hub"] .tb-portrait.tb-primary { color: var(--grad-ink); background: var(--grad); }
+[data-surface="plugin.ternbot.hub"] .tb-portrait.tb-scout { color: var(--accent-ink); background: var(--accent-tint); }
+[data-surface="plugin.ternbot.hub"] .tb-portrait.tb-ship { color: var(--ok); background: var(--ok-tint); }
+[data-surface="plugin.ternbot.hub"] .tb-portrait.tb-lab { color: var(--warn); background: var(--warn-tint); }
+[data-surface="plugin.ternbot.hub"] .tb-portrait .sf-icon,
+[data-surface="plugin.ternbot.hub"] .tb-portrait .ico { width: 18px; height: 18px; }
+[data-surface="plugin.ternbot.hub"] .tb-presence {
+  position: absolute;
+  bottom: 0;
+  right: -1px;
+  height: 8px;
+  width: 8px;
+  border-radius: 50%;
+  background: var(--t3);
+  box-shadow: 0 0 0 2px var(--bg-1);
+}
+[data-surface="plugin.ternbot.hub"] .tb-presence.tb-idle { background: var(--ok-fill); }
+[data-surface="plugin.ternbot.hub"] .tb-presence.tb-working { background: var(--accent-fill); }
+[data-surface="plugin.ternbot.hub"] .tb-presence.tb-blocked { background: var(--warn-fill); }
+[data-surface="plugin.ternbot.hub"] .tb-label { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+[data-surface="plugin.ternbot.hub"] .tb-member .tb-label { flex: 1 1 0px; }
+[data-surface="plugin.ternbot.hub"] .tb-name,
+[data-surface="plugin.ternbot.hub"] .tb-detail,
+[data-surface="plugin.ternbot.hub"] .tb-review-name,
+[data-surface="plugin.ternbot.hub"] .sf-msg-author {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+[data-surface="plugin.ternbot.hub"] .tb-name { font-size: 14px; font-weight: 550; line-height: 18px; }
+[data-surface="plugin.ternbot.hub"] .tb-identity .tb-name,
+[data-surface="plugin.ternbot.hub"] .tb-profile-name { font-size: 17px; line-height: 21px; font-weight: 650; letter-spacing: -0.3px; }
+[data-surface="plugin.ternbot.hub"] .tb-profile-name { overflow-wrap: anywhere; }
+[data-surface="plugin.ternbot.hub"] .tb-detail { font-size: 12px; font-weight: 400; line-height: 16px; color: var(--t2); }
+[data-surface="plugin.ternbot.hub"] .tb-identity > .sf-icon { color: var(--t2); flex-shrink: 0; }
+[data-surface="plugin.ternbot.hub"] .tb-review {
+  display: flex;
+  align-self: stretch;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 5px;
+  padding: 0 12px;
+  margin: 8px 0 0;
+  min-height: 44px;
+  flex-shrink: 0;
+  color: var(--warn);
+  background: var(--warn-tint);
+  box-shadow: none;
+  border-radius: 12px;
+  font-size: 13px;
+  font-weight: 550;
+}
+[data-surface="plugin.ternbot.hub"] .tb-review > .sf-icon,
+[data-surface="plugin.ternbot.hub"] .tb-review-reason { flex-shrink: 0; }
+[data-surface="plugin.ternbot.hub"] .tb-review-next { margin-left: auto; padding-left: 8px; flex-shrink: 0; font-weight: 650; }
+
+/* The header spans the pane; the thread and the composer share a reading measure. */
+[data-surface="plugin.ternbot.hub"] [data-role="tb-thread"] .sf-scroll-view,
+[data-surface="plugin.ternbot.hub"] [data-role="tb-composer"] {
+  width: 100%;
+  max-width: var(--tb-column);
+  margin-left: auto;
+  margin-right: auto;
+  padding: 0 var(--tb-gap);
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-thread"] .sf-scroll-view { padding-top: 8px; padding-bottom: 16px; }
+[data-surface="plugin.ternbot.hub"] .sf-message { font-size: 14px; line-height: 21px; }
+[data-surface="plugin.ternbot.hub"] .sf-message .sf-msg-head { margin-bottom: 5px; }
+[data-surface="plugin.ternbot.hub"] .sf-message .sf-msg-author { font-weight: 600; font-size: 14px; }
+[data-surface="plugin.ternbot.hub"] .sf-message .sf-msg-time,
+[data-surface="plugin.ternbot.hub"] .sf-message .sf-msg-status { font-size: 11.5px; color: var(--t3); }
+[data-surface="plugin.ternbot.hub"] .sf-message .sf-msg-foot { min-height: 15px; height: auto; }
+[data-surface="plugin.ternbot.hub"] .sf-message[data-side="end"] .sf-msg-body { padding: 10px 15px; border-radius: 18px 18px 5px 18px; }
+[data-surface="plugin.ternbot.hub"] .tb-intro {
+  flex-grow: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px 12px;
+  text-align: center;
+}
+[data-surface="plugin.ternbot.hub"] .tb-intro > .sf-icon,
+[data-surface="plugin.ternbot.hub"] .tb-intro > .sf-icon .ico { width: 30px; height: 30px; color: var(--accent-ink); }
+[data-surface="plugin.ternbot.hub"] .tb-copy { max-width: 420px; overflow-wrap: anywhere; font-size: 14px; line-height: 20px; color: var(--t2); }
+[data-surface="plugin.ternbot.hub"] .sf-card-head { padding: 4px 8px 0 12px; }
+[data-surface="plugin.ternbot.hub"] .sf-card-end .sf-button { border-radius: 12px; padding: 0 12px; }
+[data-surface="plugin.ternbot.hub"] [data-role="tb-starters"] .sf-button {
+  border-radius: 18px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--l3);
+  color: var(--t2);
+  padding: 0 14px;
+  font-weight: 500;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-starters"] .sf-button:hover { background: var(--fill-2); color: var(--t1); }
+[data-surface="plugin.ternbot.hub"].sf-dock .sf-editor[data-role="tb-entry"] {
+  align-items: center;
+  background: var(--fill-1);
+  box-shadow: inset 0 0 0 1px var(--l2);
+  min-height: 54px;
+  padding: 8px 8px 8px 16px;
+  border-radius: 23px;
+  font-size: 14px;
+  line-height: 20px;
+}
+[data-surface="plugin.ternbot.hub"].sf-dock .sf-editor[data-role="tb-entry"].focused {
+  background: var(--bg-1);
+  box-shadow: inset 0 0 0 1px var(--accent-ring);
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-entry"] .sf-in-end {
+  margin: 0;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-entry"] .sf-in-btn {
+  min-width: 38px;
+  min-height: 38px;
+  border-radius: 50%;
+}
+[data-surface="plugin.ternbot.hub"] [data-role="tb-entry"] .sf-in-btn .ico { width: 18px; height: 18px; }
+/* Override the window's glass treatment on modal sheets, not on the conversation. */
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-overlay .sf-ov-card {
+  background: var(--tv-bg, var(--bg-3)) !important;
+  backdrop-filter: none !important;
+}
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-ov-dim {
+  background: rgb(0 0 0 / 42%);
+  backdrop-filter: blur(4px);
+}
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-input { border-radius: 10px; min-height: 40px; padding: 2px 4px 2px 12px; }
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-in-x {
+  background: transparent;
+  color: var(--t2);
+  width: 36px;
+  height: 36px;
+}
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-in-x:hover { background: var(--fill-2); }
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-in-x .ico { color: var(--t2); width: 16px; height: 16px; }
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-section:not(.collapsible) .sf-section-body {
+  margin: 0;
+  padding: 2px 0;
+  box-shadow: none;
+}
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-list .sf-item { padding-left: 0; }
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-select { width: 100%; max-width: 100%; }
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-select-btn {
+  width: 100%;
+  min-height: 38px;
+  border-radius: 10px;
+  padding: 0 12px;
+}
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-select-btn .ico { margin-left: auto; }
+[data-surface="plugin.ternbot.hub"].sf-layer .sf-select-opt { min-height: 36px; }
+@media (max-width: 720px) {
+  [data-surface="plugin.ternbot.hub"] .sf-button,
+  [data-surface="plugin.ternbot.hub"].sf-layer .sf-select-btn,
+  [data-surface="plugin.ternbot.hub"].sf-layer .sf-select-opt,
+  [data-surface="plugin.ternbot.hub"].sf-layer .sf-input { min-height: 44px; }
+  [data-surface="plugin.ternbot.hub"].sf-layer .sf-input { padding: 0 0 0 12px; }
+  [data-surface="plugin.ternbot.hub"].sf-layer .sf-in-x { width: 44px; height: 44px; }
+  [data-surface="plugin.ternbot.hub"] [data-role="tb-entry"] .sf-in-btn { min-width: 44px; min-height: 44px; }
+  [data-surface="plugin.ternbot.hub"].sf-dock .sf-editor[data-role="tb-entry"] { border-radius: 26px; padding: 5px 5px 5px 16px; }
+  [data-surface="plugin.ternbot.hub"] [data-role="tb-starters"] .sf-button { border-radius: 22px; }
+}
