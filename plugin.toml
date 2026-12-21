@@ -1,7 +1,7 @@
 schema = 1
 id = "ternbot"
 name = "TernBot"
-version = "0.6.0"
+version = "0.6.1"
 description = "Open a bot’s OMP chat from Bots or use Hub for quick replies, planning and tasks. Requires Bun and the TernBot companion on the host."
 icon = "sparkles"
 host = "host.luau"

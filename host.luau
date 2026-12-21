@@ -742,6 +742,21 @@ local function runAttachCli(
 	end)
 end
 
+-- Hands this block to the PTY Hub in its own session, where Tern's native + picker and OSC 5522 paste
+-- work on every client, and closes it. On failure the block stays as the fallback Hub and says why.
+local function handOffToPtyHub(s: State, cx: BlockCx)
+	local argv = { "open-hub", "--pane", string.format("%.0f", cx.pane) }
+	runAttachCli(s, argv, "Opening TernBot Hub…", cx, function(parsed, err)
+		if parsed then
+			cx:exit(0)
+		elseif s.activeSheet == "attach" then
+			s.attachError = err
+		else
+			s.lastError = err
+		end
+	end, 10000)
+end
+
 local function loadRecentFiles(s: State, cx: BlockCx)
 	if s.unmounted then
 		return
@@ -1266,23 +1281,31 @@ end
 local function attachSheet(s: State, cx: BlockCx): Node
 	local draft = s.drafts[s.selected]
 	local body: { Node } = {}
+	local quickButtons: { Node } = {
+		ui.button("Open Native Hub (Phone +)", {
+			key = "attach-native-hub",
+			icon = "sparkles",
+			variant = "primary",
+			title = "Open the PTY TernBot Hub tab with Tern's native iOS/Android Photo Library, Camera, and Files + picker",
+			disabled = s.busy,
+			actions = { click = "attach:open_pty_hub" },
+		}),
+	}
 	if tern.runtime.os == "macos" then
-		table.insert(body, ui.node("row", { key = "attach-quick", gap = "sm", wrap = true }, {
-			ui.button("Choose files…", {
-				key = "attach-pick",
-				icon = "folder",
-				variant = "primary",
-				disabled = s.busy,
-				actions = { click = "attach:pick" },
-			}),
-			ui.button("Paste Mac clipboard", {
-				key = "attach-clip",
-				icon = "clipboard",
-				disabled = s.busy,
-				actions = { click = "attach:clipboard" },
-			}),
+		table.insert(quickButtons, ui.button("Choose Mac files…", {
+			key = "attach-pick",
+			icon = "folder",
+			disabled = s.busy,
+			actions = { click = "attach:pick" },
+		}))
+		table.insert(quickButtons, ui.button("Paste Mac clipboard", {
+			key = "attach-clip",
+			icon = "clipboard",
+			disabled = s.busy,
+			actions = { click = "attach:clipboard" },
 		}))
 	end
+	table.insert(body, ui.node("row", { key = "attach-quick", gap = "sm", wrap = true }, quickButtons))
 
 	table.insert(body, ui.node("field", { key = "attach-path-field", label = "Attach by path" }, {
 		ui.node("row", { key = "attach-path-row", gap = "xs", align = "center" }, {
@@ -1875,6 +1898,9 @@ local hub: BlockDef<State> = {
 				cx:render()
 				loadRecentFiles(s, cx)
 				return
+			elseif name == "attach:open_pty_hub" and not s.busy then
+				handOffToPtyHub(s, cx)
+				return
 			elseif name == "attach:pick" and not s.busy then
 				local recipient = s.selected
 				local targetDraft = s.drafts[recipient]
@@ -2220,12 +2246,24 @@ local hub: BlockDef<State> = {
 	end,
 }
 
+-- A fresh Hub (a phone's Blocks menu, or a window that could not launch the PTY Hub) hands off at once.
+-- A restored one stays, so a plugin reload or daemon restart never opens tabs or moves focus.
+local startHub = hub.init
+hub.init = function(cx, args, saved)
+	local s = startHub(cx, args, saved)
+	if not saved then
+		tern.timer(0, function()
+			handOffToPtyHub(s, cx)
+		end)
+	end
+	return s
+end
 tern.block.define("hub", hub)
 
 -- Remote clients get manifest blocks from the host, not its window commands.
 local bots: BlockDef<State> = table.clone(hub)
 bots.init = function(cx, args, saved)
-	local s = hub.init(cx, args, saved)
+	local s = startHub(cx, args, saved)
 	s.botsTab = true
 	if cx.cols < WIDE_COLS and (not saved or saved.browsing) then
 		s.activeSheet = "team"

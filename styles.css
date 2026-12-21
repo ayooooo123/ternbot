@@ -319,6 +319,25 @@
 }
 [data-surface^="plugin.ternbot."].sf-layer .sf-select-btn .ico { margin-left: auto; }
 [data-surface^="plugin.ternbot."].sf-layer .sf-select-opt { min-height: 36px; }
+[data-surface^="plugin.ternbot."] [data-role="tb-bar"] {
+  min-height: 28px;
+  padding: 0 2px;
+}
+[data-surface^="plugin.ternbot."] [data-role="tb-bar"] .sf-attach {
+  width: 30px;
+  height: 30px;
+  border-radius: 15px;
+}
+[data-surface^="plugin.ternbot."] .tb-bar-hint {
+  font-size: 11px;
+  color: var(--t3);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+html.tn-touch [data-surface^="plugin.ternbot."] [data-role="tb-desktop-attach"] {
+  display: none;
+}
 @media (max-width: 720px) {
   [data-surface^="plugin.ternbot."] .sf-button,
   [data-surface^="plugin.ternbot."].sf-layer .sf-select-btn,
@@ -329,4 +348,5 @@
   [data-surface^="plugin.ternbot."] [data-role="tb-entry"] .sf-in-btn { min-width: 44px; min-height: 44px; }
   [data-surface^="plugin.ternbot."].sf-dock .sf-editor[data-role="tb-entry"] { border-radius: 26px; padding: 5px 5px 5px 16px; }
   [data-surface^="plugin.ternbot."] [data-role="tb-starters"] .sf-button { border-radius: 22px; }
+  [data-surface^="plugin.ternbot."] [data-role="tb-bar"] .sf-attach { width: 36px; height: 36px; border-radius: 18px; }
 }
