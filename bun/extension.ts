@@ -449,9 +449,12 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		if (req.type === "prompt") {
 			try {
 				const content = buildOmpUserMessageContent(req.from, req.text ?? "", req.attachments);
+				// An idle bot needs a plain prompt: a queued agent-attributed steer starts a turn
+				// without firing before_agent_start, so the persona, soul and hive never reach the model.
 				pi.sendUserMessage?.(content, {
-					deliverAs: req.deliverAs ?? "steer",
-					attribution: "agent",
+					deliverAs: currentState === "idle" ? undefined : req.deliverAs ?? "steer",
+					// The owner types Hub messages; other bots relay agent text.
+					attribution: req.from === "hub" ? "user" : "agent",
 				});
 				// Working from the moment the message is accepted, not when the model starts.
 				if (currentState !== "blocked") updateTitleAndRuntime(activeCtx, "working", "reading your message");
