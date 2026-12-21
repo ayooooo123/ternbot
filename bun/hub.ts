@@ -23,7 +23,7 @@ import {
 	type TspTreeNode,
 	utf16Splice,
 } from "./tsp.ts";
-import type { TernBotAttachment, TernBotReceipt } from "./types.ts";
+import type { TernBotAttachment, TernBotReceipt, TernBotTrace } from "./types.ts";
 
 const HOME = homedir();
 const CLI_PATH = join(import.meta.dir, "cli.ts");
@@ -163,6 +163,46 @@ interface FeedItem {
 	attachments?: TernBotAttachment[];
 	createdAt: string;
 	receipt?: TernBotReceipt;
+	trace?: TernBotTrace;
+}
+
+const TOOL_ICONS: Record<string, string> = { bash: "terminal", web_search: "globe" };
+
+/** A reply's thinking and tool calls as a Tern `trace`: folded on replies, an open rail while working. */
+function traceNode(key: string, trace: TernBotTrace, live: boolean): TspTreeNode | null {
+	const lines: Record<string, unknown>[] = [];
+	const children: TspTreeNode[] = [];
+	if (trace.thinking) {
+		const id = `${key}-think`;
+		lines.push({ id, icon: "clock", title: live ? "Thinking" : "Thought", status: "done" });
+		// Tern pairs content with a line by the child's `key` prop, which uiNode keeps for ids only.
+		children.push({ k: "md", key: id, p: { key: id, text: trace.thinking, run: false } });
+	}
+	if (trace.more) lines.push({ id: `${key}-more`, title: `${trace.more} earlier steps`, status: "done" });
+	for (const step of trace.tools ?? []) {
+		lines.push({
+			id: `${key}-${step.id}`,
+			...(TOOL_ICONS[step.name] ? { icon: TOOL_ICONS[step.name] } : {}),
+			title: step.name,
+			...(step.target ? { target: step.target } : {}),
+			...(step.hint ?? step.intent ? { detail: step.hint ?? step.intent } : {}),
+			status: step.status,
+		});
+	}
+	if (lines.length === 0) return null;
+	const running = live && (trace.tools ?? []).some((s) => s.status === "running");
+	return uiNode(
+		"trace",
+		{
+			key,
+			role: "tb-trace",
+			variant: live ? "rail" : "summary",
+			status: running || live ? "running" : (trace.tools ?? []).some((s) => s.status === "error") ? "error" : "done",
+			...(live ? { title: "Working" } : { summary: trace.tools?.length ? "Worked" : "Thought" }),
+			lines,
+		},
+		children,
+	);
 }
 
 /** A message the Hub showed at once, before the bot confirmed it. */
@@ -226,6 +266,7 @@ interface HubState {
 	bots: BotInfo[];
 	sessions: string[];
 	feed: FeedItem[];
+	live: { botId: string; trace: TernBotTrace } | null;
 	feedFor: string | null;
 	suggestions: Suggestion[];
 	lastSnapshotRaw: string;
@@ -657,6 +698,7 @@ class TernBotHubApp {
 			bots: [],
 			sessions: ["TernBot"],
 			feed: [],
+			live: null,
 			feedFor: null,
 			suggestions: [],
 			lastSnapshotRaw: "",
@@ -869,6 +911,7 @@ class TernBotHubApp {
 		this.s.sessions =
 			Array.isArray(p.sessions) && p.sessions.length > 0 ? (p.sessions as string[]) : ["TernBot"];
 		this.s.feed = Array.isArray(p.feed) ? (p.feed as FeedItem[]) : [];
+		this.s.live = p.live && typeof p.live === "object" ? (p.live as HubState["live"]) : null;
 		this.s.feedFor = requestedFor;
 		this.outbox = this.outbox.filter(
 			(o) => o.phase !== "delivered" || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
@@ -1879,6 +1922,10 @@ class TernBotHubApp {
 				);
 			}
 			if (item.text.trim()) {
+				if (item.side === "start" && item.trace) {
+					const node = traceNode(`trace-${item.id}`, item.trace, false);
+					if (node) msgChildren.push(node);
+				}
 				msgChildren.push(uiMd(item.text));
 			}
 			if (msgChildren.length === (avatarId ? 1 : 0)) {
@@ -1901,6 +1948,11 @@ class TernBotHubApp {
 				),
 			);
 			previous = author;
+		}
+		const live = this.s.live?.botId === this.s.selected && this.s.feedFor === this.s.selected ? this.s.live : null;
+		const liveNode = live && traceNode("trace-live", live.trace, true);
+		if (liveNode) {
+			messages.push(uiNode("message", { key: "message-live", variant: "auto", side: "start", author: name }, [liveNode]));
 		}
 
 		if (messages.length === 0) {
