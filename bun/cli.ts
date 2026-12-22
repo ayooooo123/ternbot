@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import {
 	buildPromptText,
@@ -10,6 +10,7 @@ import {
 	resolveAttachments,
 } from "./attachments.ts";
 import { liveSessionFile, matchesBotSession } from "./feed.ts";
+import { renderHygieneReport, scanHygiene } from "./hygiene.ts";
 import { sendBotIpc } from "./ipc.ts";
 import {
 	appendFeedItem,
@@ -182,6 +183,34 @@ if (cmd === "open-chat") {
 
 if (cmd === "snapshot" || cmd === "roster") {
 	printJson(buildSnapshot(args[0], cmd === "snapshot" ? inspectTern() : undefined));
+	process.exit(0);
+}
+
+if (cmd === "hygiene") {
+	// Usage: hygiene [--bot <id>] [--cwd DIR] [--since 30d] [--banks DIR] [--ternbot DIR] [--gh] [--json] [--out FILE]
+	// Read-only scan of every live memory bank; never writes a bank.
+	const flag = (name: string): string | undefined => {
+		const i = args.indexOf(name);
+		return i >= 0 ? args[i + 1] : undefined;
+	};
+	const sinceRaw = flag("--since");
+	const sinceDays = sinceRaw ? Number(/^(\d+)d?$/.exec(sinceRaw)?.[1] ?? NaN) : undefined;
+	if (sinceRaw && !(sinceDays && sinceDays > 0)) {
+		printJson({ ok: false, error: "--since expects days, for example 30d" });
+		process.exit(2);
+	}
+	const plan = scanHygiene({
+		bot: flag("--bot"),
+		cwd: flag("--cwd"),
+		banksDir: flag("--banks"),
+		ternbotDir: flag("--ternbot"),
+		sinceDays: sinceDays && sinceDays > 0 ? sinceDays : undefined,
+		checkPrs: args.includes("--gh"),
+	});
+	const outPath = flag("--out");
+	if (outPath) writeFileSync(outPath, `${JSON.stringify(plan, null, 2)}\n`);
+	if (args.includes("--json")) printJson(plan);
+	else process.stdout.write(`${renderHygieneReport(plan)}\n`);
 	process.exit(0);
 }
 
