@@ -1,7 +1,23 @@
 import { describe, expect, test } from "bun:test";
-import { linkDecision, linkDelay, liveTurnView, outboxProps, replyVariant, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
+import { linkDecision, linkDelay, liveTurnView, openAsk, outboxProps, replyVariant, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
 import { applyBotEvent, emptyHubLive, type HubLive, queueSend } from "./live.ts";
 import type { TernBotEvent } from "./types.ts";
+
+describe("openAsk", () => {
+	const live = (ask?: unknown) => ({ link: "live", ask }) as never;
+	test("a live bot's open question shows its text and an answer prompt", () => {
+		expect(openAsk(live({ kind: "question", text: "Which branch?" }))).toEqual({
+			kind: "question",
+			text: "Which branch?",
+			placeholder: "Type your answer…",
+		});
+	});
+	test("an approval points to the chat; nothing shows without an open ask or link", () => {
+		expect(openAsk(live({ kind: "approval" }))?.kind).toBe("approval");
+		expect(openAsk(live())).toBeNull();
+		expect(openAsk({ link: "connecting", ask: { kind: "question" } } as never)).toBeNull();
+	});
+});
 
 describe("replyVariant", () => {
 	test("short texts are bubbles; code, tables or long parts stay prose", () => {
