@@ -12,7 +12,20 @@ import {
 	type RecentAttachableItem,
 } from "./attachments.ts";
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
-import { linkDecision, liveTurnView, openAsk, outboxProps, replyVariant, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
+import type { HygieneItem, HygienePlan } from "./hygiene.ts";
+import {
+	canRetireHygiene,
+	hygieneKindLabel,
+	hygieneQueue,
+	linkDecision,
+	liveTurnView,
+	openAsk,
+	outboxProps,
+	replyVariant,
+	runtimeIdFromFile,
+	splitReply,
+	workingText,
+} from "./hubwire.ts";
 import { sendBotIpc, subscribeBot } from "./ipc.ts";
 import {
 	applyBotEvent,
@@ -273,6 +286,16 @@ interface Draft {
 	undo: UndoEntry[];
 }
 
+interface HubHygieneState {
+	plan: HygienePlan | null;
+	loading: boolean;
+	error: string | null;
+	index: number;
+	expanded: string | null;
+	dismissed: Record<string, boolean>;
+	applied: string[];
+}
+
 interface HubState {
 	primary: PrimaryInfo | null;
 	bots: BotInfo[];
@@ -286,7 +309,7 @@ interface HubState {
 	targetSession: string;
 	selected: string;
 	selectionVersion: number;
-	activeSheet: null | "spawn" | "inspect" | "team" | "attach";
+	activeSheet: null | "spawn" | "inspect" | "team" | "attach" | "hygiene";
 	confirmDelete: string | null;
 	openMenu: string | null;
 	drafts: Record<string, Draft>;
@@ -301,6 +324,7 @@ interface HubState {
 	busy: boolean;
 	notice: string | null;
 	lastError: string | null;
+	hygiene: HubHygieneState;
 	blobCache: Map<string, string>;
 }
 
@@ -740,6 +764,7 @@ class TernBotHubApp {
 			busy: false,
 			notice: "Syncing…",
 			lastError: null,
+			hygiene: { plan: null, loading: false, error: null, index: 0, expanded: null, dismissed: {}, applied: [] },
 			blobCache: new Map(),
 		};
 
@@ -958,6 +983,91 @@ class TernBotHubApp {
 		this.s.openMenu = null;
 		this.s.attachError = null;
 		this.s.focusedField = "draft";
+	}
+	private openHygiene(): void {
+		this.s.activeSheet = "hygiene";
+		this.s.confirmDelete = null;
+		this.s.openMenu = null;
+		if (!this.s.hygiene.plan && !this.s.hygiene.loading) void this.scanHygiene();
+		else this.render();
+	}
+	private async scanHygiene(): Promise<void> {
+		const h = this.s.hygiene;
+		h.loading = true;
+		h.error = null;
+		h.plan = null;
+		h.index = 0;
+		h.expanded = null;
+		h.dismissed = {};
+		h.applied = [];
+		this.render();
+		const res = await execCli(["hygiene", "--json"], 45_000);
+		if (this.unmounted) return;
+		h.loading = false;
+		if (!res.ok || !res.parsed) {
+			h.error = res.error ?? "Hygiene scan failed";
+			this.render();
+			return;
+		}
+		const { ok: _ok, ...plan } = res.parsed;
+		h.plan = plan as unknown as HygienePlan;
+		this.render();
+	}
+	private hygieneCurrent(): { item: HygieneItem; position: number; total: number } | null {
+		const queue = hygieneQueue(this.s.hygiene.plan, this.s.hygiene.dismissed);
+		if (queue.length === 0) return null;
+		const position = Math.max(1, Math.min(this.s.hygiene.index + 1, queue.length));
+		this.s.hygiene.index = position - 1;
+		return { item: queue[position - 1]!, position, total: queue.length };
+	}
+	private keepHygiene(): void {
+		const cur = this.hygieneCurrent();
+		if (!cur) return;
+		this.s.hygiene.dismissed[cur.item.id] = true;
+		this.s.hygiene.expanded = null;
+		this.render();
+	}
+	private toggleHygieneEdit(): void {
+		const cur = this.hygieneCurrent();
+		if (!cur) return;
+		this.s.hygiene.expanded = this.s.hygiene.expanded === cur.item.id ? null : cur.item.id;
+		this.render();
+	}
+	private async retireHygiene(): Promise<void> {
+		const cur = this.hygieneCurrent();
+		if (!cur || !canRetireHygiene(cur.item)) return;
+		const item = cur.item;
+		const proposal = item.proposal;
+		if (proposal.action !== "invalidate" || !item.bank) return;
+		const h = this.s.hygiene;
+		h.loading = true;
+		h.error = null;
+		this.render();
+		const res = await execCli(
+			[
+				"hygiene-retire",
+				"--bank",
+				item.bank,
+				"--old",
+				proposal.oldId,
+				"--new",
+				proposal.replacementId,
+				"--summary",
+				item.summary,
+			],
+			15_000,
+		);
+		if (this.unmounted) return;
+		h.loading = false;
+		if (!res.ok) {
+			h.error = res.error ?? "Retire failed";
+			this.render();
+			return;
+		}
+		h.dismissed[item.id] = true;
+		h.expanded = null;
+		h.applied.push(item.summary);
+		this.render();
 	}
 
 	private computeTitle(): string {
@@ -1646,6 +1756,26 @@ class TernBotHubApp {
 			this.render();
 			return;
 		}
+		if (act === "hygiene:open") {
+			this.openHygiene();
+			return;
+		}
+		if (act === "hygiene:rescan") {
+			if (!this.s.hygiene.loading) void this.scanHygiene();
+			return;
+		}
+		if (act === "hygiene:keep") {
+			if (!this.s.hygiene.loading) this.keepHygiene();
+			return;
+		}
+		if (act === "hygiene:edit") {
+			if (!this.s.hygiene.loading) this.toggleHygieneEdit();
+			return;
+		}
+		if (act === "hygiene:retire") {
+			if (!this.s.hygiene.loading) void this.retireHygiene();
+			return;
+		}
 		if (act === "sheet:team") {
 			this.s.activeSheet = "team";
 			this.s.confirmDelete = null;
@@ -1995,6 +2125,18 @@ class TernBotHubApp {
 					}),
 				);
 			}
+			items.push(
+				uiButton(cols < 45 ? "" : "Hygiene", {
+					key: "hygiene",
+					icon: "sparkles",
+					variant: "quiet",
+					disabled: this.s.busy,
+					shrink: 0,
+					title: "Review memory hygiene",
+					aria: "Review memory hygiene",
+					actions: { click: "hygiene:open" },
+				}),
+			);
 			items.push(
 				uiButton("", {
 					key: "manage",
@@ -2732,6 +2874,153 @@ class TernBotHubApp {
 		]);
 	}
 
+	private hygieneSheet(): TspTreeNode {
+		const h = this.s.hygiene;
+		const body: TspTreeNode[] = [];
+		if (h.loading) {
+			body.push(uiNode("shimmer", { key: "hygiene-loading", text: "Scanning memory banks (read-only)…" }));
+		}
+		if (h.error) {
+			body.push(uiText([span(h.error, "error")], { key: "hygiene-error" }));
+		}
+		const plan = h.plan;
+		if (plan) {
+			const total = Object.values(plan.counts.findings).reduce((a, b) => a + b, 0);
+			body.push(
+				uiText(
+					[
+						span(
+							`Scanned ${plan.counts.banks} bank${plan.counts.banks === 1 ? "" : "s"} and ${plan.counts.liveRows} live row${plan.counts.liveRows === 1 ? "" : "s"} · ${total} finding${total === 1 ? "" : "s"}`,
+							"muted",
+						),
+					],
+					{ key: "hygiene-summary" },
+				),
+			);
+			const cur = this.hygieneCurrent();
+			if (!cur) {
+				body.push(
+					uiText([span("All findings reviewed. Nothing else changed.", "muted")], { key: "hygiene-done-note" }),
+				);
+			} else {
+				const item = cur.item;
+				const kind = hygieneKindLabel(item.kind);
+				const retire = canRetireHygiene(item);
+				body.push(
+					uiText(
+						[span(`${cur.position} of ${cur.total} · ${kind}${item.auto ? " · safe to retire" : ""}`, "muted")],
+						{ key: "hygiene-pos" },
+					),
+				);
+				const kids: TspTreeNode[] = [uiText([span(item.summary)], { key: "hygiene-text" })];
+				if (item.evidence) {
+					kids.push(uiText([span(item.evidence, "muted")], { key: "hygiene-evidence" }));
+				}
+				if (h.expanded === item.id) {
+					const detail: string[] = [];
+					if (item.bank) detail.push(`Bank: ${item.bank}`);
+					if (item.memoryId) detail.push(`Old row: ${item.memoryId}`);
+					if (item.proposal.action === "invalidate") {
+						detail.push(`Replacement: ${item.proposal.replacementId}`);
+						detail.push("Retire sets valid_until and superseded_by, then writes the full old content to sweeps.jsonl.");
+					} else if (item.proposal.action === "edit") {
+						detail.push(`Rule file: ${item.proposal.file}:${item.proposal.line}`);
+						detail.push("Rules stay manual. Nothing changes unless you edit the file.");
+					} else {
+						detail.push(
+							item.kind === "junk"
+								? "Fact-table rows are read-only in OMP. Report only."
+								: "Needs manual review. Nothing changes automatically.",
+						);
+					}
+					kids.push(uiText([span(detail.join("\n"), "muted")], { key: "hygiene-detail" }));
+				}
+				const buttons: TspTreeNode[] = [];
+				if (retire) {
+					buttons.push(
+						uiButton("Retire", {
+							key: "hygiene-retire",
+							variant: "primary",
+							size: "sm",
+							disabled: h.loading,
+							actions: { click: "hygiene:retire" },
+						}),
+					);
+				}
+				buttons.push(
+					uiButton("Keep", {
+						key: "hygiene-keep",
+						variant: "quiet",
+						size: "sm",
+						disabled: h.loading,
+						actions: { click: "hygiene:keep" },
+					}),
+					uiButton(h.expanded === item.id ? "Hide" : "Edit", {
+						key: "hygiene-edit",
+						variant: "quiet",
+						size: "sm",
+						disabled: h.loading,
+						actions: { click: "hygiene:edit" },
+					}),
+				);
+				kids.push(uiRow(buttons, { key: "hygiene-buttons", gap: "xs", wrap: true, align: "center" }));
+				body.push(
+					uiNode(
+						"card",
+						{ key: "hygiene-card", head: `${kind}${retire ? "" : " · review only"}` },
+						kids,
+					),
+				);
+			}
+			if (h.applied.length > 0) {
+				body.push(
+					uiNode(
+						"section",
+						{ key: "hygiene-applied", head: "Retired this session" },
+						h.applied.map((summary, i) =>
+							uiText([span(`✓ ${summary}`)], { key: `hygiene-applied-${i}` }),
+						),
+					),
+				);
+			}
+		}
+		body.push(
+			uiRow(
+				[
+					uiButton("Rescan", {
+						key: "hygiene-rescan",
+						icon: "refresh",
+						size: "sm",
+						disabled: h.loading,
+						actions: { click: "hygiene:rescan" },
+					}),
+				],
+				{ key: "hygiene-actions", gap: "xs", align: "center" },
+			),
+		);
+		return uiCol([
+			uiNode(
+				"overlay",
+				{
+					key: "hygiene-sheet",
+					size: "md",
+					modal: true,
+					head: "Memory hygiene",
+					end: "layer.hygiene-sheet.close-hygiene",
+					actions: SHEET_ACTIONS,
+				},
+				[
+					uiButton("Done", {
+						key: "close-hygiene",
+						size: "sm",
+						variant: "quiet",
+						actions: { click: "sheet:close" },
+					}),
+					uiCol(body, { key: "hygiene-body", gap: "sm" }),
+				],
+			),
+		]);
+	}
 	private teamSheet(): TspTreeNode {
 		return uiCol([
 			uiNode(
@@ -2843,6 +3132,8 @@ class TernBotHubApp {
 			);
 		} else if (this.s.activeSheet === "team" && connected) {
 			layerTree = this.teamSheet();
+		} else if (this.s.activeSheet === "hygiene") {
+			layerTree = this.hygieneSheet();
 		}
 
 		const regions: SurfaceRegions = {
