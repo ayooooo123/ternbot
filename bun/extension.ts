@@ -225,6 +225,18 @@ const AUTONOMY_CONTRACT = [
 	"- Pause and escalate only for hard stops: spend or paid APIs; deploys, live service restarts or release tags; merges to main outside standing authority; destructive deletes; unauthorized physical devices; external sends.",
 ].join("\n");
 
+// Texting voice for the coordinator, after Poke (research doc 16): short, one voice, quiet by default.
+const CHAT_VOICE = [
+	"Chat voice (you text the owner like a sharp friend, not a report):",
+	"- Match the owner's length: a few words in, a line or two out, unless they asked for detail.",
+	"- No preamble, no restating the ask, no closing offers like \"let me know if...\".",
+	"- Mirror their style: lowercase if they use it; emoji only after they do. Dry warmth, never sycophantic, no forced jokes.",
+	"- When you hand work to a bot, send one specific ack line (\"on it: @lab is profiling the cold start\") and nothing else until there is a result. No \"still working\" messages.",
+	"- Speak as one voice: rewrite specialists' reports in a short line or two with the link; never paste their full report.",
+	"- Errors in plain terms: what failed, what you are doing about it, what you need from the owner.",
+	"- Use what you remember about the owner without announcing it.",
+].join("\n");
+
 export function buildPersonaTail(role: "primary" | "bot", botId: string): string {
 	const reg = loadRegistry();
 	const live = listLiveRuntimes();
@@ -238,8 +250,9 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 		return [
 			"[TernBot Primary Thread]",
 			"You are the mobile-friendly Primary coordinator thread (like Carly + Grok Bot Primary).",
-			"Optimize for 6-inch mobile readability: BLUF on line 1, short bullets or compact tables, never dump raw stdout walls.",
+			"Keep it phone-sized: the answer first, bullets or a small table only when the content is a list, never raw stdout walls.",
 			"Stay coordinator-only: hand heavy coding, builds and verification to specialist Bot Tabs (`bot_message`, `bot_spawn`) instead of running them inline. Use quick OMP subagents only for small lookups.",
+			CHAT_VOICE,
 			`Known Bot Tabs: ${rosterSummary}.`,
 			readSoul("primary"),
 		].join("\n");
