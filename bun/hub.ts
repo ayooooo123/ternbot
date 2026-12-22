@@ -1039,11 +1039,15 @@ class TernBotHubApp {
 		this.s.feed = Array.isArray(p.feed) ? (p.feed as FeedItem[]) : [];
 		this.s.live = p.live && typeof p.live === "object" ? (p.live as HubState["live"]) : null;
 		this.s.feedFor = requestedFor;
-		this.outbox = this.outbox.filter((o) => {
-			const keep = o.phase !== "delivered" || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId);
-			if (!keep) this.hub = removeSend(this.hub, o.botId, o.clientId);
-			return keep;
-		});
+		this.outbox = this.outbox.filter(
+			(o) => o.phase !== "delivered" || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
+		);
+		// Linked sends get no CLI-written receipt; the live item stays the status until one lands.
+		for (const item of this.hub.bots[requestedFor]?.outbox ?? []) {
+			if (this.s.feed.some((f) => f.id === item.clientId && f.receipt)) {
+				this.hub = removeSend(this.hub, requestedFor, item.clientId);
+			}
+		}
 		this.s.suggestions = Array.isArray(p.suggestions) ? (p.suggestions as Suggestion[]) : [];
 		if (!this.s.sessions.includes(this.s.targetSession)) {
 			this.s.targetSession = this.s.sessions[0] ?? "TernBot";
@@ -2114,7 +2118,7 @@ class TernBotHubApp {
 						time: formatShortTime(item.createdAt),
 						continued: previous === author,
 						...(avatarId ? { avatar: avatarId } : {}),
-						...(pending && pending.phase !== "delivered" && pending.phase !== "seen"
+						...(pending && (!view || (pending.phase !== "delivered" && pending.phase !== "seen"))
 							? outboxProps(pending)
 							: view
 								? receiptProps(view, item.id)
