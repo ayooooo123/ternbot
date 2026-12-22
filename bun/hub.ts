@@ -12,7 +12,7 @@ import {
 	type RecentAttachableItem,
 } from "./attachments.ts";
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
-import { linkDecision, liveTurnView, outboxProps, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
+import { linkDecision, liveTurnView, outboxProps, replyVariant, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
 import { sendBotIpc, subscribeBot } from "./ipc.ts";
 import {
 	applyBotEvent,
@@ -1807,7 +1807,7 @@ class TernBotHubApp {
 	/** A bot's mark: a tile seeded by its id, its preset's icon, and a presence dot. */
 	private portrait(preset: string, state: string, id = this.s.selected, size = "md", nodeId?: string): TspTreeNode {
 		return uiNode("avatar", {
-			...(nodeId ? { id: nodeId } : {}),
+			...(nodeId ? { key: nodeId } : {}),
 			variant: "square",
 			text: id,
 			seed: id,
@@ -2096,6 +2096,7 @@ class TernBotHubApp {
 			}
 			// A finished reply reads as consecutive bubbles, one per paragraph (code, lists, tables whole).
 			const parts = item.side === "start" && item.text.trim() ? splitReply(item.text) : [item.text];
+			const variant = item.side === "start" ? replyVariant(parts) : "auto";
 			if (item.text.trim()) {
 				if (item.side === "start" && item.trace) {
 					const node = traceNode(`trace-${item.id}`, item.trace, false);
@@ -2112,7 +2113,7 @@ class TernBotHubApp {
 					"message",
 					{
 						key: `message-${item.id}`,
-						variant: "auto",
+						variant,
 						side: item.side,
 						author,
 						time: formatShortTime(item.createdAt),
@@ -2131,7 +2132,7 @@ class TernBotHubApp {
 				messages.push(
 					uiNode(
 						"message",
-						{ key: `message-${item.id}-${i}`, variant: "auto", side: "start", author, continued: true },
+						{ key: `message-${item.id}-${i}`, variant, side: "start", author, continued: true },
 						[uiMd(parts[i]!)],
 					),
 				);

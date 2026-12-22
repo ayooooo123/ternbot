@@ -93,6 +93,14 @@ export function outboxProps(item: OutboxItem): Record<string, unknown> {
 
 export const MAX_BUBBLES = 6;
 
+/**
+ * Chat-sized replies read as texts: bubbles. Long or code-bearing replies stay prose, where
+ * wide tables and code blocks have room.
+ */
+export function replyVariant(parts: string[]): "bubble" | "auto" {
+	return parts.every((p) => p.length <= 400 && !FENCE.test(p) && !TABLE.test(p)) ? "bubble" : "auto";
+}
+
 const FENCE = /^\s*(```|~~~)/;
 const LIST = /^\s*(?:[-*+]|\d+[.)])\s/;
 const TABLE = /^\s*\|/;
