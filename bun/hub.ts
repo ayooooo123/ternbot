@@ -41,7 +41,6 @@ import type { TernBotAttachment, TernBotReceipt, TernBotTrace } from "./types.ts
 const HOME = homedir();
 const CLI_PATH = join(import.meta.dir, "cli.ts");
 const STATE_PATH = join(TERNBOT_DIR, "runtime", "hub-state.json");
-const WIDE_COLS = 90;
 // Tern's phone hold listener covers only the `main` region, so a long press in a
 // sheet (`layer`) fell through to Tern's pane menu (Kill, Restart…). A sheet's own
 // `menu` takes the press first.
@@ -318,17 +317,6 @@ const HUB_EXTRA_CSS = `
 /* Touch clients get Tern's own + (.sf-attach) ahead of ours: keep one. */
 .sf-attach ~ [data-role="tb-desktop-attach"] {
 	display: none;
-}
-/* A pane mirrored on several screens reports one width: the screen used last.
-   A phone that shows a desktop-wide layout drops the team rail, so the chat keeps the width. */
-[data-role="tb-wide"], [data-role="tb-wide-dock"] {
-  container: tb-wide / inline-size;
-}
-@container tb-wide (width < 600px) {
-  /* Tern's own .sf rules outrank one class; !important wins. */
-  [data-role="tb-rail"], .tb-rail-foot {
-    display: none !important;
-  }
 }
 .tb-bar-hint {
   font-size: 11px;
@@ -760,12 +748,7 @@ class TernBotHubApp {
 			onEvent: (ev) => this.handleSurfaceEvent(ev),
 			onPaste: (paste) => this.handlePaste(paste),
 			onKey: (key) => this.handleKey(key),
-			onResize: () => {
-				if (this.tsp.cols >= WIDE_COLS && this.s.activeSheet === "team") {
-					this.closeSheet();
-				}
-				this.render();
-			},
+			onResize: () => this.render(),
 			onClose: () => this.shutdown(0),
 		});
 	}
@@ -1279,11 +1262,7 @@ class TernBotHubApp {
 			return `layer.spawn-sheet.form.${f}.new-bot-${f}`;
 		}
 		if (this.s.activeSheet) return null;
-		const wide = this.s.lastSnapshotRaw !== "" && this.tsp.cols >= WIDE_COLS;
-		const recipientKey = `recipient-${this.s.selectionVersion}-`;
-		return wide
-			? `dock.wide-dock.compose.${recipientKey}quick-reply`
-			: `dock.compose.${recipientKey}quick-reply`;
+		return `dock.compose.recipient-${this.s.selectionVersion}-quick-reply`;
 	}
 
 	// ── OSC 5522 / bracketed paste handler (iOS, Android, Web, Mac) ────────
@@ -1925,22 +1904,6 @@ class TernBotHubApp {
 		});
 	}
 
-	private rail(): TspTreeNode {
-		return uiCol(
-			[
-				uiRow(
-					[
-						uiEl("span", { text: "Team", class: "tb-title" }),
-						uiEl("span", { text: String(this.s.bots.length + 1), class: "tb-count" }),
-					],
-					{ key: "head", role: "tb-heading", justify: "between" },
-				),
-				uiNode("scroll", { key: "contacts", grow: 1, basis: 0 }, [this.teamNav()]),
-			],
-			{ key: "team", role: "tb-rail", gap: "none", shrink: 0 },
-		);
-	}
-
 	private nextReview(): TspTreeNode | null {
 		const ids: string[] = [];
 		if (this.s.primary?.state === "blocked") ids.push("primary");
@@ -1981,7 +1944,7 @@ class TernBotHubApp {
 	): TspTreeNode {
 		const cols = this.tsp.cols;
 		const connected = this.s.lastSnapshotRaw !== "";
-		const switcher = connected && cols < WIDE_COLS;
+		const switcher = connected;
 		const activity = this.activityOf(this.s.selected, state);
 		const status = activity ?? STATUS[state] ?? state;
 		const identity: TspTreeNode[] = [
@@ -2062,7 +2025,7 @@ class TernBotHubApp {
 		});
 	}
 
-	private thread(recipientKey: string, name: string, state: string, wide: boolean): TspTreeNode {
+	private thread(recipientKey: string, name: string, state: string): TspTreeNode {
 		const messages: TspTreeNode[] = [];
 		let previous: string | null = null;
 		const shown = this.s.feed.filter((item) => item.botId === this.s.selected);
@@ -2211,7 +2174,7 @@ class TernBotHubApp {
 						actions: { click: "retry_sync" },
 					}),
 				);
-			} else if (!wide && this.s.bots.length === 0 && this.s.lastSnapshotRaw) {
+			} else if (this.s.bots.length === 0 && this.s.lastSnapshotRaw) {
 				empty.push(this.newBotButton());
 			}
 			return uiNode(
@@ -2422,15 +2385,7 @@ class TernBotHubApp {
 			basis: 0,
 		});
 
-		if (this.tsp.cols < WIDE_COLS || !connected) {
-			return uiCol([body]);
-		}
-		return uiCol([
-			uiRow(
-				[uiEl("div", { key: "rail-foot", class: "tb-rail-foot" }, [this.newBotButton()]), body],
-				{ key: "wide-dock", role: "tb-wide-dock", gap: "none" },
-			),
-		]);
+		return uiCol([body]);
 	}
 
 	private attachSheet(): TspTreeNode {
@@ -2827,7 +2782,6 @@ class TernBotHubApp {
 		this.tsp.setTitle(this.computeTitle());
 
 		const connected = this.s.lastSnapshotRaw !== "";
-		const wide = connected && this.tsp.cols >= WIDE_COLS;
 		const selectedBot = findBot(this.s.bots, this.s.selected);
 		const recipientKey = `recipient-${this.s.selectionVersion}-`;
 		const selectedState = !connected
@@ -2861,29 +2815,16 @@ class TernBotHubApp {
 			const review = this.nextReview();
 			if (review) conversation.push(review);
 		}
-		conversation.push(this.thread(recipientKey, selectedName, selectedState, wide));
+		conversation.push(this.thread(recipientKey, selectedName, selectedState));
 
 		const convoCol = uiCol(conversation, {
 			key: "conversation",
 			role: "tb-convo",
 			gap: "none",
 			grow: 1,
-			basis: wide ? 0 : undefined,
 		});
 
-		const mainTree = uiCol(
-			wide
-				? [
-						uiRow([this.rail(), convoCol], {
-							key: "body",
-							role: "tb-wide",
-							align: "stretch",
-							gap: "none",
-							grow: 1,
-						}),
-					]
-				: [convoCol],
-		);
+		const mainTree = uiCol([convoCol]);
 
 		const dockTree = this.composer(recipientKey, selectedName, selectedState, selectedPreset);
 
@@ -2900,7 +2841,7 @@ class TernBotHubApp {
 				selectedState,
 				selectedSession,
 			);
-		} else if (this.s.activeSheet === "team" && connected && !wide) {
+		} else if (this.s.activeSheet === "team" && connected) {
 			layerTree = this.teamSheet();
 		}
 
