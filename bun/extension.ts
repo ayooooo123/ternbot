@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { readFileSync } from "node:fs";
+import type { Socket } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -9,7 +10,7 @@ import {
 	resolveAttachments,
 	saveInlineImages,
 } from "./attachments.ts";
-import { matchesBotSession, TraceBuilder } from "./feed.ts";
+import { isPublicTextBlock, matchesBotSession, toolStep, TraceBuilder } from "./feed.ts";
 import { sendBotIpc, startBotSocketServer, type BotSocketHandle } from "./ipc.ts";
 import {
 	addLibraryItem,
@@ -31,11 +32,15 @@ import {
 } from "./registry.ts";
 import type {
 	TernBotAttachment,
+	TernBotEvent,
+	TernBotEventLine,
 	TernBotIpcRequest,
 	TernBotIpcResponse,
 	TernBotPresetName,
 	TernBotRecord,
 	TernBotRunState,
+	TernBotTurn,
+	TernBotWorkPhase,
 } from "./types.ts";
 import { hiveContextFor, PRIMARY_ID } from "./hive.ts";
 
@@ -368,13 +373,15 @@ async function dispatchToBot(
 			},
 			8000,
 		);
-		if (res.ok) {
-			return {
+		// A live bot that did not take the message is not woken again: that would report
+		// a delivery that never happened.
+		return res.ok
+			? {
 				ok: true,
 				woke: false,
 				note: `Sent to ${bot.icon} **${bot.name}** (\`@${bot.id}\`): "${trimmed.slice(0, 120)}"${attachNote}`,
-			};
-		}
+			}
+			: { ok: false, woke: false, note: `Delivery failed to ${bot.icon} ${bot.name}: ${res.error}` };
 	}
 
 	const wakePrompt = list.length > 0 ? buildPromptText(from, trimmed, list) : trimmed;
@@ -430,6 +437,99 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	const trace = new TraceBuilder();
 	let lastActivity: string | undefined;
 
+	// Push transport: every Hub subscriber gets each event as one NDJSON line.
+	const subscribers = new Set<Socket>();
+	let seq = 0;
+	const SUBSCRIBER_BUFFER_MAX = 256 * 1024;
+	type TurnTool = TernBotTurn["tools"][number] & { startedAt: number };
+	const newTurn = (unseen: string[] = []) => ({
+		since: Date.now(),
+		msgId: undefined as string | undefined,
+		text: "",
+		tools: new Map<string, TurnTool>(),
+		unseen,
+	});
+	let turn = newTurn();
+	// Hub messages the model has read this run; they get ✅ when it ends.
+	let seenIds: string[] = [];
+	let phase: TernBotWorkPhase | undefined;
+	let deltaBuf = "";
+	let deltaTimer: ReturnType<typeof setTimeout> | undefined;
+	let deltaStarted = false;
+	let heartbeat: ReturnType<typeof setInterval> | undefined;
+
+	const lineFor = (ev: TernBotEvent): string => {
+		const line = { ...ev, v: 1, botId: role === "primary" ? "primary" : botId, seq: ++seq, at: Date.now() } as TernBotEventLine;
+		return `${JSON.stringify(line)}\n`;
+	};
+	const writeTo = (conn: Socket, line: string): void => {
+		try {
+			conn.write(line);
+		} catch {
+			// handled below
+		}
+		// A subscriber that stopped reading must not grow this process's memory.
+		if (conn.destroyed || conn.writableLength > SUBSCRIBER_BUFFER_MAX) {
+			subscribers.delete(conn);
+			conn.destroy();
+		}
+	};
+	const flushDelta = (): void => {
+		clearTimeout(deltaTimer);
+		deltaTimer = undefined;
+		if (!deltaBuf || !turn.msgId) return;
+		const delta = deltaBuf;
+		deltaBuf = "";
+		const start = !deltaStarted;
+		deltaStarted = true;
+		emit({ type: "text_delta", msgId: turn.msgId, delta, ...(start ? { start: true } : {}) });
+	};
+	// Buffered text always goes out before any other event, so order holds.
+	const emit = (ev: TernBotEvent): void => {
+		if (ev.type !== "text_delta") flushDelta();
+		const line = lineFor(ev);
+		for (const conn of subscribers) writeTo(conn, line);
+	};
+	const setPhase = (next: TernBotWorkPhase, activity?: string): void => {
+		if (phase === next) return;
+		phase = next;
+		emit({ type: "working", since: turn.since, phase: next, ...(activity ? { activity } : {}) });
+	};
+	const turnSnapshot = (): TernBotTurn => ({
+		since: turn.since,
+		...(turn.msgId ? { msgId: turn.msgId } : {}),
+		text: turn.text,
+		tools: [...turn.tools.values()].map(({ startedAt: _, ...t }) => t),
+		unseen: [...turn.unseen],
+	});
+	const onSubscribe = (conn: Socket): void => {
+		flushDelta();
+		subscribers.add(conn);
+		const drop = () => subscribers.delete(conn);
+		conn.on("close", drop);
+		conn.on("error", drop);
+		const busy = currentState === "working" || currentState === "blocked";
+		writeTo(conn, lineFor({
+			type: "state",
+			state: currentState,
+			hello: true,
+			...(process.env.TERN_PANE ? { pane: process.env.TERN_PANE } : {}),
+			...(activeCtx?.sessionManager?.getSessionId?.() ? { sessionId: activeCtx.sessionManager.getSessionId() } : {}),
+			...(lastActivity ? { activity: lastActivity } : {}),
+			...(busy ? { turn: turnSnapshot() } : {}),
+			unseen: [...turn.unseen],
+		}));
+	};
+	// Going away: unread messages get 💤, then every subscriber sees `sleeping` and is closed.
+	const announceSleep = (): void => {
+		clearInterval(heartbeat);
+		heartbeat = undefined;
+		for (const clientId of turn.unseen) emit({ type: "reaction", clientId, emoji: "💤", on: true, by: "harness" });
+		emit({ type: "state", state: "sleeping" });
+		for (const conn of subscribers) conn.end();
+		subscribers.clear();
+	};
+
 	// The registered session whose Hub thread gets this bot's replies: its own, or the one
 	// its live session continues after compaction. Undefined for a switched session.
 	const threadSessionFor = (ctx: ExtensionCtx | null | undefined, registered: string): string | undefined => {
@@ -447,6 +547,17 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		currentState = state;
 		lastActivity = activity;
 		armIdleSleep(state);
+		emit({ type: "state", state, ...(activity ? { activity } : {}) });
+		// While working, a 5 s heartbeat tells the Hub the bot still makes progress.
+		if (state === "working" && !heartbeat) {
+			heartbeat = setInterval(() => {
+				emit({ type: "state", state: currentState, ...(lastActivity ? { activity: lastActivity } : {}) });
+			}, 5000);
+			heartbeat.unref?.();
+		} else if (state !== "working" && state !== "blocked") {
+			clearInterval(heartbeat);
+			heartbeat = undefined;
+		}
 		if (!role || !isMainSession) return;
 		const reg = loadRegistry(ctx?.cwd);
 		const bot = role === "bot" ? reg.bots[botId] : null;
@@ -485,6 +596,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	// Sleeping keeps the session; the next message wakes the bot through the launcher.
 	const goToSleep = (): void => {
 		clearTimeout(idleSleepTimer);
+		announceSleep();
 		socketHandle?.close();
 		socketHandle = null;
 		removeRuntimeRecord(botId);
@@ -535,14 +647,40 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				const content = buildOmpUserMessageContent(req.from, req.text ?? "", req.attachments);
 				// An idle bot needs a plain prompt: a queued agent-attributed steer starts a turn
 				// without firing before_agent_start, so the persona, soul and hive never reach the model.
+				const queued = currentState === "working";
 				pi.sendUserMessage?.(content, {
 					deliverAs: currentState === "idle" ? undefined : req.deliverAs ?? "steer",
 					// The owner types Hub messages; other bots relay agent text.
 					attribution: req.from === "hub" ? "user" : "agent",
 				});
+				const clientId = req.clientId;
+				if (clientId) {
+					emit({ type: "accepted", clientId, queued });
+					if (!turn.unseen.includes(clientId)) turn.unseen.push(clientId);
+					emit({ type: "working", since: queued ? turn.since : Date.now(), phase: "queued" });
+					// The bot saves the sent message itself, so the Hub never writes the thread file.
+					const reg = loadRegistry(activeCtx?.cwd);
+					const bot = role === "bot" ? reg.bots[botId] : null;
+					appendFeedItem((bot ?? reg.primary).sessionId, {
+						id: clientId,
+						botId: bot?.id ?? "primary",
+						author: `You → @${bot?.id ?? "primary"}`,
+						icon: bot?.icon ?? "✨",
+						side: "end",
+						text: req.text ?? "",
+						...(req.attachments && req.attachments.length > 0 ? { attachments: req.attachments } : {}),
+						ternSession: (bot ?? reg.primary).ternSession,
+					});
+				}
 				// Working from the moment the message is accepted, not when the model starts.
 				if (currentState !== "blocked") updateTitleAndRuntime(activeCtx, "working", "reading your message");
-				return { ok: true, botId, state: currentState, delivered: true };
+				return {
+					ok: true,
+					botId,
+					state: currentState,
+					delivered: true,
+					...(clientId ? { accepted: { clientId, queued } } : {}),
+				};
 			} catch (err) {
 				return { ok: false, error: err instanceof Error ? err.message : String(err) };
 			}
@@ -605,7 +743,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 		const reg = loadRegistry(ctx?.cwd);
 		const myId = role === "primary" ? "primary" : botId;
-		socketHandle = startBotSocketServer(myId, handleIpc);
+		socketHandle = startBotSocketServer(myId, handleIpc, onSubscribe);
 		updateTitleAndRuntime(ctx, "idle");
 
 		if (role === "bot") {
@@ -677,6 +815,14 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (!role || !isMainSession) return;
 		raiseReceipts(ctx, "seen");
+		// A dequeued prompt batch: every accepted Hub message so far is now read.
+		const reason = event?.reason;
+		if ((reason === undefined || reason === "prompt") && turn.unseen.length > 0) {
+			const seen = turn.unseen;
+			turn.unseen = [];
+			seenIds.push(...seen);
+			emit({ type: "working", since: turn.since, phase: phase ?? "thinking", seen });
+		}
 		const tail = buildPersonaTail(role, botId);
 		const sp = event?.systemPrompt;
 		const base = Array.isArray(sp) ? sp : typeof sp === "string" ? [sp] : [];
@@ -690,7 +836,49 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
+		if (role && isMainSession && ctx?.agent?.kind !== "sub") {
+			flushDelta();
+			turn = newTurn(turn.unseen);
+			phase = undefined;
+			deltaBuf = "";
+			deltaStarted = false;
+		}
 		updateTitleAndRuntime(ctx, "working", "thinking");
+		setPhase("thinking");
+	});
+
+	pi.on("message_start", (event, ctx) => {
+		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		if (event?.message?.role !== "assistant") return;
+		flushDelta();
+		turn.msgId = crypto.randomUUID().slice(0, 8);
+		turn.text = "";
+		deltaStarted = false;
+	});
+
+	pi.on("message_update", (event, ctx) => {
+		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		const ame = event?.assistantMessageEvent as
+			| { type?: string; delta?: unknown; contentIndex?: unknown; partial?: { content?: unknown; phase?: unknown } }
+			| undefined;
+		if (ame?.type === "thinking_delta") {
+			setPhase("thinking");
+			return;
+		}
+		if (ame?.type !== "text_delta" || typeof ame.delta !== "string" || !ame.delta) return;
+		const partial = (ame.partial ?? event?.message) as { content?: unknown; phase?: unknown } | undefined;
+		if (partial?.phase != null && partial.phase !== "commentary" && partial.phase !== "final_answer") return;
+		const blocks = Array.isArray(partial?.content) ? partial.content : [];
+		const index = typeof ame.contentIndex === "number" ? ame.contentIndex : -1;
+		if (!isPublicTextBlock(blocks[index])) return;
+		if (!turn.msgId) turn.msgId = crypto.randomUUID().slice(0, 8);
+		setPhase("writing");
+		turn.text += ame.delta;
+		deltaBuf += ame.delta;
+		if (!deltaTimer) {
+			deltaTimer = setTimeout(flushDelta, 40);
+			deltaTimer.unref?.();
+		}
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -698,6 +886,16 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		const reply = event?.message?.role === "assistant" ? trace.addMessage(event.message) : null;
 		if (event?.message?.role === "assistant") writeTrace(ctx);
 		const text = reply?.text;
+		const msgId = turn.msgId;
+		if (event?.message?.role === "assistant") {
+			flushDelta();
+			// A streamed bubble whose message turned out not public is withdrawn.
+			if (text) emit({ type: "reply_done", msgId: msgId ?? crypto.randomUUID().slice(0, 8), text });
+			else if (msgId && deltaStarted) emit({ type: "reply_done", msgId, text: "", dropped: true });
+			turn.msgId = undefined;
+			turn.text = "";
+			deltaStarted = false;
+		}
 		if (!text) return;
 		const reg = loadRegistry(ctx?.cwd);
 		const bot = role === "bot" ? reg.bots[botId] : null;
@@ -705,6 +903,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		const target = bot ?? reg.primary;
 		if (!threadSessionFor(ctx, target.sessionId)) return;
 		appendFeedItem(target.sessionId, {
+			...(msgId ? { id: msgId } : {}),
 			botId: bot?.id ?? "primary",
 			author: bot?.name ?? "Primary",
 			icon: bot?.icon ?? "✨",
@@ -728,19 +927,35 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		const id = asString(event?.toolCallId);
 		if (!id || event?.parentToolCallId) return;
 		trace.addResult(id, event?.isError === true, event?.content);
-		writeTrace(ctx);
+		const tool = turn.tools.get(id);
+		if (tool) {
+			tool.ok = event?.isError !== true;
+			emit({ type: "tool_end", toolCallId: id, ok: tool.ok, took: Date.now() - tool.startedAt });
+			if (tool.name === "ask") emit({ type: "ask", kind: "question", toolCallId: id, open: false });
+		}
+		if (tool?.name === "ask" && currentState === "blocked") updateTitleAndRuntime(ctx, "working");
+		else writeTrace(ctx);
 	});
 
 	pi.on("agent_end", async (_event, ctx) => {
 		updateTitleAndRuntime(ctx, "idle");
 		raiseReceipts(ctx, "done");
+		for (const clientId of seenIds) {
+			emit({ type: "reaction", clientId, emoji: "👀", on: false, by: "harness" });
+			emit({ type: "reaction", clientId, emoji: "✅", on: true, by: "harness" });
+		}
+		seenIds = [];
 	});
 
-	pi.on("tool_approval_requested", async (_event, ctx) => {
+	pi.on("tool_approval_requested", async (event, ctx) => {
+		const toolCallId = asString(event?.toolCallId);
+		emit({ type: "ask", kind: "approval", ...(toolCallId ? { toolCallId } : {}), open: true });
 		updateTitleAndRuntime(ctx, "blocked");
 	});
 
-	pi.on("tool_approval_resolved", async (_event, ctx) => {
+	pi.on("tool_approval_resolved", async (event, ctx) => {
+		const toolCallId = asString(event?.toolCallId);
+		emit({ type: "ask", kind: "approval", ...(toolCallId ? { toolCallId } : {}), open: false });
 		updateTitleAndRuntime(ctx, "working");
 	});
 
@@ -766,6 +981,24 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			bot.autoresearch?.maxIterations ?? 15,
 		);
 		if (patch) return patch;
+	});
+
+	// No awaits: the Hub sees the tool row as the call starts.
+	pi.on("tool_call", (event, ctx) => {
+		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		const id = asString(event?.toolCallId);
+		if (!id || event?.parentToolCallId) return;
+		const name = asString(event?.toolName) ?? "tool";
+		const target = toolStep(id, name, event?.input).target;
+		turn.tools.set(id, { toolCallId: id, name, ...(target ? { target } : {}), startedAt: Date.now() });
+		setPhase("tools", name);
+		emit({ type: "tool_start", toolCallId: id, name, ...(target ? { target } : {}) });
+		if (name === "ask") {
+			const input = event?.input as { question?: unknown } | undefined;
+			const text = asString(input?.question);
+			emit({ type: "ask", kind: "question", toolCallId: id, ...(text ? { text } : {}), open: true });
+			updateTitleAndRuntime(ctx, "blocked");
+		}
 	});
 
 	pi.on("input", async (event, ctx) => {
@@ -817,6 +1050,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		if (!role || !isMainSession) return;
+		announceSleep();
 		socketHandle?.close();
 		socketHandle = null;
 		removeRuntimeRecord(role === "primary" ? "primary" : botId);

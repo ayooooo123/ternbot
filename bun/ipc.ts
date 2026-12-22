@@ -1,7 +1,7 @@
 import { existsSync, rmSync } from "node:fs";
-import { createConnection, createServer, type Server } from "node:net";
+import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { ensureDirs, socketPathFor } from "./registry.ts";
-import type { TernBotIpcRequest, TernBotIpcResponse } from "./types.ts";
+import type { TernBotEventLine, TernBotIpcRequest, TernBotIpcResponse } from "./types.ts";
 
 export interface BotSocketHandle {
 	socketPath: string;
@@ -11,6 +11,8 @@ export interface BotSocketHandle {
 export function startBotSocketServer(
 	botId: string,
 	onRequest: (req: TernBotIpcRequest) => Promise<TernBotIpcResponse> | TernBotIpcResponse,
+	/** Takes over a `subscribe` connection; the server never ends it. */
+	onSubscribe?: (conn: Socket) => void,
 ): BotSocketHandle {
 	ensureDirs();
 	const socketPath = socketPathFor(botId);
@@ -37,6 +39,10 @@ export function startBotSocketServer(
 				let res: TernBotIpcResponse;
 				try {
 					const req = JSON.parse(rawLine) as TernBotIpcRequest;
+					if (req.type === "subscribe" && onSubscribe) {
+						onSubscribe(conn);
+						return;
+					}
 					res = await onRequest(req);
 				} catch (err) {
 					res = { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -75,6 +81,54 @@ export function startBotSocketServer(
 			}
 		},
 	};
+}
+
+/**
+ * Streams a live bot's events. Lines whose `seq` is not above the last one seen are
+ * skipped, so a replayed or duplicate line never reaches `onEvent`. No timeout while
+ * connected; `onClose` runs once, on close, error or `close()`.
+ */
+export function subscribeBot(
+	botId: string,
+	onEvent: (ev: TernBotEventLine) => void,
+	onClose: () => void,
+): { close(): void } {
+	const conn = createConnection(socketPathFor(botId));
+	conn.setEncoding("utf8");
+	let buf = "";
+	let lastSeq = -Infinity;
+	let closed = false;
+	const finish = () => {
+		if (closed) return;
+		closed = true;
+		conn.destroy();
+		onClose();
+	};
+	conn.on("connect", () => {
+		conn.write(`${JSON.stringify({ type: "subscribe", from: "hub" } satisfies TernBotIpcRequest)}\n`);
+	});
+	conn.on("data", (chunk: string) => {
+		buf += chunk;
+		let nl = buf.indexOf("\n");
+		while (nl !== -1) {
+			const line = buf.slice(0, nl).trim();
+			buf = buf.slice(nl + 1);
+			nl = buf.indexOf("\n");
+			if (!line || closed) continue;
+			let ev: TernBotEventLine;
+			try {
+				ev = JSON.parse(line) as TernBotEventLine;
+			} catch {
+				continue;
+			}
+			if (typeof ev?.seq !== "number" || ev.seq <= lastSeq) continue;
+			lastSeq = ev.seq;
+			onEvent(ev);
+		}
+	});
+	conn.on("error", finish);
+	conn.on("close", finish);
+	return { close: finish };
 }
 
 export function sendBotIpc(

@@ -59,6 +59,8 @@ export interface TspSessionCallbacks {
 	onKey?: (key: TspKeyEvent) => void;
 	onResize?: (cols: number, rows: number) => void;
 	onClose?: () => void;
+	/** Tern acked frame `seq` at local epoch ms `at` (for latency tracing). */
+	onAck?: (seq: number, at: number) => void;
 }
 
 export const SURFACE_ID = "p";
@@ -155,6 +157,9 @@ function jsonEqual(a: unknown, b: unknown): boolean {
 	return false;
 }
 
+/** Kinds whose `text` prop takes the `text` frame op; growing text streams as `append`. */
+const TEXT_KINDS: Record<string, true> = { md: true, text: true };
+
 function diffNode(prev: TspNode, next: TspNode, parentId: string, beforeId: string | null, ops: TspFrameOp[]): void {
 	if (prev.k !== next.k) {
 		ops.push(["del", prev.id]);
@@ -166,7 +171,12 @@ function diffNode(prev: TspNode, next: TspNode, parentId: string, beforeId: stri
 	const nextP = next.p ?? {};
 	const patch: Record<string, unknown> = {};
 	let hasPatch = false;
+	const prevText = prevP.text;
+	const nextText = nextP.text;
+	const append = TEXT_KINDS[next.k] === true && typeof prevText === "string" && typeof nextText === "string"
+		&& nextText.length > prevText.length && nextText.startsWith(prevText);
 	for (const [k, v] of Object.entries(nextP)) {
+		if (append && k === "text") continue;
 		if (!jsonEqual(prevP[k], v)) {
 			patch[k] = v;
 			hasPatch = true;
@@ -181,6 +191,7 @@ function diffNode(prev: TspNode, next: TspNode, parentId: string, beforeId: stri
 	if (hasPatch) {
 		ops.push(["set", next.id, patch]);
 	}
+	if (append) ops.push(["text", next.id, "append", (nextText as string).slice((prevText as string).length)]);
 
 	const prevChildren = prev.c ?? [];
 	const nextChildren = next.c ?? [];
@@ -635,6 +646,11 @@ export class TspSession {
 	public cols: number;
 	public rows: number;
 
+	/** Sequence number of the last frame sent. */
+	get lastSeq(): number {
+		return this.seq;
+	}
+
 	constructor(cb: TspSessionCallbacks, writeRaw?: (s: string) => void) {
 		this.cb = cb;
 		this.writeRaw = writeRaw ?? ((s) => process.stdout.write(s));
@@ -685,6 +701,8 @@ export class TspSession {
 		font?: "sans" | "mono";
 		features?: string[];
 		stylesheet?: string;
+		/** Tern draws the surface in the chat style and treats its pane as an agent. */
+		chat?: boolean;
 	}): void {
 		const features = opts.features ?? ["edit", "undo", "send"];
 		// 1. TSP hello query
@@ -708,6 +726,7 @@ export class TspSession {
 			role: opts.role,
 			font: opts.font ?? "sans",
 			closable: true,
+			...(opts.chat ? { chat: true } : {}),
 		});
 		this.sendApc("o", "", open);
 
@@ -925,6 +944,7 @@ export class TspSession {
 			}
 			if (evName === "ack") {
 				this.inFlight = Math.max(0, this.inFlight - 1);
+				this.cb.onAck?.(typeof parsed.s === "number" ? parsed.s : this.seq, Date.now());
 				clearTimeout(this.creditTimer);
 				this.creditTimer = undefined;
 				this.flushFrame();

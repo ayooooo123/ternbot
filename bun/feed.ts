@@ -120,19 +120,27 @@ export function publicReply(message: unknown): string {
 	if (!Array.isArray(content)) return "";
 	const parts: string[] = [];
 	for (const block of content) {
-		if (block?.type !== "text" || typeof block.text !== "string") continue;
-		if (block.phase != null && block.phase !== "commentary" && block.phase !== "final_answer") continue;
-		if (typeof block.textSignature === "string" && block.textSignature.startsWith("{")) {
-			try {
-				const tag = JSON.parse(block.textSignature).phase;
-				if (tag != null && tag !== "commentary" && tag !== "final_answer") continue;
-			} catch {
-				continue;
-			}
-		}
+		if (!isPublicTextBlock(block)) continue;
 		parts.push(block.text);
 	}
 	return parts.join("\n").trim();
+}
+
+/** A text block the user may see: not a hidden reasoning or analysis phase. */
+export function isPublicTextBlock(block: unknown): block is { type: "text"; text: string } {
+	if (!block || typeof block !== "object") return false;
+	const b = block as { type?: unknown; text?: unknown; phase?: unknown; textSignature?: unknown };
+	if (b.type !== "text" || typeof b.text !== "string") return false;
+	if (b.phase != null && b.phase !== "commentary" && b.phase !== "final_answer") return false;
+	if (typeof b.textSignature === "string" && b.textSignature.startsWith("{")) {
+		try {
+			const tag = JSON.parse(b.textSignature).phase;
+			if (tag != null && tag !== "commentary" && tag !== "final_answer") return false;
+		} catch {
+			return false;
+		}
+	}
+	return true;
 }
 
 // A file of the bot's session: in the bot's folder, and the session itself or a file
