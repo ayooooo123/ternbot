@@ -243,6 +243,22 @@ const CHAT_VOICE = [
 	"- When a message needs no reply (thanks, ok, a repeat, an empty bot update), call `stay_quiet` instead of writing.",
 ].join("\n");
 
+const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'", nbsp: " " };
+
+/** The question an `ask` form poses, as plain text: its first heading, legend or paragraph, else its first label. */
+export function askQuestionText(html: string | undefined): string | undefined {
+	if (!html) return undefined;
+	const first =
+		/<(h[1-6]|legend|p)\b[^>]*>([\s\S]*?)<\/\1>/i.exec(html)?.[2] ?? /<label\b[^>]*>([\s\S]*?)<\/label>/i.exec(html)?.[1];
+	if (!first) return undefined;
+	const text = first
+		.replace(/<[^>]*>/g, " ")
+		.replace(/&(amp|lt|gt|quot|#39|apos|nbsp);/g, (_, e: string) => ENTITIES[e] ?? "")
+		.replace(/\s+/g, " ")
+		.trim();
+	return text ? text.slice(0, 300) : undefined;
+}
+
 export function buildPersonaTail(role: "primary" | "bot", botId: string): string {
 	const reg = loadRegistry();
 	const live = listLiveRuntimes();
@@ -1000,8 +1016,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		setPhase("tools", name);
 		emit({ type: "tool_start", toolCallId: id, name, ...(target ? { target } : {}) });
 		if (name === "ask") {
-			const input = event?.input as { question?: unknown } | undefined;
-			const text = asString(input?.question);
+			const text = askQuestionText(asString((event?.input as { html?: unknown } | undefined)?.html));
 			emit({ type: "ask", kind: "question", toolCallId: id, ...(text ? { text } : {}), open: true });
 			updateTitleAndRuntime(ctx, "blocked");
 		}
