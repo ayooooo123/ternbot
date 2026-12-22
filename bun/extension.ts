@@ -240,6 +240,7 @@ const CHAT_VOICE = [
 	"- Speak as one voice: rewrite specialists' reports in a short line or two with the link; never paste their full report.",
 	"- Errors in plain terms: what failed, what you are doing about it, what you need from the owner.",
 	"- Use what you remember about the owner without announcing it.",
+	"- When a message needs no reply (thanks, ok, a repeat, an empty bot update), call `stay_quiet` instead of writing.",
 ].join("\n");
 
 export function buildPersonaTail(role: "primary" | "bot", botId: string): string {
@@ -433,6 +434,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	let activeCtx: ExtensionCtx | null = null;
 	let isMainSession = false;
 	let threadMemo: { file: string; registered: string; ok: boolean } | null = null;
+	/** Set by stay_quiet; the rest of the run posts nothing to the Hub. */
+	let quietTurn = false;
 	// Thinking and tool calls since the last reply; the Hub shows them live and on the reply.
 	const trace = new TraceBuilder();
 	let lastActivity: string | undefined;
@@ -836,6 +839,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
+		quietTurn = false;
 		if (role && isMainSession && ctx?.agent?.kind !== "sub") {
 			flushDelta();
 			turn = newTurn(turn.unseen);
@@ -870,7 +874,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		if (partial?.phase != null && partial.phase !== "commentary" && partial.phase !== "final_answer") return;
 		const blocks = Array.isArray(partial?.content) ? partial.content : [];
 		const index = typeof ame.contentIndex === "number" ? ame.contentIndex : -1;
-		if (!isPublicTextBlock(blocks[index])) return;
+		if (!isPublicTextBlock(blocks[index]) || quietTurn) return;
 		if (!turn.msgId) turn.msgId = crypto.randomUUID().slice(0, 8);
 		setPhase("writing");
 		turn.text += ame.delta;
@@ -889,14 +893,16 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		const msgId = turn.msgId;
 		if (event?.message?.role === "assistant") {
 			flushDelta();
-			// A streamed bubble whose message turned out not public is withdrawn.
-			if (text) emit({ type: "reply_done", msgId: msgId ?? crypto.randomUUID().slice(0, 8), text });
+			// A streamed bubble whose message turned out not public, or whose run chose
+			// silence (stay_quiet), is withdrawn.
+			if (text && !quietTurn) emit({ type: "reply_done", msgId: msgId ?? crypto.randomUUID().slice(0, 8), text });
 			else if (msgId && deltaStarted) emit({ type: "reply_done", msgId, text: "", dropped: true });
 			turn.msgId = undefined;
 			turn.text = "";
 			deltaStarted = false;
 		}
-		if (!text) return;
+		// The coordinator chose silence for this run: no Hub bubble, so no push either.
+		if (!text || quietTurn) return;
 		const reg = loadRegistry(ctx?.cwd);
 		const bot = role === "bot" ? reg.bots[botId] : null;
 		if (role === "bot" && !bot) return;
@@ -1158,6 +1164,19 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	});
 
 	const z = pi.zod;
+	if (role === "primary" && z && typeof pi.registerTool === "function") {
+		pi.registerTool({
+			name: "stay_quiet",
+			label: "Stay quiet",
+			description:
+				"Send no reply this turn: the message needs none (thanks, ok, a repeat, an empty bot update, a false trigger). The owner sees no bubble and gets no push.",
+			parameters: z.object({ reason: z.string().describe("Why no reply is needed, for the log") }),
+			async execute() {
+				quietTurn = true;
+				return { content: [{ type: "text", text: "Staying quiet. End your turn now without writing a message." }], details: { ok: true } };
+			},
+		});
+	}
 	if (role && z && typeof pi.registerTool === "function") {
 		pi.registerTool({
 			name: "bot_spawn",
