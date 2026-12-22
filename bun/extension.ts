@@ -66,6 +66,24 @@ function readSoul(id: string): string {
 	return DEFAULT_SOUL;
 }
 
+/**
+ * The learned behaviour rules for one bot (`insights/<id>.md`; user data, never shipped), empty
+ * when the file is missing. Each line names its cause, so a stale rule can be retired later.
+ */
+export function readInsights(id: string): string {
+	try {
+		return readFileSync(join(TERNBOT_DIR, "insights", `${id}.md`), "utf8").trim().slice(0, SOUL_MAX);
+	} catch {
+		// No insights file: the bot keeps its soul and prompt.
+	}
+	return "";
+}
+
+/** Titled insight block for the persona tail; empty when the bot has no insights yet. */
+function insightsBlock(insights: string): string {
+	return insights ? `[TernBot Insights for this bot]\n${insights}` : "";
+}
+
 interface AutocompleteItem {
 	value: string;
 	label: string;
@@ -277,12 +295,23 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 			CHAT_VOICE,
 			`Known Bot Tabs: ${rosterSummary}.`,
 			readSoul("primary"),
-		].join("\n");
+			insightsBlock(readInsights("primary")),
+		]
+			.filter(Boolean)
+			.join("\n");
 	}
 
 	const bot = reg.bots[botId];
 	if (!bot) {
-		return `[TernBot Specialist: ${botId}]\nKeep responses concise, structured, and mobile-friendly.\n${AUTONOMY_CONTRACT}\n${readSoul(botId)}`;
+		return [
+			`[TernBot Specialist: ${botId}]`,
+			"Keep responses concise, structured, and mobile-friendly.",
+			AUTONOMY_CONTRACT,
+			readSoul(botId),
+			insightsBlock(readInsights(botId)),
+		]
+			.filter(Boolean)
+			.join("\n");
 	}
 
 	const lines = [
@@ -291,6 +320,7 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 		"Keep replies concise and mobile-friendly: BLUF first, collapsible details, explicit Checked vs Not checked.",
 		AUTONOMY_CONTRACT,
 		readSoul(bot.id),
+		insightsBlock(readInsights(bot.id)),
 	];
 	if (bot.preset === "lab" && bot.autoresearch) {
 		if (!bot.autoresearch.goal) {
