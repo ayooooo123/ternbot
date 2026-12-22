@@ -36,3 +36,8 @@ test("primary stays coordinator-only and does not get the specialist contract", 
 	expect(tail).toContain("Stay coordinator-only");
 	expect(tail).not.toContain("Autonomy contract:");
 });
+
+test("primary texts in a short chat voice; specialists keep their report style", () => {
+	expect(buildPersonaTail("primary", "primary")).toContain("Match the owner's length");
+	expect(buildPersonaTail("bot", "scout")).not.toContain("Chat voice");
+});
