@@ -19,7 +19,17 @@ writeFileSync(
 		},
 	}),
 );
-const { buildPersonaTail } = await import("./extension.ts");
+const { askQuestionText, buildPersonaTail } = await import("./extension.ts");
+
+test("an ask form's question reaches the Hub as plain text", () => {
+	expect(
+		askQuestionText(
+			'<form><fieldset><legend>Ship to the <b>Pixel 5a</b> &amp; wait?</legend><label><input type="radio" name="a" value="y"> Yes</label></fieldset></form>',
+		),
+	).toBe("Ship to the Pixel 5a & wait?");
+	expect(askQuestionText('<form><label>Branch name <input type="text" name="b"></label></form>')).toBe("Branch name");
+	expect(askQuestionText('<form><input type="hidden" name="x"></form>')).toBeUndefined();
+});
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
 test("every specialist prompt carries the autonomy contract with its hard stops", () => {
