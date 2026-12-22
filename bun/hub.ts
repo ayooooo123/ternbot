@@ -319,6 +319,17 @@ const HUB_EXTRA_CSS = `
 .sf-attach ~ [data-role="tb-desktop-attach"] {
 	display: none;
 }
+/* A pane mirrored on several screens reports one width: the screen used last.
+   A phone that shows a desktop-wide layout drops the team rail, so the chat keeps the width. */
+[data-role="tb-wide"], [data-role="tb-wide-dock"] {
+  container: tb-wide / inline-size;
+}
+@container tb-wide (width < 600px) {
+  /* Tern's own .sf rules outrank one class; !important wins. */
+  [data-role="tb-rail"], .tb-rail-foot {
+    display: none !important;
+  }
+}
 .tb-bar-hint {
   font-size: 11px;
   color: var(--t3);
@@ -2388,7 +2399,7 @@ class TernBotHubApp {
 		return uiCol([
 			uiRow(
 				[uiEl("div", { key: "rail-foot", class: "tb-rail-foot" }, [this.newBotButton()]), body],
-				{ key: "wide-dock", gap: "none" },
+				{ key: "wide-dock", role: "tb-wide-dock", gap: "none" },
 			),
 		]);
 	}
