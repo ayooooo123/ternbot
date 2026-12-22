@@ -240,7 +240,7 @@ const CHAT_VOICE = [
 	"- Speak as one voice: rewrite specialists' reports in a short line or two with the link; never paste their full report.",
 	"- Errors in plain terms: what failed, what you are doing about it, what you need from the owner.",
 	"- Use what you remember about the owner without announcing it.",
-	"- When a message needs no reply (thanks, ok, a repeat, an empty bot update), call `stay_quiet` instead of writing.",
+	"- When a message needs no reply (thanks, ok, a repeat, an empty bot update), call `stay_quiet` instead of writing; pass `react` (one emoji, e.g. 👍) when a reaction says it all.",
 ].join("\n");
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'", nbsp: " " };
@@ -452,6 +452,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	let threadMemo: { file: string; registered: string; ok: boolean } | null = null;
 	/** Set by stay_quiet; the rest of the run posts nothing to the Hub. */
 	let quietTurn = false;
+	/** stay_quiet's optional emoji: the reply to this run's messages is that reaction. */
+	let quietReact: string | undefined;
 	// Thinking and tool calls since the last reply; the Hub shows them live and on the reply.
 	const trace = new TraceBuilder();
 	let lastActivity: string | undefined;
@@ -856,6 +858,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_start", async (_event, ctx) => {
 		quietTurn = false;
+		quietReact = undefined;
 		if (role && isMainSession && ctx?.agent?.kind !== "sub") {
 			flushDelta();
 			turn = newTurn(turn.unseen);
@@ -965,6 +968,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		for (const clientId of seenIds) {
 			emit({ type: "reaction", clientId, emoji: "👀", on: false, by: "harness" });
 			emit({ type: "reaction", clientId, emoji: "✅", on: true, by: "harness" });
+			if (quietReact) emit({ type: "reaction", clientId, emoji: quietReact, on: true, by: "model" });
 		}
 		seenIds = [];
 	});
@@ -1185,9 +1189,18 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			label: "Stay quiet",
 			description:
 				"Send no reply this turn: the message needs none (thanks, ok, a repeat, an empty bot update, a false trigger). The owner sees no bubble and gets no push.",
-			parameters: z.object({ reason: z.string().describe("Why no reply is needed, for the log") }),
-			async execute() {
+			parameters: z.object({
+				reason: z.string().describe("Why no reply is needed, for the log"),
+				react: z
+					.string()
+					.max(8)
+					.optional()
+					.describe("One emoji to put on the owner's message as the whole reply, e.g. 👍 for 'ok, do it'. Never react to a reaction."),
+			}),
+			async execute(_id, params) {
 				quietTurn = true;
+				const react = typeof params?.react === "string" ? params.react.trim() : "";
+				quietReact = react && !/[\p{L}\p{N}]/u.test(react) ? react : undefined;
 				return { content: [{ type: "text", text: "Staying quiet. End your turn now without writing a message." }], details: { ok: true } };
 			},
 		});
