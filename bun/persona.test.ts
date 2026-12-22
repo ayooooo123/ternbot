@@ -21,6 +21,62 @@ writeFileSync(
 );
 const { askQuestionText, buildPersonaTail } = await import("./extension.ts");
 
+test("a bot's insights file joins its persona tail; without one the tail is unchanged", () => {
+	// Own process: registry.ts pins TERNBOT_DIR to the first importer, so a child keeps it on a scratch folder.
+	const tb = mkdtempSync(join(tmpdir(), "tb-insights-"));
+	writeFileSync(
+		join(tb, "bots.json"),
+		JSON.stringify({
+			version: 1,
+			primary: { sessionId: "p", cwd: tb, ternSession: "TernBot" },
+			bots: {
+				scout: {
+					id: "scout", name: "scout", icon: "", color: "", preset: "scout", role: "Investigate.",
+					cwd: tb, sessionId: "s", ternSession: "TernBot", library: [], createdAt: "", updatedAt: "",
+				},
+			},
+		}),
+	);
+	const script = `
+const ext = await import(${JSON.stringify(join(import.meta.dir, "extension.ts"))});
+const { mkdirSync: mk, writeFileSync: wr } = await import("node:fs");
+const { join: j } = await import("node:path");
+const dir = ${JSON.stringify(join(tb, "insights"))};
+const out = { before: ext.buildPersonaTail("bot", "unregistered"), primaryBefore: ext.buildPersonaTail("primary", "primary"), registeredBefore: ext.buildPersonaTail("bot", "scout") };
+mk(dir, { recursive: true });
+wr(j(dir, "scout.md"), "- Cite URLs. — cause: owner 2026-12-21\\n");
+wr(j(dir, "primary.md"), "- Be brief. — cause: owner\\n" + "x".repeat(5000));
+out.tail = ext.buildPersonaTail("bot", "unregistered");
+out.registered = ext.buildPersonaTail("bot", "scout");
+out.primary = ext.buildPersonaTail("primary", "primary");
+out.len = ext.readInsights("primary").length;
+const { rmSync: rm } = await import("node:fs");
+rm(dir, { recursive: true, force: true });
+out.registeredAfter = ext.buildPersonaTail("bot", "scout");
+out.missing = ext.readInsights("no-such-bot");
+console.log(JSON.stringify(out));
+`;
+	const res = Bun.spawnSync(["bun", "-e", script], {
+		env: { ...process.env, HOME: tb, TERNBOT_DIR: tb, TERNBOT_ROLE: "", TERNBOT_BOT_ID: "" },
+		timeout: 15000,
+	});
+	rmSync(tb, { recursive: true, force: true });
+	expect(res.exitCode).toBe(0);
+	const out = JSON.parse(res.stdout.toString().trim().split("\n").at(-1) || "{}");
+	expect(out.before).not.toContain("TernBot Insights");
+	expect(out.primaryBefore).not.toContain("TernBot Insights");
+	expect(out.registeredAfter).toBe(out.registeredBefore);
+	expect(out.registeredAfter.endsWith("\n")).toBe(false);
+	expect(out.registered).toContain("[TernBot Insights for this bot]\n- Cite URLs. — cause: owner 2026-12-21");
+	expect(out.registered).toContain("[TernBot Specialist:  scout (@scout, preset=scout)]");
+	expect(out.tail).not.toContain("TernBot Insights");
+	expect(out.registered.indexOf("Cite URLs")).toBeGreaterThan(out.registered.indexOf("[TernBot Specialist:  scout"));
+	expect(out.primary).toContain("- Be brief. — cause: owner");
+	expect(out.primary).not.toContain("Cite URLs");
+	expect(out.len).toBe(4000);
+	expect(out.missing).toBe("");
+});
+
 test("an ask form's question reaches the Hub as plain text", () => {
 	expect(
 		askQuestionText(
