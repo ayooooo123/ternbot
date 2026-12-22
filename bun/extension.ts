@@ -944,7 +944,6 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", async (_event, ctx) => {
 		quietTurn = false;
 		quietReact = undefined;
-		correctionTrigger = "tool";
 		if (role && isMainSession && ctx?.agent?.kind !== "sub") {
 			flushDelta();
 			turn = newTurn(turn.unseen);
@@ -1063,7 +1062,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			const bot = role === "bot" ? reg.bots[botId] : null;
 			const target = bot ?? reg.primary;
 			if ((role === "primary" || bot) && threadSessionFor(ctx, target.sessionId)) {
-				appendFeedItem(target.sessionId, {
+				const entry = appendFeedItem(target.sessionId, {
 					botId: bot?.id ?? "primary",
 					author: bot?.name ?? "Primary",
 					icon: bot?.icon ?? "✨",
@@ -1071,9 +1070,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 					text: `🧹 ${sweepSummaries.join(" · ")}`.slice(0, 1024),
 					ternSession: target.ternSession,
 				});
+				if (role && isMainSession) emit({ type: "reply_done", msgId: entry.id, text: entry.text });
 			}
 			sweepSummaries = [];
 		}
+		correctionTrigger = "tool";
 	});
 
 	pi.on("tool_approval_requested", async (event, ctx) => {

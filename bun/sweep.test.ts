@@ -33,26 +33,36 @@ const fire = async (e, ev, ctx) => { for (const f of handlers[e] ?? []) await f(
 const ctx = { cwd: process.cwd(), agent: { kind: "main" }, isIdle: () => true, hasPendingMessages: () => false,
 	sessionManager: { getSessionId: () => process.env.SID, getSessionFile: () => undefined } };
 await fire("session_start", {}, ctx);
-const { sendBotIpc } = await import(process.env.IPC);
+const { subscribeBot, sendBotIpc } = await import(process.env.IPC);
+const pushed = [];
+subscribeBot("primary", (ev) => pushed.push(ev), () => {});
 await Bun.sleep(100);
 await sendBotIpc("primary", { type: "prompt", from: "hub", clientId: "c1", text: process.env.TEXT });
 await fire("agent_start", {}, ctx);
 // before_agent_start runs once per handler list; re-fire only to read the built prompt.
 const sys = (await Promise.all((handlers.before_agent_start ?? []).map((f) => f({ reason: "prompt", systemPrompt: "" }, ctx)))).map((r) => r && r.systemPrompt ? r.systemPrompt.join("\\n") : "").join("\\n");
-if (process.env.LOG === "1") {
-	await tools.sweep_log.execute("s1", { action: "invalidate", summary: "Replaced 1 old note about build host order", key: "build.host.order", old_id: "8915e7b98ea9fcce", replacement_id: "newid001", old_preview: "phat first" });
-	await tools.sweep_log.execute("s2", { action: "propose-rule", summary: "1 rule change proposed" });
-}
-await fire("agent_end", {}, ctx);
-await Bun.sleep(100);
-console.log(JSON.stringify({ sent, sys }));
+	if (process.env.LOG === "1") {
+		await tools.sweep_log.execute("s1", { action: "invalidate", summary: "Replaced 1 old note about build host order", key: "build.host.order", old_id: "mem-old-001", replacement_id: "mem-new-002", old_preview: "host-a first" });
+		await tools.sweep_log.execute("s2", { action: "propose-rule", summary: "1 rule change proposed" });
+	}
+	await fire("agent_end", {}, ctx);
+	await Bun.sleep(100);
+	if (process.env.SECOND) {
+		await sendBotIpc("primary", { type: "prompt", from: "hub", clientId: "c2", text: process.env.SECOND });
+		await fire("agent_start", {}, ctx);
+		await fire("before_agent_start", { reason: "prompt", systemPrompt: "" }, ctx);
+		await tools.sweep_log.execute("s3", { action: "insight", summary: "Second turn action" });
+		await fire("agent_end", {}, ctx);
+		await Bun.sleep(100);
+	}
+	console.log(JSON.stringify({ sent, sys, pushed: pushed.filter((e) => e.type === "reply_done").map((e) => e.text) }));
 process.exit(0);
 `,
 	);
 });
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
-function run(text: string, log = false): { sent: string[]; sys: string; sweeps: any[]; thread: string[] } {
+function run(text: string, log = false, second = ""): { sent: string[]; sys: string; sweeps: any[]; thread: string[]; pushed: string[] } {
 	const tb = join(home, "ternbot");
 	const res = Bun.spawnSync(["bun", join(home, "host.ts")], {
 		cwd: home,
@@ -67,6 +77,7 @@ function run(text: string, log = false): { sent: string[]; sys: string; sweeps: 
 			IPC,
 			SID,
 			TEXT: text,
+			SECOND: second,
 			LOG: log ? "1" : "0",
 		},
 		timeout: 15000,
@@ -83,15 +94,15 @@ function run(text: string, log = false): { sent: string[]; sys: string; sweeps: 
 }
 
 test("/correct turns the owner's message into the sweep prompt and nudges the persona tail", () => {
-	const out = run("/correct The build host order is qotom-build first");
-	expect(out.sent.join("\n")).toContain("[Owner correction] The build host order is qotom-build first");
+	const out = run("/correct The build host order is host-b first");
+	expect(out.sent.join("\n")).toContain("[Owner correction] The build host order is host-b first");
 	expect(out.sent.join("\n")).toContain("memory_edit invalidate <id> --replacement_id <new-id>");
 	expect(out.sent.join("\n")).not.toContain("/correct");
 	expect(out.sys).toContain("[TernBot Correction]");
 });
 
 test("a correction phrase nudges the tail without rewriting the message; a plain message does not", () => {
-	const phrase = run("The NUC is down, we dropped it");
+	const phrase = run("The relay host is down, we dropped it");
 	expect(phrase.sys).toContain("[TernBot Correction]");
 	expect(phrase.sent.join("\n")).not.toContain("[Owner correction]");
 	const plain = run("what is the build host order?");
@@ -106,11 +117,20 @@ test("sweep_log writes sweeps.jsonl and posts one 🧹 receipt row for the run",
 		trigger: "tool",
 		action: "invalidate",
 		key: "build.host.order",
-		id: "8915e7b98ea9fcce",
-		replacement_id: "newid001",
-		old_preview: "phat first",
+		id: "mem-old-001",
+		replacement_id: "mem-new-002",
+		old_preview: "host-a first",
 	});
 	expect(out.sweeps[0].ts).toMatch(/^\d{4}-\d\d-\d\dT/);
 	const receipts = out.thread.filter((t) => t.startsWith("🧹 "));
 	expect(receipts).toEqual(["🧹 Replaced 1 old note about build host order · 1 rule change proposed"]);
+	expect(out.pushed).toContain("🧹 Replaced 1 old note about build host order · 1 rule change proposed");
+});
+
+test("sweeps.jsonl records the trigger that started the run, and a later plain turn is a tool sweep", () => {
+	const command = run("/correct The build host order is host-b first", true, "ok thanks");
+	expect(command.sweeps.map((s) => s.trigger)).toEqual(["command", "command", "tool"]);
+	rmSync(join(home, "ternbot", "sweeps.jsonl"), { force: true });
+	const phrase = run("The relay host is down, we dropped it", true);
+	expect(phrase.sweeps.map((s) => s.trigger)).toEqual(["phrase", "phrase"]);
 });
