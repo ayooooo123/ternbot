@@ -78,6 +78,22 @@ export function workingText(bot: BotLive | undefined): string | null {
 	return PHASE_TEXT[working?.phase ?? "thinking"] ?? "Working…";
 }
 
+/**
+ * A blocked bot's open question or approval, as the Hub shows it. A question is
+ * answered from the composer: omp closes an open `ask` when a message arrives and
+ * the bot reads that message. An approval only resolves in the bot's own chat.
+ */
+export function openAsk(
+	bot: BotLive | undefined,
+): { kind: "question" | "approval"; text: string; placeholder: string } | null {
+	const ask = bot?.link === "live" ? bot.ask : undefined;
+	if (!ask) return null;
+	if (ask.kind === "approval") {
+		return { kind: "approval", text: "Waiting for your approval in its chat.", placeholder: "Message…" };
+	}
+	return { kind: "question", text: ask.text?.trim() || "It asked you a question.", placeholder: "Type your answer…" };
+}
+
 /** Message props for a pending send: status line, receipt chips, Retry when it failed. */
 export function outboxProps(item: OutboxItem): Record<string, unknown> {
 	const pending = item.phase === "sending" || item.phase === "waking";

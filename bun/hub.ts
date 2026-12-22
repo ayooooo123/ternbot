@@ -12,7 +12,7 @@ import {
 	type RecentAttachableItem,
 } from "./attachments.ts";
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
-import { linkDecision, liveTurnView, outboxProps, replyVariant, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
+import { linkDecision, liveTurnView, openAsk, outboxProps, replyVariant, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
 import { sendBotIpc, subscribeBot } from "./ipc.ts";
 import {
 	applyBotEvent,
@@ -2188,7 +2188,12 @@ class TernBotHubApp {
 				text = "Send a message to wake it.";
 			} else if (state === "blocked") {
 				title = "Waiting for you";
-				text = "Open the full chat to see the question.";
+				const ask = openAsk(this.hub.bots[this.s.selected]);
+				text = !ask
+					? "Open the full chat to see the question."
+					: ask.kind === "question"
+						? "Answer below."
+						: "Approve it in its chat.";
 			} else if (state === "working") {
 				title = "Work in progress";
 				text = "Open the full chat for live output.";
@@ -2246,6 +2251,28 @@ class TernBotHubApp {
 		const dock: TspTreeNode[] = [];
 
 		const working = workingText(this.hub.bots[this.s.selected]);
+		const ask = openAsk(this.hub.bots[this.s.selected]);
+		if (ask) {
+			const pane =
+				this.s.selected === "primary" ? this.s.primary?.ternPane : findBot(this.s.bots, this.s.selected)?.ternPane;
+			const kids: TspTreeNode[] = [uiNode("md", { key: "ask-text", text: ask.text, run: false })];
+			if (ask.kind === "approval" && pane) {
+				kids.push(
+					uiButton("Open chat", {
+						key: "ask-open",
+						icon: "external-link",
+						actions: { click: `chat:${this.s.selected}:${pane}` },
+					}),
+				);
+			}
+			dock.push(
+				uiNode(
+					"card",
+					{ key: "ask-card", role: "tb-ask", tone: "pending", head: ask.kind === "approval" ? "Needs approval" : `${name} asks` },
+					kids,
+				),
+			);
+		}
 		if (this.s.notice) {
 			dock.push(uiNode("shimmer", { key: "progress", text: this.s.notice }));
 		} else if (working) {
@@ -2315,7 +2342,9 @@ class TernBotHubApp {
 				: state === "sleeping"
 					? "Wake and message "
 					: "Message ";
-		const placeholder = hasAttachments
+		const placeholder = ask?.kind === "question"
+			? ask.placeholder
+			: hasAttachments
 			? "Add a note or press Send…"
 			: name.length > 18
 				? state === "sleeping"
