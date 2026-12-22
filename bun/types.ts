@@ -78,9 +78,13 @@ export interface TernBotAttachment {
 export type TernBotIpcRequest =
 	| { type: "ping" }
 	| { type: "status" }
+	/** Keeps the connection open; the bot streams `TernBotEventLine`s, a `state` hello first. */
+	| { type: "subscribe"; from: string }
 	| {
 		type: "prompt";
 		from: string;
+		/** Hub-minted id: the bot saves the user's feed item under it and echoes it in events. */
+		clientId?: string;
 		text: string;
 		attachments?: TernBotAttachment[];
 		deliverAs?: "steer" | "followUp" | "aside";
@@ -135,4 +139,39 @@ export interface TernBotIpcResponse {
 	delivered?: boolean;
 	autoresearchActive?: boolean;
 	activeTools?: string[];
+	accepted?: { clientId: string; queued: boolean };
 }
+
+export type TernBotWorkPhase = "queued" | "thinking" | "tools" | "writing";
+
+/** One bot's in-flight turn, as a `state` hello replays it to a late subscriber. */
+export interface TernBotTurn {
+	since: number;
+	msgId?: string;
+	text: string;
+	tools: Array<{ toolCallId: string; name: string; target?: string; ok?: boolean }>;
+	unseen: string[];
+}
+
+export type TernBotEvent =
+	| { type: "accepted"; clientId: string; queued: boolean }
+	| { type: "working"; since: number; phase: TernBotWorkPhase; activity?: string; seen?: string[] }
+	| { type: "text_delta"; msgId: string; delta: string; start?: boolean }
+	| { type: "tool_start"; toolCallId: string; name: string; target?: string }
+	| { type: "tool_end"; toolCallId: string; ok: boolean; took: number }
+	| { type: "ask"; kind: "approval" | "question"; toolCallId?: string; text?: string; open: boolean }
+	| { type: "reply_done"; msgId: string; text: string; dropped?: boolean }
+	| {
+		type: "state";
+		state: TernBotRunState;
+		hello?: boolean;
+		pane?: string;
+		sessionId?: string;
+		activity?: string;
+		turn?: TernBotTurn;
+		unseen?: string[];
+	}
+	| { type: "reaction"; clientId: string; emoji: string; on: boolean; by: "harness" | "model" };
+
+/** One NDJSON line on a subscribe connection. `seq` rises per bot process. */
+export type TernBotEventLine = TernBotEvent & { v: 1; botId: string; seq: number; at: number };

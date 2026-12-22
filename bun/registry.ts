@@ -470,6 +470,9 @@ export function appendFeedItem(
 ): TernBotFeedItem {
 	const file = threadPath(sessionId, item.side);
 	const list = loadFeed(file);
+	// A retried or duplicate write with the same id is a no-op.
+	const known = item.id ? list.find((x) => x.id === item.id) : undefined;
+	if (known) return known;
 	const entry: TernBotFeedItem = {
 		...item,
 		id: item.id ?? randomUUID().slice(0, 8),

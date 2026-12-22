@@ -1,7 +1,6 @@
 #!/usr/bin/env bun
 import { execFileSync } from "node:child_process";
 import { statSync } from "node:fs";
-import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
 	buildPromptText,
@@ -10,37 +9,31 @@ import {
 	pickHostFiles,
 	resolveAttachments,
 } from "./attachments.ts";
-import { liveSessionFile, matchesBotSession, sessionActivity } from "./feed.ts";
+import { liveSessionFile, matchesBotSession } from "./feed.ts";
 import { sendBotIpc } from "./ipc.ts";
 import {
 	appendFeedItem,
 	createOrUpdateBot,
 	isClientId,
 	LAUNCHER_PATH,
-	loadReceipts,
 	markReceipts,
-	listLiveRuntimes,
-	loadFeed,
 	loadRegistry,
-	loadThread,
 	normalizeBotId,
 	PRESETS,
 	readRuntimeRecord,
-	rememberReplies,
 	removeRuntimeRecord,
 	resolveBotByToken,
 	saveRegistry,
 } from "./registry.ts";
+import { buildSnapshot, inspectTern, savedChat, TERN_BIN } from "./snapshot.ts";
 import { getSuggestions } from "./suggest.ts";
-import type { TernBotAttachment, TernBotFeedItem, TernBotPresetName, TernBotTrace } from "./types.ts";
+import type { TernBotAttachment, TernBotPresetName } from "./types.ts";
 
 const [cmd, ...args] = process.argv.slice(2);
 
 function printJson(obj: unknown): void {
 	process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
-
-const TERN_BIN = process.env.TERN_BIN || join(homedir(), ".local", "bin", "tern");
 
 /** Validates a `--cwd` value; exits with ok:false unless it is an absolute existing directory. */
 function requireDirCwd(cwd: string): string {
@@ -55,41 +48,6 @@ function requireDirCwd(cwd: string): string {
 		process.exit(1);
 	}
 	return cwd;
-}
-
-type OmpPane = { pane: number; omp_session_file: string; hibernated?: boolean; working?: boolean; quiet_ms?: number };
-
-function inspectTern(windowArgs: string[] = []) {
-	try {
-		const raw = execFileSync(TERN_BIN, ["inspect", "--json", ...windowArgs], {
-			encoding: "utf8", timeout: 3000, maxBuffer: 8 * 1024 * 1024,
-		});
-		const parsed = JSON.parse(raw) as {
-			sessions?: Array<{ name?: string }>;
-			panes?: Array<Partial<OmpPane> & { exited?: number | null }>;
-		};
-		const names = (parsed.sessions ?? [])
-			.map((s) => s.name)
-			.filter((n): n is string => typeof n === "string" && n.length > 0 && n !== "TernBot");
-		const panes = parsed.panes?.filter((p): p is OmpPane =>
-			p.exited == null && typeof p.pane === "number" && typeof p.omp_session_file === "string");
-		return { sessions: ["TernBot", ...names], panes: panes ?? [], inspected: panes !== undefined };
-	} catch {
-		return { sessions: ["TernBot"], panes: [] as OmpPane[], inspected: false };
-	}
-}
-
-// Tern can restore a tab without the bot's IPC channel. Its exact saved
-// session permits navigation only, never reading the log or sending input.
-function savedChat(panes: OmpPane[], botId: string, sessionId: string) {
-	const expected = { botId, sessionId };
-	let ternPane: string | undefined;
-	for (const pane of panes) {
-		if (!matchesBotSession(pane.omp_session_file, expected, botId)) continue;
-		if (ternPane || pane.hibernated) return { state: "native", ternPane: null };
-		ternPane = String(pane.pane);
-	}
-	return ternPane ? { state: "native", ternPane } : undefined;
 }
 
 function requireClosed(botId: string, sessionId: string): void {
@@ -223,118 +181,7 @@ if (cmd === "open-chat") {
 }
 
 if (cmd === "snapshot" || cmd === "roster") {
-	const reg = loadRegistry();
-	const live = listLiveRuntimes();
-	const view = cmd === "snapshot" ? inspectTern() : undefined;
-	function connection(id: string, sessionId: string) {
-		const rt = live[id];
-		if (rt) return { state: rt.state, ternPane: rt.ternPane ?? null, activity: rt.activity ?? null };
-		return (view && savedChat(view.panes, id, sessionId)) ?? { state: "sleeping", ternPane: null };
-	}
-	const bots = Object.values(reg.bots).map((b) => {
-		const summary = {
-			id: b.id,
-			...connection(b.id, b.sessionId),
-			ternSession: b.ternSession,
-			browserProfile: b.browserProfile ?? `ternbot-${b.id}`,
-		};
-		if (cmd === "roster") return summary;
-		return {
-			...summary,
-			name: b.name,
-			icon: b.icon,
-			color: b.color,
-			preset: b.preset,
-			role: b.role,
-			cwd: b.cwd,
-			pid: live[b.id]?.pid ?? null,
-			autoresearch: b.autoresearch ?? null,
-			library: b.library ?? [],
-		};
-	});
-	const primary = {
-		...connection("primary", reg.primary.sessionId),
-		ternSession: reg.primary.ternSession,
-	};
-	if (!view) {
-		printJson({ ok: true, primary, bots });
-		process.exit(0);
-	}
-
-	const selected = args[0];
-	const runtime = selected ? live[selected] : undefined;
-	const bot = selected === "primary" ? null : reg.bots[selected];
-	const selectedSession = selected === "primary" ? reg.primary : bot;
-	// The hook writes replies of the registered session and its continuations (threadSessionId).
-	// For an older hook, copy those from the live file. Show a switched session's replies
-	// while that exact pane is connected, never copy them into the registered history.
-	let current: TernBotFeedItem[] | undefined;
-	// Traces read from the live file: they cover bots whose running hook predates traces.
-	let fileReplies: TernBotFeedItem[] = [];
-	let liveTrace: TernBotTrace | undefined;
-	const hookRecords = runtime?.recordsReplies && (runtime.threadSessionId ?? runtime.sessionId) === selectedSession?.sessionId;
-	if (runtime?.ternPane && selectedSession) {
-		const paneFile = view.panes.find(p => !p.hibernated && String(p.pane) === runtime.ternPane)?.omp_session_file;
-		const file = paneFile && liveSessionFile(paneFile, runtime, selected);
-		if (file) {
-			const activity = sessionActivity(file, runtime, {
-				botId: selected,
-				author: bot?.name ?? "Primary",
-				icon: bot?.icon ?? "✨",
-				ternSession: selectedSession.ternSession,
-			});
-			fileReplies = activity.replies;
-			liveTrace = activity.pending;
-			if (hookRecords) {
-				// The hook already saves these replies; only their traces are needed.
-			} else if (matchesBotSession(file, { botId: selected, sessionId: selectedSession.sessionId }, selected)) {
-				rememberReplies(selectedSession.sessionId, fileReplies);
-			} else current = fileReplies;
-		}
-	}
-	// The harness's own record is fresher than the file between a tool call and the next message.
-	if (runtime?.trace) liveTrace = runtime.trace;
-	if (runtime?.state !== "working" && runtime?.state !== "blocked") liveTrace = undefined;
-
-	const previous = loadFeed();
-	const feed: typeof previous = [];
-	const targets = selected ? [selected] : ["primary", ...Object.keys(reg.bots)];
-	for (const id of targets) {
-		const target = id === "primary" ? reg.primary : reg.bots[id];
-		if (!target?.sessionId) continue;
-		const replies = loadThread(target.sessionId, "start");
-		if (id === selected && current) replies.push(...current);
-		const receipts = loadReceipts(target.sessionId);
-		const sent = loadThread(target.sessionId, "end").map((row) =>
-			receipts[row.id] ? { ...row, receipt: receipts[row.id] } : row,
-		);
-		if (id === selected) {
-			for (const [i, row] of replies.entries()) {
-				if (row.trace) continue;
-				const match = fileReplies.find((r) => r.trace && (r.id === row.id || r.text === row.text));
-				if (match) replies[i] = { ...row, trace: match.trace };
-			}
-		}
-		const rows = replies.concat(sent);
-		for (const row of previous) {
-			if (row.botId !== id) continue;
-			// Running older extensions still write a truncated copy at agent_end.
-			if (row.side === "start" && replies.some(r => r.createdAt <= row.createdAt && r.text.slice(0, 600) === row.text)) continue;
-			rows.push(row);
-		}
-		rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-		feed.push(...rows.slice(-12));
-	}
-	if (!selected) feed.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-	printJson({
-		ok: true,
-		sessions: view.sessions,
-		primary: { ...reg.primary, ...primary },
-		bots,
-		feed,
-		...(selected && liveTrace ? { live: { botId: selected, trace: liveTrace } } : {}),
-		suggestions: getSuggestions(reg),
-	});
+	printJson(buildSnapshot(args[0], cmd === "snapshot" ? inspectTern() : undefined));
 	process.exit(0);
 }
 
