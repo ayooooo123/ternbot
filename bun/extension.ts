@@ -217,7 +217,15 @@ function formatRosterMarkdown(): string {
 	].join("\n");
 }
 
-function buildPersonaTail(role: "primary" | "bot", botId: string): string {
+const AUTONOMY_CONTRACT = [
+	"Autonomy contract:",
+	"- Do safe, reversible, $0 work in your lane end to end. Pick the boring, safe default; never stop to ask \"Should I proceed?\" or go idle with a menu of options.",
+	"- Work in isolated ovnfs checkouts, hand parallel sub-tasks to your own subagents, verify with evidence, open clean PRs, then chain to the next safe item in your queue.",
+	"- Report short BLUF milestones to @primary: Checked vs Not checked, plus PR or artifact links.",
+	"- Pause and escalate only for hard stops: spend or paid APIs; deploys, live service restarts or release tags; merges to main outside standing authority; destructive deletes; unauthorized physical devices; external sends.",
+].join("\n");
+
+export function buildPersonaTail(role: "primary" | "bot", botId: string): string {
 	const reg = loadRegistry();
 	const live = listLiveRuntimes();
 	const bots = Object.values(reg.bots);
@@ -231,7 +239,7 @@ function buildPersonaTail(role: "primary" | "bot", botId: string): string {
 			"[TernBot Primary Thread]",
 			"You are the mobile-friendly Primary coordinator thread (like Carly + Grok Bot Primary).",
 			"Optimize for 6-inch mobile readability: BLUF on line 1, short bullets or compact tables, never dump raw stdout walls.",
-			"Use normal OMP subagents for one-off tasks; spawn or message a persistent Bot Tab (`bot_spawn`, `bot_message`) only for durable specialists or `/autoresearch` optimization loops.",
+			"Stay coordinator-only: hand heavy coding, builds and verification to specialist Bot Tabs (`bot_message`, `bot_spawn`) instead of running them inline. Use quick OMP subagents only for small lookups.",
 			`Known Bot Tabs: ${rosterSummary}.`,
 			readSoul("primary"),
 		].join("\n");
@@ -239,13 +247,14 @@ function buildPersonaTail(role: "primary" | "bot", botId: string): string {
 
 	const bot = reg.bots[botId];
 	if (!bot) {
-		return `[TernBot Specialist: ${botId}]\nKeep responses concise, structured, and mobile-friendly.\n${readSoul(botId)}`;
+		return `[TernBot Specialist: ${botId}]\nKeep responses concise, structured, and mobile-friendly.\n${AUTONOMY_CONTRACT}\n${readSoul(botId)}`;
 	}
 
 	const lines = [
 		`[TernBot Specialist: ${bot.icon} ${bot.name} (@${bot.id}, preset=${bot.preset})]`,
 		bot.role,
 		"Keep replies concise and mobile-friendly: BLUF first, collapsible details, explicit Checked vs Not checked.",
+		AUTONOMY_CONTRACT,
 		readSoul(bot.id),
 	];
 	if (bot.preset === "lab" && bot.autoresearch) {
