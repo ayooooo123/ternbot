@@ -1,5 +1,6 @@
 // Pure pieces of the Hub's push wiring: link backoff, live-turn render model and the
 // reply splitter. No TSP, no sockets, so tests drive them directly.
+import type { HygieneItem, HygieneKind, HygienePlan } from "./hygiene.ts";
 import type { BotLive, LiveTool, LiveTurn, OutboxItem } from "./live.ts";
 import { statusLine } from "./live.ts";
 import type { TernBotTrace } from "./types.ts";
@@ -94,6 +95,33 @@ export function openAsk(
 	return { kind: "question", text: ask.text?.trim() || "It asked you a question.", placeholder: "Type your answer…" };
 }
 
+/** Pending hygiene cards: every finding the owner has not kept or retired in this session. */
+export function hygieneQueue(plan: HygienePlan | null, dismissed: Record<string, boolean>): HygieneItem[] {
+	return (plan?.items ?? []).filter((item) => !dismissed[item.id]);
+}
+
+/** Only a same-bank invalidate proposal with a distinct replacement can be retired from the Hub. */
+export function canRetireHygiene(item: HygieneItem): boolean {
+	return item.proposal.action === "invalidate" && !!item.bank && item.proposal.oldId !== item.proposal.replacementId;
+}
+
+/** Owner-facing kind label for a hygiene card. */
+export function hygieneKindLabel(kind: HygieneKind): string {
+	switch (kind) {
+		case "replaced":
+			return "Replaced";
+		case "dead":
+			return "Dead";
+		case "rule-drift":
+			return "Rule drift";
+		case "junk":
+			return "Junk";
+		default:
+			return "Insights";
+	}
+}
+
+/** Message props for a pending send: status line, receipt chips, Retry when it failed. */
 /** Message props for a pending send: status line, receipt chips, Retry when it failed. */
 export function outboxProps(item: OutboxItem): Record<string, unknown> {
 	const pending = item.phase === "sending" || item.phase === "waking";

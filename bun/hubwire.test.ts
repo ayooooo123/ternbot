@@ -1,5 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { linkDecision, linkDelay, liveTurnView, openAsk, outboxProps, replyVariant, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
+import type { HygieneItem, HygienePlan } from "./hygiene.ts";
+import {
+	canRetireHygiene,
+	hygieneKindLabel,
+	hygieneQueue,
+	linkDecision,
+	linkDelay,
+	liveTurnView,
+	openAsk,
+	outboxProps,
+	replyVariant,
+	runtimeIdFromFile,
+	splitReply,
+	workingText,
+} from "./hubwire.ts";
 import { applyBotEvent, emptyHubLive, type HubLive, queueSend } from "./live.ts";
 import type { TernBotEvent } from "./types.ts";
 
@@ -126,5 +140,39 @@ describe("live turn render model", () => {
 	test("pending send shows the live status line", () => {
 		const hub = queueSend(emptyHubLive(), "b", { clientId: "c1", text: "hi", createdAt: 0, phase: "waking" });
 		expect(outboxProps(hub.bots.b!.outbox[0]!)).toMatchObject({ pending: true, status: "Waking…" });
+	});
+});
+
+describe("hygiene cards", () => {
+	const item = (over: Partial<HygieneItem> = {}): HygieneItem => ({
+		id: "h1",
+		kind: "replaced",
+		auto: false,
+		bank: "bank-a",
+		summary: "summary",
+		proposal: { action: "invalidate", oldId: "old", replacementId: "new" },
+		...over,
+	});
+
+	test("queue hides kept cards and keeps the scan order", () => {
+		const plan = { items: [item({ id: "h1" }), item({ id: "h2" }), item({ id: "h3" })] } as HygienePlan;
+		expect(hygieneQueue(plan, { h2: true }).map((i) => i.id)).toEqual(["h1", "h3"]);
+		expect(hygieneQueue(null, {})).toEqual([]);
+	});
+
+	test("only a same-bank invalidate with a distinct replacement can retire", () => {
+		expect(canRetireHygiene(item())).toBe(true);
+		expect(canRetireHygiene(item({ bank: undefined }))).toBe(false);
+		expect(canRetireHygiene(item({ proposal: { action: "invalidate", oldId: "same", replacementId: "same" } }))).toBe(false);
+		expect(canRetireHygiene(item({ proposal: { action: "review" } }))).toBe(false);
+		expect(canRetireHygiene(item({ proposal: { action: "edit", file: ".omp/agent/AGENTS.md", line: 1 } }))).toBe(false);
+	});
+
+	test("kind labels match the Hub cards", () => {
+		expect(hygieneKindLabel("replaced")).toBe("Replaced");
+		expect(hygieneKindLabel("dead")).toBe("Dead");
+		expect(hygieneKindLabel("rule-drift")).toBe("Rule drift");
+		expect(hygieneKindLabel("junk")).toBe("Junk");
+		expect(hygieneKindLabel("bloat")).toBe("Insights");
 	});
 });

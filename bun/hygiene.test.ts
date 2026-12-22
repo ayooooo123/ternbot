@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bankNameForCwd, renderHygieneReport, scanHygiene } from "./hygiene.ts";
+import { applyHygieneRetire, bankNameForCwd, renderHygieneReport, scanHygiene } from "./hygiene.ts";
 
 const NOW = new Date("2026-12-22T12:00:00.000Z");
 let home: string;
@@ -168,7 +168,108 @@ test("cli.ts hygiene prints the JSON plan and writes an optional --out file", ()
 	);
 	expect(res.exitCode).toBe(0);
 	const plan = JSON.parse(res.stdout.toString());
+	expect(plan.ok).toBe(true);
 	expect(plan.counts.liveRows).toBe(8);
 	expect(plan.items.some((i) => i.kind === "replaced" && i.auto)).toBe(true);
 	expect(JSON.parse(readFileSync(outFile, "utf8")).counts.liveRows).toBe(8);
+});
+
+test("applyHygieneRetire soft-retires one row with a live replacement and audits the full old content", () => {
+	const bank = bankNameForCwd(alphaDir);
+	const res = applyHygieneRetire({
+		banksDir,
+		ternbotDir,
+		bank,
+		oldId: "zeta-old",
+		replacementId: "zeta-new",
+		summary: "Conflicting rows about ZETA",
+		now: NOW,
+	});
+	expect(res).toMatchObject({ ok: true, oldId: "zeta-old", replacementId: "zeta-new", bank, validUntil: NOW.toISOString() });
+
+	const db = new Database(join(banksDir, bank, "mnemopi.db"), { readonly: true });
+	const row = db.query("SELECT valid_until, superseded_by FROM working_memory WHERE id = 'zeta-old'").get() as {
+		valid_until: string;
+		superseded_by: string;
+	};
+	db.close();
+	expect(row).toEqual({ valid_until: NOW.toISOString(), superseded_by: "zeta-new" });
+
+	const audit = readFileSync(join(ternbotDir, "sweeps.jsonl"), "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line));
+	expect(audit).toHaveLength(1);
+	expect(audit[0]).toMatchObject({
+		trigger: "hub-hygiene",
+		action: "invalidate",
+		bank,
+		id: "zeta-old",
+		replacement_id: "zeta-new",
+		old_content: "Use ZETA relay for status checks",
+		summary: "Conflicting rows about ZETA",
+	});
+
+	// A retired row is skipped by a fresh scan and cannot be retired twice.
+	expect(scan().items.some((i) => i.memoryId === "zeta-old")).toBe(false);
+	const again = applyHygieneRetire({
+		banksDir,
+		ternbotDir,
+		bank,
+		oldId: "zeta-old",
+		replacementId: "zeta-new",
+		now: NOW,
+	});
+	expect(again.ok).toBe(false);
+
+	// The replacement must live in the same bank; failed checks write no audit line.
+	const crossBank = applyHygieneRetire({
+		banksDir,
+		ternbotDir,
+		bank,
+		oldId: "key-old",
+		replacementId: "beta-1",
+		now: NOW,
+	});
+	expect(crossBank.ok).toBe(false);
+	expect(readFileSync(join(ternbotDir, "sweeps.jsonl"), "utf8").trim().split("\n")).toHaveLength(1);
+});
+
+test("cli.ts hygiene-retire retires one row and writes the audit line", () => {
+	const env = { ...process.env, HOME: home, TERNBOT_DIR: ternbotDir };
+	const bank = bankNameForCwd(alphaDir);
+	const res = Bun.spawnSync(
+		[
+			"bun",
+			join(import.meta.dir, "cli.ts"),
+			"hygiene-retire",
+			"--bank",
+			bank,
+			"--old",
+			"key-old",
+			"--new",
+			"key-new",
+			"--summary",
+			"Same key: retire older row",
+			"--banks",
+			banksDir,
+			"--ternbot",
+			ternbotDir,
+		],
+		{ env, timeout: 15000 },
+	);
+	expect(res.exitCode).toBe(0);
+	expect(JSON.parse(res.stdout.toString())).toMatchObject({
+		ok: true,
+		oldId: "key-old",
+		replacementId: "key-new",
+		bank,
+	});
+	const audit = JSON.parse(readFileSync(join(ternbotDir, "sweeps.jsonl"), "utf8").trim());
+	expect(audit).toMatchObject({ trigger: "hub-hygiene", action: "invalidate", replacement_id: "key-new" });
+	expect(audit.old_content).toContain("Build host order: host-a first");
+
+	const missing = Bun.spawnSync(["bun", join(import.meta.dir, "cli.ts"), "hygiene-retire"], { env, timeout: 15000 });
+	expect(missing.exitCode).toBe(2);
+	expect(JSON.parse(missing.stdout.toString()).ok).toBe(false);
 });

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { TERNBOT_DIR } from "./registry.ts";
@@ -424,6 +424,117 @@ export function scanHygiene(opts: ScanOptions = {}): HygienePlan {
 	};
 }
 
+export interface RetireOptions {
+	home?: string;
+	banksDir?: string;
+	ternbotDir?: string;
+	bank: string;
+	oldId: string;
+	replacementId: string;
+	summary?: string;
+	now?: Date;
+}
+
+export interface RetireResult {
+	ok: boolean;
+	error?: string;
+	oldId?: string;
+	replacementId?: string;
+	validUntil?: string;
+	bank?: string;
+	key?: string;
+}
+
+/**
+ * Soft-retires one live retained row with a live replacement in the same bank.
+ * Writes the same valid_until/superseded_by pair as mnemopi's invalidate, then appends
+ * an audit line that keeps the full old content for rollback.
+ */
+export function applyHygieneRetire(opts: RetireOptions): RetireResult {
+	const home = opts.home ?? homedir();
+	const banksDir = opts.banksDir ?? join(home, ".omp/agent/memories/mnemopi/banks");
+	const ternbotDir = opts.ternbotDir ?? TERNBOT_DIR;
+	if (!/^[A-Za-z0-9_-]+$/.test(opts.bank)) return { ok: false, error: "Invalid bank name" };
+	if (!opts.oldId || !opts.replacementId) return { ok: false, error: "Missing old or replacement id" };
+	if (opts.oldId === opts.replacementId) return { ok: false, error: "Old and replacement ids are the same" };
+	const dbPath = join(banksDir, opts.bank, "mnemopi.db");
+	if (!existsSync(dbPath)) return { ok: false, error: `Bank database not found: ${opts.bank}` };
+	const nowIso = (opts.now ?? new Date()).toISOString();
+	let db: Database;
+	try {
+		db = new Database(dbPath);
+	} catch (err) {
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
+	try {
+		db.exec("PRAGMA busy_timeout = 5000");
+		type Row = {
+			id: string;
+			content: string;
+			source?: string | null;
+			timestamp?: string | null;
+			valid_until?: string | null;
+			superseded_by?: string | null;
+		};
+		const select = db.prepare(
+			"SELECT id, content, source, timestamp, valid_until, superseded_by FROM working_memory WHERE id = ?",
+		);
+		const old = select.get(opts.oldId) as Row | null;
+		if (!old) return { ok: false, error: `Old row not found in ${opts.bank}: ${opts.oldId}` };
+		if (old.superseded_by) return { ok: false, error: `Old row is already superseded: ${opts.oldId}` };
+		if (old.source !== "coding-agent-retain") return { ok: false, error: "Old row is not a retained fact" };
+		if (old.valid_until && old.valid_until <= nowIso) return { ok: false, error: "Old row is already expired" };
+		const rep = select.get(opts.replacementId) as Row | null;
+		if (!rep) return { ok: false, error: `Replacement row not found in ${opts.bank}: ${opts.replacementId}` };
+		if (rep.superseded_by) return { ok: false, error: "Replacement row is already superseded" };
+		if (rep.source !== "coding-agent-retain") return { ok: false, error: "Replacement row is not a retained fact" };
+		if (rep.valid_until && rep.valid_until <= nowIso) return { ok: false, error: "Replacement row is already expired" };
+		const { key } = parseKey(old.content);
+		const audit = {
+			ts: nowIso,
+			trigger: "hub-hygiene",
+			action: "invalidate",
+			bank: opts.bank,
+			id: old.id,
+			replacement_id: opts.replacementId,
+			...(key ? { key } : {}),
+			preview: old.content.replace(/\s+/g, " ").slice(0, 160),
+			old_content: old.content,
+			...(opts.summary ? { summary: opts.summary } : {}),
+			source: old.source,
+			...(old.timestamp ? { timestamp: old.timestamp } : {}),
+		};
+		db.exec("BEGIN IMMEDIATE");
+		try {
+			const res = db
+				.prepare("UPDATE working_memory SET valid_until = ?, superseded_by = ? WHERE id = ? AND superseded_by IS NULL")
+				.run(nowIso, opts.replacementId, opts.oldId);
+			if (res.changes !== 1) throw new Error("Old row changed while retiring it");
+			mkdirSync(ternbotDir, { recursive: true });
+			appendFileSync(join(ternbotDir, "sweeps.jsonl"), `${JSON.stringify(audit)}\n`);
+			db.exec("COMMIT");
+		} catch (err) {
+			try {
+				db.exec("ROLLBACK");
+			} catch {
+				// Transaction already closed.
+			}
+			return { ok: false, error: err instanceof Error ? err.message : String(err) };
+		}
+		return {
+			ok: true,
+			oldId: old.id,
+			replacementId: opts.replacementId,
+			validUntil: nowIso,
+			bank: opts.bank,
+			...(key ? { key } : {}),
+		};
+	} finally {
+		db.close();
+	}
+}
+
+/** Short markdown report for a scan; the JSON plan holds the same items. */
 /** Short markdown report for a scan; the JSON plan holds the same items. */
 export function renderHygieneReport(plan: HygienePlan): string {
 	const lines: string[] = [];

@@ -10,7 +10,7 @@ import {
 	resolveAttachments,
 } from "./attachments.ts";
 import { liveSessionFile, matchesBotSession } from "./feed.ts";
-import { renderHygieneReport, scanHygiene } from "./hygiene.ts";
+import { applyHygieneRetire, renderHygieneReport, scanHygiene } from "./hygiene.ts";
 import { sendBotIpc } from "./ipc.ts";
 import {
 	appendFeedItem,
@@ -209,8 +209,38 @@ if (cmd === "hygiene") {
 	});
 	const outPath = flag("--out");
 	if (outPath) writeFileSync(outPath, `${JSON.stringify(plan, null, 2)}\n`);
-	if (args.includes("--json")) printJson(plan);
+	if (args.includes("--json")) printJson({ ok: true, ...plan });
 	else process.stdout.write(`${renderHygieneReport(plan)}\n`);
+	process.exit(0);
+}
+
+if (cmd === "hygiene-retire") {
+	// Usage: hygiene-retire --bank <name> --old <id> --new <id> [--summary TEXT] [--banks DIR] [--ternbot DIR]
+	// Soft-retires one retained row with a live replacement and appends a sweeps.jsonl audit line.
+	const flag = (name: string): string | undefined => {
+		const i = args.indexOf(name);
+		return i >= 0 ? args[i + 1] : undefined;
+	};
+	const bank = flag("--bank");
+	const oldId = flag("--old");
+	const replacementId = flag("--new");
+	if (!bank || !oldId || !replacementId) {
+		printJson({ ok: false, error: "Usage: hygiene-retire --bank <name> --old <id> --new <id>" });
+		process.exit(2);
+	}
+	const result = applyHygieneRetire({
+		bank,
+		oldId,
+		replacementId,
+		summary: flag("--summary"),
+		banksDir: flag("--banks"),
+		ternbotDir: flag("--ternbot"),
+	});
+	if (!result.ok) {
+		printJson(result);
+		process.exit(1);
+	}
+	printJson(result);
 	process.exit(0);
 }
 
