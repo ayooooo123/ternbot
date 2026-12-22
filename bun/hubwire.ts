@@ -1,0 +1,157 @@
+// Pure pieces of the Hub's push wiring: link backoff, live-turn render model and the
+// reply splitter. No TSP, no sockets, so tests drive them directly.
+import type { BotLive, LiveTool, LiveTurn, OutboxItem } from "./live.ts";
+import { statusLine } from "./live.ts";
+import type { TernBotTrace } from "./types.ts";
+
+export const LINK_MIN_MS = 250;
+export const LINK_MAX_MS = 5000;
+
+/** Delay before reconnect attempt `attempt` (0-based): 250 ms doubling to 5 s. */
+export function linkDelay(attempt: number): number {
+	return Math.min(LINK_MIN_MS * 2 ** Math.max(0, attempt), LINK_MAX_MS);
+}
+
+export type LinkDecision = { kind: "retry"; delayMs: number } | { kind: "sleep" };
+
+/** After a link closes: retry while the runtime's process lives, else the bot is asleep. */
+export function linkDecision(pidAlive: boolean, attempt: number): LinkDecision {
+	return pidAlive ? { kind: "retry", delayMs: linkDelay(attempt) } : { kind: "sleep" };
+}
+
+/** Runtime record file name → bot id, or null for anything else in the directory. */
+export function runtimeIdFromFile(file: string | null | undefined): string | null {
+	// hub-state.json is the Hub's own saved state, not a bot record.
+	if (!file || !file.endsWith(".json") || file.startsWith(".") || file === "hub-state.json") return null;
+	return file.slice(0, -5) || null;
+}
+
+function toolTrace(tools: readonly LiveTool[]): TernBotTrace {
+	return {
+		tools: tools.map((t) => ({
+			id: t.toolCallId,
+			name: t.name,
+			...(t.target ? { target: t.target } : {}),
+			status: t.status,
+		})),
+	};
+}
+
+export interface LiveTurnView {
+	key: string;
+	trace: TernBotTrace;
+	text: string;
+	streaming: boolean;
+}
+
+/**
+ * The start-side bubble for a bot's live turn, or null when there is none or the thread
+ * already holds the finished reply (same id or same text).
+ */
+export function liveTurnView(
+	bot: BotLive | undefined,
+	feed: ReadonlyArray<{ id: string; side: string; text: string }>,
+): LiveTurnView | null {
+	const turn: LiveTurn | undefined = bot?.turn;
+	if (!turn) return null;
+	if (!turn.streaming) {
+		const text = turn.text.trim();
+		if (feed.some((f) => f.side === "start" && (f.id === turn.msgId || (text && f.text.trim() === text)))) return null;
+	}
+	if (!turn.text && turn.tools.length === 0) return null;
+	return { key: `turn-${turn.msgId || "pending"}`, trace: toolTrace(turn.tools), text: turn.text, streaming: turn.streaming };
+}
+
+const PHASE_TEXT: Record<string, string> = {
+	queued: "Queued…",
+	thinking: "Thinking…",
+	tools: "Using tools…",
+	writing: "Writing…",
+};
+
+/** Dock row text while the bot works, or null when it does not. */
+export function workingText(bot: BotLive | undefined): string | null {
+	if (!bot || bot.link !== "live") return null;
+	const working = bot.working ?? (bot.turn?.streaming ? { phase: "writing" as const } : undefined);
+	if (!working && bot.state !== "working") return null;
+	if (working && "activity" in working && working.activity) return working.activity;
+	return PHASE_TEXT[working?.phase ?? "thinking"] ?? "Working…";
+}
+
+/** Message props for a pending send: status line, receipt chips, Retry when it failed. */
+export function outboxProps(item: OutboxItem): Record<string, unknown> {
+	const pending = item.phase === "sending" || item.phase === "waking";
+	return {
+		...(pending ? { pending: true } : {}),
+		status: statusLine(item.phase),
+		reactions: item.reactions.length
+			? item.reactions.map((r) => ({ text: r.text, count: 0 }))
+			: [{ text: item.phase === "failed" ? "⚠️" : "🕓", count: 0 }],
+		...(item.phase === "failed" ? { actions: [{ act: `retry:${item.clientId}`, icon: "refresh", title: "Retry" }] } : {}),
+	};
+}
+
+export const MAX_BUBBLES = 6;
+
+const FENCE = /^\s*(```|~~~)/;
+const LIST = /^\s*(?:[-*+]|\d+[.)])\s/;
+const TABLE = /^\s*\|/;
+
+type BlockKind = "text" | "list" | "table" | "code";
+
+/**
+ * Splits a reply into chat bubbles at blank-line paragraph breaks. Fenced code stays whole
+ * (blank lines inside included); adjacent list or table paragraphs merge into one bubble.
+ * At most `cap` bubbles: the rest joins the last.
+ */
+export function splitReply(text: string, cap = MAX_BUBBLES): string[] {
+	const blocks: { kind: BlockKind; lines: string[] }[] = [];
+	let cur: { kind: BlockKind; lines: string[] } | null = null;
+	let fence: string | null = null;
+	for (const line of text.replace(/\r\n/g, "\n").split("\n")) {
+		if (fence) {
+			cur!.lines.push(line);
+			if (line.trim().startsWith(fence)) fence = null;
+			continue;
+		}
+		const open = FENCE.exec(line);
+		if (open) {
+			if (!cur || cur.kind !== "code") {
+				cur = { kind: "code", lines: [] };
+				blocks.push(cur);
+			}
+			cur.lines.push(line);
+			fence = open[1]!;
+			continue;
+		}
+		if (!line.trim()) {
+			cur = null;
+			continue;
+		}
+		if (!cur) {
+			const kind: BlockKind = LIST.test(line) ? "list" : TABLE.test(line) ? "table" : "text";
+			const prev = blocks.at(-1);
+			// A loose list (blank lines between items) or an indented continuation stays one bubble.
+			if (prev && prev.kind === "list" && (kind === "list" || /^\s{2,}\S/.test(line))) {
+				prev.lines.push("", line);
+				cur = prev;
+				continue;
+			}
+			if (prev && prev.kind === "table" && kind === "table") {
+				prev.lines.push("", line);
+				cur = prev;
+				continue;
+			}
+			cur = { kind, lines: [] };
+			blocks.push(cur);
+		} else if (cur.kind === "code") {
+			// Text right after a closing fence starts its own paragraph.
+			cur = { kind: LIST.test(line) ? "list" : TABLE.test(line) ? "table" : "text", lines: [] };
+			blocks.push(cur);
+		}
+		cur.lines.push(line);
+	}
+	const parts = blocks.map((b) => b.lines.join("\n").trimEnd()).filter((p) => p.trim());
+	if (parts.length <= cap) return parts.length ? parts : [text];
+	return [...parts.slice(0, cap - 1), parts.slice(cap - 1).join("\n\n")];
+}

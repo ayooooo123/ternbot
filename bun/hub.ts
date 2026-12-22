@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, type FSWatcher, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -12,7 +12,20 @@ import {
 	type RecentAttachableItem,
 } from "./attachments.ts";
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
-import { TERNBOT_DIR } from "./registry.ts";
+import { linkDecision, liveTurnView, outboxProps, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
+import { sendBotIpc, subscribeBot } from "./ipc.ts";
+import {
+	applyBotEvent,
+	emptyHubLive,
+	type HubLive,
+	markDelivered,
+	markFailed,
+	queueSend,
+	removeSend,
+	setLink,
+} from "./live.ts";
+import { isPidAlive, listLiveRuntimes, readRuntimeRecord, RUNTIME_DIR, TERNBOT_DIR } from "./registry.ts";
+import { buildSnapshot, inspectTernAsync, type TernView } from "./snapshot.ts";
 import {
 	adjacentUtf16Cursor,
 	assignTreeIds,
@@ -689,6 +702,13 @@ class TernBotHubApp {
 	/** Sends to one bot run in order; other bots are not held up. */
 	private sendChains = new Map<string, Promise<void>>();
 	private unmounted = false;
+	/** Push state per bot: streaming turn, working phase, receipts, link. */
+	private hub: HubLive = emptyHubLive();
+	private links = new Map<string, { sub?: { close(): void }; timer?: NodeJS.Timeout; attempt: number }>();
+	private runtimeWatch: FSWatcher | undefined;
+	private view: TernView | undefined;
+	private renderTimer: NodeJS.Timeout | undefined;
+	private snapTimer: NodeJS.Timeout | undefined;
 
 	constructor() {
 		const saved = loadSavedState();
@@ -750,7 +770,8 @@ class TernBotHubApp {
 			stylesheet: HUB_EXTRA_CSS,
 		});
 		this.render();
-		void this.refreshSnapshot(true);
+		void this.refreshSnapshot(true, true);
+		this.startLinks();
 		this.schedulePoll();
 		setTimeout(runHiveIngest, 2000);
 		setInterval(runHiveIngest, HIVE_INTERVAL_MS);
@@ -770,18 +791,116 @@ class TernBotHubApp {
 		this.unmounted = true;
 		clearTimeout(this.pollTimer);
 		this.pollTimer = undefined;
+		this.runtimeWatch?.close();
+		for (const link of this.links.values()) {
+			clearTimeout(link.timer);
+			link.sub?.close();
+		}
+		this.links.clear();
 		this.tsp.close();
 		process.exit(code);
 	}
 
+	/** Slow poll: Tern's tabs are only seen by inspect, so it runs while some bot has no link. */
 	private schedulePoll(): void {
 		if (this.unmounted) return;
 		clearTimeout(this.pollTimer);
 		this.pollTimer = setTimeout(() => {
-			void this.refreshSnapshot(false)
+			const ids = ["primary", ...this.s.bots.map((b) => b.id)];
+			const unlinked = !this.s.lastSnapshotRaw || ids.some((id) => this.hub.bots[id]?.link !== "live");
+			if (!unlinked && this.reconnectPending.size === 0) return this.schedulePoll();
+			void this.refreshSnapshot(false, true)
 				.then(() => this.retryReconnects())
 				.finally(() => this.schedulePoll());
-		}, 3000);
+		}, 15000);
+	}
+
+	/** Coalesces bursts of events into one frame. */
+	private scheduleRender(): void {
+		if (this.renderTimer || this.unmounted) return;
+		this.renderTimer = setTimeout(() => {
+			this.renderTimer = undefined;
+			if (!this.unmounted) this.render();
+		}, 16);
+	}
+
+	/** Rebuilds the snapshot in-process (no inspect) soon after state or reply events. */
+	private scheduleSnapshot(): void {
+		if (this.snapTimer || this.unmounted) return;
+		this.snapTimer = setTimeout(() => {
+			this.snapTimer = undefined;
+			void this.refreshSnapshot(true);
+		}, 50);
+	}
+
+	private startLinks(): void {
+		for (const id of Object.keys(listLiveRuntimes())) this.ensureLink(id);
+		try {
+			mkdirSync(RUNTIME_DIR, { recursive: true });
+			this.runtimeWatch = watch(RUNTIME_DIR, (_ev, file) => {
+				const id = runtimeIdFromFile(file);
+				if (!id) return;
+				const rec = readRuntimeRecord(id);
+				if (rec && isPidAlive(rec.pid)) this.ensureLink(rec.botId);
+				if (rec || this.hub.bots[id]) this.scheduleSnapshot();
+			});
+		} catch {
+			// No watcher: the slow poll still finds new bots.
+		}
+	}
+
+	/** Subscribes to a live bot unless a link or a pending reconnect already exists. */
+	private ensureLink(id: string): void {
+		const link = this.links.get(id);
+		if (this.unmounted || link?.sub || link?.timer) return;
+		this.connectLink(id, link?.attempt ?? 0);
+	}
+
+	private connectLink(id: string, attempt: number): void {
+		const link: { sub?: { close(): void }; timer?: NodeJS.Timeout; attempt: number } = { attempt };
+		this.links.set(id, link);
+		if (this.hub.bots[id]?.link !== "live") this.hub = setLink(this.hub, id, "connecting");
+		link.sub = subscribeBot(
+			id,
+			(ev) => {
+				link.attempt = 0;
+				const prev = this.hub.bots[id];
+				this.hub = applyBotEvent(this.hub, id, ev);
+				const accepted = ev.type === "accepted" ? this.outbox.find((o) => o.clientId === ev.clientId) : undefined;
+				if (accepted && accepted.phase === "sending") accepted.phase = "delivered";
+				// State changes and finished replies change the thread file and roster.
+				if (ev.type === "reply_done" || (ev.type === "state" && ev.state !== prev?.state)) this.scheduleSnapshot();
+				this.scheduleRender();
+			},
+			() => this.onLinkClose(id, link),
+		);
+	}
+
+	private onLinkClose(id: string, link: { sub?: { close(): void }; attempt: number }): void {
+		link.sub = undefined;
+		if (this.unmounted || this.links.get(id) !== link) return;
+		const rec = readRuntimeRecord(id);
+		const decision = linkDecision(!!rec && isPidAlive(rec.pid), link.attempt);
+		if (decision.kind === "sleep") {
+			this.links.delete(id);
+			this.hub = setLink(this.hub, id, "down");
+			const bot = this.hub.bots[id];
+			if (bot) this.hub = { bots: { ...this.hub.bots, [id]: { ...bot, turn: undefined, working: undefined, state: "sleeping" } } };
+			this.scheduleSnapshot();
+			this.scheduleRender();
+			return;
+		}
+		this.hub = setLink(this.hub, id, "down");
+		this.scheduleRender();
+		const next = { attempt: link.attempt + 1, timer: undefined as NodeJS.Timeout | undefined };
+		this.links.set(id, next);
+		next.timer = setTimeout(() => {
+			if (this.links.get(id) === next) this.connectLink(id, next.attempt);
+		}, decision.delayMs);
+	}
+
+	private linked(id: string): boolean {
+		return this.hub.bots[id]?.link === "live";
 	}
 
 	/** Bots waiting for their restored tab to go quiet before a reconnect. */
@@ -885,20 +1004,27 @@ class TernBotHubApp {
 		}
 	}
 
-	private async refreshSnapshot(force: boolean): Promise<void> {
+	/** Builds the snapshot in-process; `inspect` refreshes Tern's tab list first (async). */
+	private async refreshSnapshot(force: boolean, inspect = false): Promise<void> {
 		if (this.unmounted || (this.snapInFlight && !force)) return;
-		this.snapInFlight = true;
 		const requestedFor = this.s.selected;
-		const res = await execCli(["snapshot", requestedFor], 6000);
-		this.snapInFlight = false;
-		if (this.unmounted) return;
-		if (!res.ok || !res.parsed) {
+		let p: Record<string, unknown>;
+		try {
+			if (inspect || !this.view) {
+				this.snapInFlight = true;
+				this.view = await inspectTernAsync();
+				this.snapInFlight = false;
+				if (this.unmounted) return;
+			}
+			p = buildSnapshot(requestedFor, this.view) as Record<string, unknown>;
+		} catch (err) {
+			this.snapInFlight = false;
 			if (!this.s.busy) this.s.notice = null;
-			this.s.snapshotError = res.error ?? "Snapshot failed";
+			this.s.snapshotError = err instanceof Error ? err.message : "Snapshot failed";
 			this.render();
 			return;
 		}
-		const p = res.parsed;
+		for (const id of Object.keys(listLiveRuntimes())) this.ensureLink(id);
 		const raw = JSON.stringify(p);
 		const changed = force || raw !== this.s.lastSnapshotRaw || this.s.snapshotError !== null;
 		this.s.lastSnapshotRaw = raw;
@@ -913,9 +1039,11 @@ class TernBotHubApp {
 		this.s.feed = Array.isArray(p.feed) ? (p.feed as FeedItem[]) : [];
 		this.s.live = p.live && typeof p.live === "object" ? (p.live as HubState["live"]) : null;
 		this.s.feedFor = requestedFor;
-		this.outbox = this.outbox.filter(
-			(o) => o.phase !== "delivered" || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
-		);
+		this.outbox = this.outbox.filter((o) => {
+			const keep = o.phase !== "delivered" || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId);
+			if (!keep) this.hub = removeSend(this.hub, o.botId, o.clientId);
+			return keep;
+		});
 		this.s.suggestions = Array.isArray(p.suggestions) ? (p.suggestions as Suggestion[]) : [];
 		if (!this.s.sessions.includes(this.s.targetSession)) {
 			this.s.targetSession = this.s.sessions[0] ?? "TernBot";
@@ -981,6 +1109,13 @@ class TernBotHubApp {
 			phase: "sending",
 		};
 		this.outbox.push(out);
+		this.hub = queueSend(this.hub, out.botId, {
+			clientId: out.clientId,
+			text,
+			attachments,
+			createdAt: Date.now(),
+			phase: this.linked(out.botId) ? "sending" : "waking",
+		});
 		setDraft(draft, "", 0, false);
 		draft.attachments = [];
 		draft.undo = [];
@@ -994,21 +1129,39 @@ class TernBotHubApp {
 		this.sendChains.set(out.botId, next);
 	}
 
+	/** A linked bot takes the prompt over its socket; sleeping or native bots go through the CLI (wake). */
 	private async deliver(out: Outgoing): Promise<void> {
-		const argv = ["send", out.botId, "--client-id", out.clientId];
-		for (const att of out.attachments) argv.push("--attach", att.path);
-		if (out.text) argv.push("--", out.text);
-		const res = await execCli(argv, 20000);
+		let ok: boolean;
+		let error: string | undefined;
+		if (this.linked(out.botId)) {
+			const res = await sendBotIpc(
+				out.botId,
+				{ type: "prompt", from: "hub", clientId: out.clientId, text: out.text, attachments: out.attachments },
+				5000,
+			);
+			ok = res.ok;
+			error = res.error;
+		} else {
+			const argv = ["send", out.botId, "--client-id", out.clientId];
+			for (const att of out.attachments) argv.push("--attach", att.path);
+			if (out.text) argv.push("--", out.text);
+			const res = await execCli(argv, 20000);
+			ok = res.ok && !!res.parsed;
+			error = res.error;
+		}
 		if (this.unmounted) return;
-		if (!res.ok || !res.parsed) {
+		if (!ok) {
 			// The failed bubble keeps the text and offers Retry, so nothing is lost.
 			out.phase = "failed";
-			out.error = res.error ?? "Not delivered";
+			out.error = error ?? "Not delivered";
+			this.hub = markFailed(this.hub, out.botId, out.clientId);
 			this.render();
 			return;
 		}
 		out.phase = "delivered";
+		this.hub = markDelivered(this.hub, out.botId, out.clientId);
 		this.render();
+		this.ensureLink(out.botId);
 		await this.refreshSnapshot(true);
 	}
 
@@ -1466,9 +1619,25 @@ class TernBotHubApp {
 			if (out) {
 				out.phase = "sending";
 				out.error = undefined;
+				this.hub = queueSend(this.hub, out.botId, {
+					clientId: out.clientId,
+					text: out.text,
+					attachments: out.attachments,
+					createdAt: Date.now(),
+					phase: this.linked(out.botId) ? "sending" : "waking",
+				});
 				this.render();
 				this.queueDelivery(out);
 			}
+			return;
+		}
+		if (act.startsWith("stop:")) {
+			void sendBotIpc(act.slice(5), { type: "stop", from: "hub" }).then((res) => {
+				if (!res.ok) {
+					this.s.lastError = res.error ?? "Stop failed";
+					this.render();
+				}
+			});
 			return;
 		}
 		if (act === "retry_sync") {
@@ -1921,16 +2090,19 @@ class TernBotHubApp {
 					}),
 				);
 			}
+			// A finished reply reads as consecutive bubbles, one per paragraph (code, lists, tables whole).
+			const parts = item.side === "start" && item.text.trim() ? splitReply(item.text) : [item.text];
 			if (item.text.trim()) {
 				if (item.side === "start" && item.trace) {
 					const node = traceNode(`trace-${item.id}`, item.trace, false);
 					if (node) msgChildren.push(node);
 				}
-				msgChildren.push(uiMd(item.text));
+				msgChildren.push(uiMd(parts[0]!));
 			}
 			if (msgChildren.length === (avatarId ? 1 : 0)) {
 				msgChildren.push(uiMd("(empty message)"));
 			}
+			const pending = item.side === "end" ? this.hub.bots[item.botId]?.outbox.find((o) => o.clientId === item.id) : undefined;
 			messages.push(
 				uiNode(
 					"message",
@@ -1942,17 +2114,45 @@ class TernBotHubApp {
 						time: formatShortTime(item.createdAt),
 						continued: previous === author,
 						...(avatarId ? { avatar: avatarId } : {}),
-						...(view ? receiptProps(view, item.id) : {}),
+						...(pending && pending.phase !== "delivered" && pending.phase !== "seen"
+							? outboxProps(pending)
+							: view
+								? receiptProps(view, item.id)
+								: {}),
 					},
 					msgChildren,
 				),
 			);
+			for (let i = 1; i < parts.length; i++) {
+				messages.push(
+					uiNode(
+						"message",
+						{ key: `message-${item.id}-${i}`, variant: "auto", side: "start", author, continued: true },
+						[uiMd(parts[i]!)],
+					),
+				);
+			}
 			previous = author;
 		}
-		const live = this.s.live?.botId === this.s.selected && this.s.feedFor === this.s.selected ? this.s.live : null;
-		const liveNode = live && traceNode("trace-live", live.trace, true);
-		if (liveNode) {
-			messages.push(uiNode("message", { key: "message-live", variant: "auto", side: "start", author: name }, [liveNode]));
+		const pushTurn = this.linked(this.s.selected) ? liveTurnView(this.hub.bots[this.s.selected], shown) : null;
+		if (pushTurn) {
+			const kids: TspTreeNode[] = [];
+			const trace = traceNode(`trace-${pushTurn.key}`, pushTurn.trace, pushTurn.streaming);
+			if (trace) kids.push(trace);
+			if (pushTurn.text) kids.push(uiNode("md", { text: pushTurn.text, run: false, stream: pushTurn.streaming }));
+			messages.push(
+				uiNode(
+					"message",
+					{ key: `message-${pushTurn.key}`, variant: "auto", side: "start", author: name, continued: previous === name },
+					kids,
+				),
+			);
+		} else if (!this.linked(this.s.selected)) {
+			const live = this.s.live?.botId === this.s.selected && this.s.feedFor === this.s.selected ? this.s.live : null;
+			const liveNode = live && traceNode("trace-live", live.trace, true);
+			if (liveNode) {
+				messages.push(uiNode("message", { key: "message-live", variant: "auto", side: "start", author: name }, [liveNode]));
+			}
 		}
 
 		if (messages.length === 0) {
@@ -2029,8 +2229,23 @@ class TernBotHubApp {
 		const available = connected && state !== "native" && !this.s.busy && this.s.activeSheet === null;
 		const dock: TspTreeNode[] = [];
 
+		const working = workingText(this.hub.bots[this.s.selected]);
 		if (this.s.notice) {
 			dock.push(uiNode("shimmer", { key: "progress", text: this.s.notice }));
+		} else if (working) {
+			dock.push(
+				uiRow(
+					[
+						uiNode("shimmer", { key: "working-text", text: working, grow: 1 }),
+						uiButton("Stop", {
+							key: "working-stop",
+							title: "Stop this turn",
+							actions: { click: `stop:${this.s.selected}` },
+						}),
+					],
+					{ key: "working-row", role: "tb-working", gap: "xs", align: "center" },
+				),
+			);
 		} else if (this.s.lastError) {
 			dock.push(uiText([span(this.s.lastError, "error")], { key: "err-note" }));
 		} else if (state === "native") {

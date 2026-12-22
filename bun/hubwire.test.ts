@@ -1,0 +1,105 @@
+import { describe, expect, test } from "bun:test";
+import { linkDecision, linkDelay, liveTurnView, outboxProps, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
+import { applyBotEvent, emptyHubLive, type HubLive, queueSend } from "./live.ts";
+import type { TernBotEvent } from "./types.ts";
+
+let seq = 0;
+function feed(hub: HubLive, ...evs: TernBotEvent[]): HubLive {
+	for (const ev of evs) hub = applyBotEvent(hub, "b", { ...ev, v: 1, botId: "b", seq: ++seq, at: 1000 } as never);
+	return hub;
+}
+
+describe("splitReply", () => {
+	test("splits paragraphs into bubbles", () => {
+		expect(splitReply("Hi there.\n\nSecond one.\n\n\nThird.")).toEqual(["Hi there.", "Second one.", "Third."]);
+	});
+
+	test("keeps fenced code whole, blank lines included", () => {
+		const code = "```ts\nconst a = 1;\n\nconst b = 2;\n```";
+		expect(splitReply(`Look:\n\n${code}\n\nDone.`)).toEqual(["Look:", code, "Done."]);
+	});
+
+	test("keeps a loose list and a table whole", () => {
+		const list = "- one\n\n- two\n  more\n\n1. three";
+		const table = "| a | b |\n|---|---|\n| 1 | 2 |";
+		expect(splitReply(`Intro\n\n${list}\n\n${table}`)).toEqual(["Intro", list, table]);
+	});
+
+	test("caps bubbles, joining the rest into the last", () => {
+		const parts = splitReply(Array.from({ length: 9 }, (_, i) => `p${i}`).join("\n\n"));
+		expect(parts).toHaveLength(6);
+		expect(parts[5]).toBe("p5\n\np6\n\np7\n\np8");
+	});
+
+	test("one paragraph stays one bubble", () => {
+		expect(splitReply("Just this.\nOn two lines.")).toEqual(["Just this.\nOn two lines."]);
+	});
+});
+
+describe("link backoff", () => {
+	test("doubles from 250 ms to a 5 s cap", () => {
+		expect([0, 1, 2, 3, 4, 5, 9].map(linkDelay)).toEqual([250, 500, 1000, 2000, 4000, 5000, 5000]);
+	});
+
+	test("retries while the pid lives, sleeps when it is gone", () => {
+		expect(linkDecision(true, 2)).toEqual({ kind: "retry", delayMs: 1000 });
+		expect(linkDecision(false, 0)).toEqual({ kind: "sleep" });
+	});
+
+	test("maps runtime file names to bot ids", () => {
+		expect(runtimeIdFromFile("scout.json")).toBe("scout");
+		expect(runtimeIdFromFile("scout.sock")).toBeNull();
+		expect(runtimeIdFromFile(".tmp.json")).toBeNull();
+		expect(runtimeIdFromFile("hub-state.json")).toBeNull();
+		expect(runtimeIdFromFile(null)).toBeNull();
+	});
+});
+
+describe("live turn render model", () => {
+	test("tools then streamed text share one bubble keyed by msgId", () => {
+		let hub = feed(
+			emptyHubLive(),
+			{ type: "tool_start", toolCallId: "t1", name: "read", target: "a.ts" },
+			{ type: "tool_end", toolCallId: "t1", ok: true, took: 5 },
+			{ type: "text_delta", msgId: "m1", delta: "Hel", start: true },
+		);
+		hub = feed(hub, { type: "text_delta", msgId: "m1", delta: "lo" });
+		const view = liveTurnView(hub.bots.b, []);
+		expect(view).toEqual({
+			key: "turn-m1",
+			trace: { tools: [{ id: "t1", name: "read", target: "a.ts", status: "done" }] },
+			text: "Hello",
+			streaming: true,
+		});
+	});
+
+	test("reply_done ends the stream with authoritative text, then the thread copy replaces it", () => {
+		const hub = feed(
+			emptyHubLive(),
+			{ type: "text_delta", msgId: "m1", delta: "Hel", start: true },
+			{ type: "reply_done", msgId: "m1", text: "Hello!" },
+		);
+		expect(liveTurnView(hub.bots.b, [])).toMatchObject({ text: "Hello!", streaming: false });
+		expect(liveTurnView(hub.bots.b, [{ id: "m1", side: "start", text: "Hello!" }])).toBeNull();
+	});
+
+	test("a dropped reply removes the bubble", () => {
+		const hub = feed(
+			emptyHubLive(),
+			{ type: "text_delta", msgId: "m1", delta: "x", start: true },
+			{ type: "reply_done", msgId: "m1", text: "", dropped: true },
+		);
+		expect(liveTurnView(hub.bots.b, [])).toBeNull();
+	});
+
+	test("working row shows activity while linked and working", () => {
+		const hub = feed(emptyHubLive(), { type: "working", since: 1, phase: "tools", activity: "running bash" });
+		expect(workingText(hub.bots.b)).toBe("running bash");
+		expect(workingText(feed(hub, { type: "state", state: "idle" } as TernBotEvent).bots.b)).toBeNull();
+	});
+
+	test("pending send shows the live status line", () => {
+		const hub = queueSend(emptyHubLive(), "b", { clientId: "c1", text: "hi", createdAt: 0, phase: "waking" });
+		expect(outboxProps(hub.bots.b!.outbox[0]!)).toMatchObject({ pending: true, status: "Waking…" });
+	});
+});

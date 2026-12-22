@@ -316,7 +316,8 @@ export function listLiveRuntimes(): Record<string, TernBotRuntimeRecord> {
 	ensureDirs();
 	const out: Record<string, TernBotRuntimeRecord> = {};
 	for (const file of readdirSync(RUNTIME_DIR)) {
-		if (!file.endsWith(".json")) continue;
+		// hub-state.json is the Hub's saved state; reading it as a record would delete it.
+		if (!file.endsWith(".json") || file === "hub-state.json") continue;
 		const id = file.slice(0, -5);
 		const rec = readRuntimeRecord(id);
 		if (rec) out[id] = rec;
