@@ -212,6 +212,18 @@ if tern.bind then
 	tern.bind("cmd+shift+j", "plugin.ternbot.open_hub")
 end
 
+-- Phone and tablet: the Hub is the first thing shown when the app opens.
+if tern.runtime.os == "android" or tern.runtime.os == "ios" then
+	tern.on("window_start", function(cx)
+		openOrFocusHub(cx)
+	end)
+end
+
+-- One click to the Hub from any pane (widget bar's Plugin segments).
+tern.chrome.status(function(_pane)
+	return { { text = "Hub", icon = "sparkle", tone = "accent", command = "plugin.ternbot.open_hub" } }
+end)
+
 -- Palette: Open Primary Thread in TernBot session
 tern.command({
 	id = "open_primary",
