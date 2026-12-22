@@ -128,6 +128,12 @@ export function assignTreeIds(rootId: string, tree: TspTreeNode): TspNode {
 			const seg = seen === 0 ? base : `${base}-${seen}`;
 			return assignTreeIds(`${rootId}.${seg}`, child);
 		});
+		// `avatar` names a child by its key; Tern matches the child's full id.
+		const avatar = out.p?.avatar;
+		if (typeof avatar === "string") {
+			const at = tree.c.findIndex((child) => child.key === avatar);
+			if (at >= 0) out.p!.avatar = out.c[at]!.id;
+		}
 	}
 	return out;
 }

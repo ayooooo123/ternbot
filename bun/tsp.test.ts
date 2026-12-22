@@ -1,5 +1,15 @@
 import { expect, test } from "bun:test";
-import { reconcileRegions, type TspNode } from "./tsp.ts";
+import { assignTreeIds, reconcileRegions, type TspNode } from "./tsp.ts";
+
+test("a message's avatar key resolves to the avatar child's full id", () => {
+	const node = assignTreeIds("main.thread", {
+		k: "message",
+		p: { avatar: "av-1" },
+		c: [{ k: "avatar", key: "av-1" }, { k: "md", p: { text: "hi" } }],
+	});
+	expect(node.p?.avatar).toBe(node.c![0]!.id);
+	expect(node.c![0]!.id).toBe("main.thread.av-1");
+});
 
 const md = (text: string, extra: Record<string, unknown> = {}): TspNode =>
 	({ id: "m", k: "md", p: { text, ...extra } }) as TspNode;

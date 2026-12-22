@@ -1,7 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { linkDecision, linkDelay, liveTurnView, outboxProps, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
+import { linkDecision, linkDelay, liveTurnView, outboxProps, replyVariant, runtimeIdFromFile, splitReply, workingText } from "./hubwire.ts";
 import { applyBotEvent, emptyHubLive, type HubLive, queueSend } from "./live.ts";
 import type { TernBotEvent } from "./types.ts";
+
+describe("replyVariant", () => {
+	test("short texts are bubbles; code, tables or long parts stay prose", () => {
+		expect(replyVariant(splitReply("On it.\n\nBack in a bit."))).toBe("bubble");
+		expect(replyVariant(splitReply("Look:\n\n```ts\nx()\n```"))).toBe("auto");
+		expect(replyVariant(splitReply("| a | b |\n|---|---|"))).toBe("auto");
+		expect(replyVariant(["x".repeat(401)])).toBe("auto");
+	});
+});
 
 let seq = 0;
 function feed(hub: HubLive, ...evs: TernBotEvent[]): HubLive {
