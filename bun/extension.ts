@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
-import { readFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -54,6 +54,39 @@ const DEFAULT_SOUL = [
 	"No jokes or emoji inside code, commands, numbers, errors or bad news; facts stay exact.",
 ].join("\n");
 const SOUL_MAX = 4000;
+const SWEEPS_PATH = join(TERNBOT_DIR, "sweeps.jsonl");
+/** Owner phrases that usually mean a stored fact or rule is out of date (no model call). */
+export const CORRECTION_RE =
+	/\b(no longer|is down|is offline|not anymore|actually|we dropped|stopped using|instead of|use \S+ instead|do not use|don't use)\b/i;
+/** One sweep action, as it goes to sweeps.jsonl. */
+export interface SweepEntry {
+	ts: string;
+	trigger: string;
+	key?: string;
+	bank?: string;
+	id?: string;
+	action: string;
+	old_preview?: string;
+	replacement_id?: string;
+	reason?: string;
+}
+/** Appends one audit line for a correction sweep (user data, never shipped). */
+export function appendSweep(entry: SweepEntry): void {
+	mkdirSync(TERNBOT_DIR, { recursive: true });
+	appendFileSync(SWEEPS_PATH, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+}
+/** A `/correct <text>` prompt: the owner's correction, then the sweep steps to run before answering. */
+export function correctionPrompt(text: string): string {
+	return [
+		`[Owner correction] ${text}`,
+		"This corrects a stored fact or rule. Run the correction sweep before you answer:",
+		"1. Save the new fact with `retain`; its first line is `key: <dotted.key> | as_of: <YYYY-MM-DD> | source: owner`.",
+		"2. `recall` the key and 2-3 key terms. `read memory://<id>` each hit; judge it contradicts, agrees or unrelated.",
+		"3. For each row that contradicts: `memory_edit invalidate <id> --replacement_id <new-id>`. Never forget.",
+		"4. Grep AGENTS.md, rules/, soul/ and insights/ for the same terms. Edit insights/<bot>.md directly; propose a diff for AGENTS.md and rules/ instead.",
+		"5. Call `sweep_log` for each action: the old id, the replacement id and a one-line summary.",
+	].join("\n");
+}
 
 /** The bot's SOUL.md (`soul/<id>.md` in the TernBot folder; user data, never shipped), else the default. */
 function readSoul(id: string): string {
@@ -246,6 +279,8 @@ const AUTONOMY_CONTRACT = [
 	"- Work in isolated ovnfs checkouts, hand parallel sub-tasks to your own subagents, verify with evidence, open clean PRs, then chain to the next safe item in your queue.",
 	"- Report short BLUF milestones to @primary: Checked vs Not checked, plus PR or artifact links.",
 	"- Pause and escalate only for hard stops: spend or paid APIs; deploys, live service restarts or release tags; merges to main outside standing authority; destructive deletes; unauthorized physical devices; external sends.",
+	"- A fact you save to memory for the future starts with a key line: `key: <dotted.key> | as_of: <YYYY-MM-DD> | source: <owner|tool> | supersedes: <old-id>`. The same key means the same fact.",
+	"- When a fact changes, save the new one, then `memory_edit invalidate <old-id> --replacement_id <new-id>` on each contradicting row; never forget. Log each action with `sweep_log`.",
 ].join("\n");
 
 // Texting voice for the coordinator, after Poke (research doc 16): short, one voice, quiet by default.
@@ -484,6 +519,12 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	let quietTurn = false;
 	/** stay_quiet's optional emoji: the reply to this run's messages is that reaction. */
 	let quietReact: string | undefined;
+	/** Set by a correction prompt or an owner phrase; one turn's persona tail tells the bot to sweep. */
+	let correctionNudge = false;
+	/** Why the sweep started: "command" for /correct, "phrase" for the regex, "tool" for a bot's own sweep. */
+	let correctionTrigger: "command" | "phrase" | "tool" = "tool";
+	/** Receipt lines posted once at the end of the run. */
+	let sweepSummaries: string[] = [];
 	// Thinking and tool calls since the last reply; the Hub shows them live and on the reply.
 	const trace = new TraceBuilder();
 	let lastActivity: string | undefined;
@@ -695,7 +736,16 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		}
 		if (req.type === "prompt") {
 			try {
-				const content = buildOmpUserMessageContent(req.from, req.text ?? "", req.attachments);
+				const rawText = req.text ?? "";
+				const correct = req.from === "hub" ? /^\/correct\s+([\s\S]+)$/.exec(rawText.trim()) : null;
+				if (correct) {
+					correctionNudge = true;
+					correctionTrigger = "command";
+				} else if (req.from === "hub" && CORRECTION_RE.test(rawText)) {
+					correctionNudge = true;
+					correctionTrigger = "phrase";
+				}
+				const content = buildOmpUserMessageContent(req.from, correct ? correctionPrompt(correct[1]!) : rawText, req.attachments);
 				// An idle bot needs a plain prompt: a queued agent-attributed steer starts a turn
 				// without firing before_agent_start, so the persona, soul and hive never reach the model.
 				const queued = currentState === "working";
@@ -874,7 +924,12 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			seenIds.push(...seen);
 			emit({ type: "working", since: turn.since, phase: phase ?? "thinking", seen });
 		}
-		const tail = buildPersonaTail(role, botId);
+		let tail = buildPersonaTail(role, botId);
+		if (correctionNudge) {
+			correctionNudge = false;
+			tail +=
+				"\n[TernBot Correction] This message may correct a fact or rule: run the correction sweep (save the keyed fact, recall, invalidate contradicting rows with --replacement_id, log with sweep_log).";
+		}
 		const sp = event?.systemPrompt;
 		const base = Array.isArray(sp) ? sp : typeof sp === "string" ? [sp] : [];
 		let hive = "";
@@ -889,6 +944,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", async (_event, ctx) => {
 		quietTurn = false;
 		quietReact = undefined;
+		correctionTrigger = "tool";
 		if (role && isMainSession && ctx?.agent?.kind !== "sub") {
 			flushDelta();
 			turn = newTurn(turn.unseen);
@@ -1001,6 +1057,23 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			if (quietReact) emit({ type: "reaction", clientId, emoji: quietReact, on: true, by: "model" });
 		}
 		seenIds = [];
+		// One 🧹 receipt row for the correction sweep, when this run logged any action.
+		if (sweepSummaries.length > 0) {
+			const reg = loadRegistry(ctx?.cwd);
+			const bot = role === "bot" ? reg.bots[botId] : null;
+			const target = bot ?? reg.primary;
+			if ((role === "primary" || bot) && threadSessionFor(ctx, target.sessionId)) {
+				appendFeedItem(target.sessionId, {
+					botId: bot?.id ?? "primary",
+					author: bot?.name ?? "Primary",
+					icon: bot?.icon ?? "✨",
+					side: "start",
+					text: `🧹 ${sweepSummaries.join(" · ")}`.slice(0, 1024),
+					ternSession: target.ternSession,
+				});
+			}
+			sweepSummaries = [];
+		}
 	});
 
 	pi.on("tool_approval_requested", async (event, ctx) => {
@@ -1059,6 +1132,17 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	pi.on("input", async (event, ctx) => {
 		if (!role || !isMainSession) return;
 		const text = asString(event?.text) ?? "";
+		const correct = /^\/correct\s+([\s\S]+)$/.exec(text.trim());
+		if (correct) {
+			correctionNudge = true;
+			correctionTrigger = "command";
+			return { text: correctionPrompt(correct[1]!) };
+		}
+		if (!text.startsWith("@") && CORRECTION_RE.test(text)) {
+			correctionNudge = true;
+			correctionTrigger = "phrase";
+			return;
+		}
 		if (!text.startsWith("@")) return;
 		const reg = loadRegistry(ctx?.cwd);
 		const rawImages: Array<{ type?: string; data?: string; mimeType?: string }> = [];
@@ -1213,6 +1297,42 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	});
 
 	const z = pi.zod;
+	if (z && typeof pi.registerTool === "function") {
+		pi.registerTool({
+			name: "sweep_log",
+			label: "Log Correction Sweep",
+			description:
+				"Record one correction-sweep action in sweeps.jsonl and add it to this turn's 🧹 receipt row. Call it once per invalidated row, rule proposal or insight edit.",
+			parameters: z.object({
+				action: z.enum(["invalidate", "propose-rule", "insight", "log-only"]),
+				summary: z.string().describe("Short receipt text, e.g. 'Replaced 1 old note about build host order'."),
+				key: z.string().optional().describe("The fact's key line value, e.g. build.host.order"),
+				bank: z.string().optional(),
+				old_id: z.string().optional().describe("The memory id this action retires or changes"),
+				replacement_id: z.string().optional().describe("The new memory id that replaces old_id"),
+				old_preview: z.string().optional().describe("Short quote of the old text, for the audit log"),
+				reason: z.string().optional(),
+			}),
+			async execute(_id, params) {
+				const action = asString(params?.action) ?? "log-only";
+				const entry: SweepEntry = {
+					ts: new Date().toISOString(),
+					trigger: correctionTrigger,
+					action,
+					...(asString(params?.key) ? { key: asString(params?.key) } : {}),
+					...(asString(params?.bank) ? { bank: asString(params?.bank) } : {}),
+					...(asString(params?.old_id) ? { id: asString(params?.old_id) } : {}),
+					...(asString(params?.replacement_id) ? { replacement_id: asString(params?.replacement_id) } : {}),
+					...(asString(params?.old_preview) ? { old_preview: asString(params?.old_preview)?.slice(0, 200) } : {}),
+					...(asString(params?.reason) ? { reason: asString(params?.reason) } : {}),
+				};
+				appendSweep(entry);
+				const summary = asString(params?.summary);
+				if (summary) sweepSummaries.push(summary);
+				return { content: [{ type: "text", text: `Logged: ${action}` }], details: { ok: true } };
+			},
+		});
+	}
 	if (role === "primary" && z && typeof pi.registerTool === "function") {
 		pi.registerTool({
 			name: "stay_quiet",

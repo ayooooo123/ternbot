@@ -1,0 +1,116 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+// Loads extension.ts as Primary in a child process with a stub `pi`, sends one Hub
+// prompt, and prints: what the bot was given, the persona tail it built, the sweep
+// log it wrote, and the Hub thread it saved.
+const EXT = join(import.meta.dir, "extension.ts");
+const IPC = join(import.meta.dir, "ipc.ts");
+const SID = "01a29743-0000-4000-8000-00000000000a";
+let home: string;
+
+beforeEach(() => {
+	home = mkdtempSync(join(tmpdir(), "tb-sweep-"));
+	const tb = join(home, "ternbot");
+	mkdirSync(join(tb, "runtime"), { recursive: true });
+	mkdirSync(join(tb, "sock"), { recursive: true });
+	writeFileSync(
+		join(tb, "bots.json"),
+		JSON.stringify({ version: 1, primary: { sessionId: SID, cwd: home, ternSession: "TernBot" }, bots: {} }),
+	);
+	writeFileSync(
+		join(home, "host.ts"),
+		`
+const ext = (await import(process.env.EXT)).default;
+const handlers = {}, tools = {};
+const stub = new Proxy(function () {}, { get: () => stub, apply: () => stub });
+const sent = [];
+const pi = new Proxy({ on: (e, f) => (handlers[e] ??= []).push(f), registerTool: (d) => (tools[d.name] = d), zod: stub, sendUserMessage: (c) => sent.push(c) }, { get: (t, k) => (k in t ? t[k] : stub) });
+await ext(pi);
+const fire = async (e, ev, ctx) => { for (const f of handlers[e] ?? []) await f(ev, ctx); };
+const ctx = { cwd: process.cwd(), agent: { kind: "main" }, isIdle: () => true, hasPendingMessages: () => false,
+	sessionManager: { getSessionId: () => process.env.SID, getSessionFile: () => undefined } };
+await fire("session_start", {}, ctx);
+const { sendBotIpc } = await import(process.env.IPC);
+await Bun.sleep(100);
+await sendBotIpc("primary", { type: "prompt", from: "hub", clientId: "c1", text: process.env.TEXT });
+await fire("agent_start", {}, ctx);
+// before_agent_start runs once per handler list; re-fire only to read the built prompt.
+const sys = (await Promise.all((handlers.before_agent_start ?? []).map((f) => f({ reason: "prompt", systemPrompt: "" }, ctx)))).map((r) => r && r.systemPrompt ? r.systemPrompt.join("\\n") : "").join("\\n");
+if (process.env.LOG === "1") {
+	await tools.sweep_log.execute("s1", { action: "invalidate", summary: "Replaced 1 old note about build host order", key: "build.host.order", old_id: "8915e7b98ea9fcce", replacement_id: "newid001", old_preview: "phat first" });
+	await tools.sweep_log.execute("s2", { action: "propose-rule", summary: "1 rule change proposed" });
+}
+await fire("agent_end", {}, ctx);
+await Bun.sleep(100);
+console.log(JSON.stringify({ sent, sys }));
+process.exit(0);
+`,
+	);
+});
+afterEach(() => rmSync(home, { recursive: true, force: true }));
+
+function run(text: string, log = false): { sent: string[]; sys: string; sweeps: any[]; thread: string[] } {
+	const tb = join(home, "ternbot");
+	const res = Bun.spawnSync(["bun", join(home, "host.ts")], {
+		cwd: home,
+		env: {
+			...process.env,
+			HOME: home,
+			TERNBOT_DIR: tb,
+			TERNBOT_ROLE: "primary",
+			TERNBOT_BOT_ID: "",
+			TERNBOT_IDLE_SLEEP_MS: "60000",
+			EXT,
+			IPC,
+			SID,
+			TEXT: text,
+			LOG: log ? "1" : "0",
+		},
+		timeout: 15000,
+	});
+	const last = res.stdout.toString().trim().split("\n").at(-1) || "{}";
+	const out = JSON.parse(last);
+	const sweepsPath = join(tb, "sweeps.jsonl");
+	const file = join(tb, `feed-${SID}-start.json`);
+	return {
+		...out,
+		sweeps: existsSync(sweepsPath) ? readFileSync(sweepsPath, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [],
+		thread: existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).map((r: { text: string }) => r.text) : [],
+	};
+}
+
+test("/correct turns the owner's message into the sweep prompt and nudges the persona tail", () => {
+	const out = run("/correct The build host order is qotom-build first");
+	expect(out.sent.join("\n")).toContain("[Owner correction] The build host order is qotom-build first");
+	expect(out.sent.join("\n")).toContain("memory_edit invalidate <id> --replacement_id <new-id>");
+	expect(out.sent.join("\n")).not.toContain("/correct");
+	expect(out.sys).toContain("[TernBot Correction]");
+});
+
+test("a correction phrase nudges the tail without rewriting the message; a plain message does not", () => {
+	const phrase = run("The NUC is down, we dropped it");
+	expect(phrase.sys).toContain("[TernBot Correction]");
+	expect(phrase.sent.join("\n")).not.toContain("[Owner correction]");
+	const plain = run("what is the build host order?");
+	expect(plain.sys).not.toContain("[TernBot Correction]");
+	expect(plain.sys).toContain("[TernBot Primary Thread]");
+});
+
+test("sweep_log writes sweeps.jsonl and posts one 🧹 receipt row for the run", () => {
+	const out = run("ok", true);
+	expect(out.sweeps).toHaveLength(2);
+	expect(out.sweeps[0]).toMatchObject({
+		trigger: "tool",
+		action: "invalidate",
+		key: "build.host.order",
+		id: "8915e7b98ea9fcce",
+		replacement_id: "newid001",
+		old_preview: "phat first",
+	});
+	expect(out.sweeps[0].ts).toMatch(/^\d{4}-\d\d-\d\dT/);
+	const receipts = out.thread.filter((t) => t.startsWith("🧹 "));
+	expect(receipts).toEqual(["🧹 Replaced 1 old note about build host order · 1 rule change proposed"]);
+});
