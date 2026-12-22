@@ -37,9 +37,19 @@ const say = async (text) => {
 };
 await fire("session_start", {}, ctx);
 const events = [];
-const { subscribeBot } = await import(process.env.IPC);
+const { subscribeBot, sendBotIpc } = await import(process.env.IPC);
 subscribeBot("primary", (ev) => events.push(ev), () => {});
 await Bun.sleep(100);
+if (process.env.REACT) {
+	await sendBotIpc("primary", { type: "prompt", from: "hub", clientId: "c1", text: "ok do it" });
+	await fire("agent_start", {}, ctx);
+	await fire("before_agent_start", { reason: "prompt", systemPrompt: "" }, ctx);
+	await tools.stay_quiet.execute("q0", { reason: "a yes", react: process.env.REACT });
+	await fire("agent_end", {}, ctx);
+	await Bun.sleep(100);
+	console.log(JSON.stringify(events.filter((e) => e.type === "reaction" && e.by === "model").map((e) => e.clientId + e.emoji)));
+	process.exit(0);
+}
 await fire("agent_start", {}, ctx);
 if (process.env.QUIET === "1") await tools.stay_quiet.execute("q1", { reason: "just thanks" });
 await say("You're welcome!");
@@ -53,12 +63,12 @@ process.exit(0);
 });
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
-function run(quiet: boolean): { thread: string[]; pushed: string[] } {
+function run(quiet: boolean, react = ""): { thread: string[]; pushed: string[] } {
 	const tb = join(home, "ternbot");
 	const res = Bun.spawnSync(["bun", join(home, "host.ts")], {
 		cwd: home,
 		env: { ...process.env, HOME: home, TERNBOT_DIR: tb, TERNBOT_ROLE: "primary", TERNBOT_BOT_ID: "", TERN_PANE: "",
-			TERNBOT_IDLE_SLEEP_MS: "60000", EXT, IPC, SID, QUIET: quiet ? "1" : "0" },
+			TERNBOT_IDLE_SLEEP_MS: "60000", EXT, IPC, SID, QUIET: quiet ? "1" : "0", REACT: react },
 		timeout: 15000,
 	});
 	const file = join(tb, `feed-${SID}-start.json`);
@@ -70,6 +80,11 @@ test("stay_quiet drops that turn's reply from the Hub and the push stream; the n
 	const out = run(true);
 	expect(out.thread).toEqual(["Build is green."]);
 	expect(out.pushed).toEqual(["Build is green.", "Build is green."]);
+});
+
+test("stay_quiet with an emoji reacts on the owner's message; words are not a reaction", () => {
+	expect(run(true, "👍").pushed).toEqual(["c1👍"]);
+	expect(run(true, "yes").pushed).toEqual([]);
 });
 
 test("without stay_quiet both replies reach the Hub and the push stream", () => {
