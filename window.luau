@@ -29,7 +29,8 @@ local function isHubSurface(cx: WindowCx, paneId: number): boolean
 	return false
 end
 
-local function openOrFocusHub(cx: WindowCx): boolean
+-- Focuses an existing Hub pane; never opens one.
+local function focusHub(cx: WindowCx): boolean
 	local fallback: number? = nil
 	-- Prefer an existing PTY TSP Hub tab (supports native iOS/Android/Web + picker & OSC 5522 paste).
 	for _, pane in cx.session:panes() do
@@ -44,6 +45,13 @@ local function openOrFocusHub(cx: WindowCx): boolean
 	end
 	if fallback then
 		cx.layout:focus(fallback)
+		return true
+	end
+	return false
+end
+
+local function openOrFocusHub(cx: WindowCx): boolean
+	if focusHub(cx) then
 		return true
 	end
 	-- Open the native PTY TSP Hub on the connected host (works from Mac, iOS, Android, and Web).
@@ -213,10 +221,21 @@ if tern.bind then
 end
 
 -- Phone and tablet: the Hub is the first thing shown when the app opens.
+-- window_start can fire before the host's panes sync in, so this only focuses
+-- an existing Hub (never opens a duplicate or toasts), and keeps looking as
+-- panes and their titles arrive until it finds one once.
 if tern.runtime.os == "android" or tern.runtime.os == "ios" then
+	local seekingHub = false
 	tern.on("window_start", function(cx)
-		openOrFocusHub(cx)
+		seekingHub = not focusHub(cx)
 	end)
+	local function seek(_ev, cx)
+		if seekingHub and focusHub(cx) then
+			seekingHub = false
+		end
+	end
+	tern.on("pane_created", seek)
+	tern.on("title", seek)
 end
 
 -- One click to the Hub from any pane (widget bar's Plugin segments).
