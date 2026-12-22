@@ -334,7 +334,7 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 			"Stay on your assigned autoresearch/* branch; switching branches detaches the loop.",
 		);
 	}
-	return lines.join("\n");
+	return lines.filter(Boolean).join("\n");
 }
 
 async function spawnBotTab(
