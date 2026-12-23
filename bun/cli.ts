@@ -10,6 +10,7 @@ import {
 	resolveAttachments,
 } from "./attachments.ts";
 import { liveSessionFile, matchesBotSession } from "./feed.ts";
+import { checkForward, forwardText, resolveTarget } from "./forward.ts";
 import { applyHygieneRetire, renderHygieneReport, scanHygiene } from "./hygiene.ts";
 import { sendBotIpc } from "./ipc.ts";
 import {
@@ -531,8 +532,12 @@ if (cmd === "attach-recent") {
 	process.exit(0);
 }
 
-if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
+// `forward <bot> <text> --from <botId> [--attach PATH]...` is `send` with a provenance marker and a one-hop guard.
+if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
+	const forwarding = cmd === "forward";
+	const carries = cmd === "send" || forwarding;
 	const botId = args[0] || "";
+	let fromId = "";
 	const rawAttachPaths: string[] = [];
 	const textParts: string[] = [];
 	let restOnly = false;
@@ -551,7 +556,12 @@ if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
 			clientId = args[++i];
 			continue;
 		}
-		if (!restOnly && cmd === "send" && token === "--attach") {
+		if (!restOnly && forwarding && token === "--from") {
+			const raw = (args[++i] || "").trim().replace(/^@/, "");
+			fromId = raw ? normalizeBotId(raw) : "";
+			continue;
+		}
+		if (!restOnly && carries && token === "--attach") {
 			if (!args[i + 1]) {
 				printJson({ ok: false, error: "--attach requires a file path" });
 				process.exit(1);
@@ -560,21 +570,36 @@ if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
 			i++;
 			continue;
 		}
-		if (!restOnly && cmd === "send" && token.startsWith("--attach=")) {
+		if (!restOnly && carries && token.startsWith("--attach=")) {
 			rawAttachPaths.push(token.slice("--attach=".length));
 			continue;
 		}
 		textParts.push(token);
 	}
-	const text = textParts.join(" ").trim();
+	let text = textParts.join(" ").trim();
 	const reg = loadRegistry();
-	const bot = botId === "primary" ? null : resolveBotByToken(botId, reg);
-	if (botId !== "primary" && !bot) {
+	const target = resolveTarget(botId, reg);
+	if (forwarding) {
+		if (!fromId) {
+			printJson({ ok: false, error: "forward needs --from <botId>" });
+			process.exit(1);
+		}
+		const refused = checkForward(fromId, target, text, rawAttachPaths.length);
+		if (refused) {
+			printJson({ ok: false, error: refused, ...(refused === "unknown_target" ? { target: botId } : {}) });
+			process.exit(1);
+		}
+		text = forwardText(fromId, text);
+	}
+	if (!target) {
 		printJson({ ok: false, error: `Unknown bot: ${botId}` });
 		process.exit(1);
 	}
-	const targetId = bot ? bot.id : "primary";
-	const targetCwd = bot?.cwd ?? reg.primary.cwd;
+	const bot = target.bot;
+	const targetId = target.id;
+	const sender = forwarding ? fromId : "hub";
+	// A forwarder passes its own paths; resolve them where it runs, not in the target's folder.
+	const targetCwd = forwarding ? process.cwd() : (bot?.cwd ?? reg.primary.cwd);
 	const rt = readRuntimeRecord(targetId);
 
 	if (cmd === "stop") {
@@ -619,7 +644,7 @@ if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
 				targetId,
 				{
 					type: "prompt",
-					from: "hub",
+					from: sender,
 					text,
 					...(attachments.length > 0 ? { attachments } : {}),
 					deliverAs: "steer",
@@ -637,7 +662,7 @@ if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
 		}
 	} else {
 		requireClosed(targetId, (bot ?? reg.primary).sessionId);
-		const wakePrompt = attachments.length > 0 ? buildPromptText("hub", text, attachments) : text;
+		const wakePrompt = attachments.length > 0 ? buildPromptText(sender, text, attachments) : text;
 		const launchArgs = targetId === "primary" ? ["primary"] : ["bot", targetId];
 		for (const att of attachments) {
 			if (att.kind === "image") launchArgs.push("--attach", att.path);
@@ -660,7 +685,7 @@ if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
 	appendFeedItem(receiptSession, {
 		...(clientId ? { id: clientId } : {}),
 		botId: targetId,
-		author: `You → @${targetId}`,
+		author: forwarding ? `@${fromId} → @${targetId}` : `You → @${targetId}`,
 		icon: bot?.icon ?? "✨",
 		side: "end",
 		text,
@@ -668,7 +693,7 @@ if (cmd === "send" || cmd === "stop" || cmd === "sleep") {
 		ternSession: bot?.ternSession ?? reg.primary.ternSession,
 	});
 
-	printJson(result);
+	printJson(forwarding ? { ...result, forwarded: true, from: fromId } : result);
 	process.exit(0);
 }
 

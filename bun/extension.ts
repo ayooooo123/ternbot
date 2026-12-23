@@ -43,6 +43,7 @@ import type {
 	TernBotWorkPhase,
 } from "./types.ts";
 import { hiveContextFor, PRIMARY_ID } from "./hive.ts";
+import { MISROUTE_RULE, peerRoster, resolveTarget } from "./forward.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = join(TERNBOT_DIR, "cli.ts");
@@ -342,6 +343,8 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 			`[TernBot Specialist: ${botId}]`,
 			"Keep responses concise, structured, and mobile-friendly.",
 			AUTONOMY_CONTRACT,
+			`Peer bots (id: scope):\n${peerRoster(reg, botId)}`,
+			MISROUTE_RULE,
 			readSoul(botId),
 			insightsBlock(readInsights(botId)),
 		]
@@ -354,6 +357,8 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 		bot.role,
 		"Keep replies concise and mobile-friendly: BLUF first, collapsible details, explicit Checked vs Not checked.",
 		AUTONOMY_CONTRACT,
+		`Peer bots (id: scope):\n${peerRoster(reg, bot.id)}`,
+		MISROUTE_RULE,
 		readSoul(bot.id),
 		insightsBlock(readInsights(bot.id)),
 	];
@@ -395,6 +400,20 @@ async function spawnBotTab(
 		await execFileAsync(LAUNCHER_PATH, args, { timeout: 10000 });
 		return { ok: true };
 	} catch (err) {
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
+}
+
+/** Runs `bun cli.ts …` and returns its JSON line; a failed run still returns its `{ ok:false, error }`. */
+async function runCliJson(argv: string[], cwd: string, timeout: number): Promise<Record<string, any>> {
+	try {
+		const { stdout } = await execFileAsync("bun", argv, { cwd, timeout });
+		return JSON.parse(stdout.trim().split("\n").at(-1) || "{}");
+	} catch (err) {
+		const out = (err as { stdout?: string }).stdout;
+		try {
+			if (out) return JSON.parse(out.trim().split("\n").at(-1) || "{}");
+		} catch {}
 		return { ok: false, error: err instanceof Error ? err.message : String(err) };
 	}
 }
@@ -1356,6 +1375,31 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			},
 		});
 	}
+	if (role === "bot" && z && typeof pi.registerTool === "function") {
+		pi.registerTool({
+			name: "bot_forward",
+			label: "Forward to Bot",
+			description:
+				"Forward a misrouted owner message (verbatim) plus its attachment paths to the bot it belongs to, or `primary` when unsure. One hop only: refuses texts already marked [Forwarded from ...] and forwarding to yourself.",
+			parameters: z.object({
+				bot: z.string().describe("Target bot id, or primary"),
+				message: z.string().default("").describe("The owner's original message, verbatim"),
+				attachments: z.array(z.string()).optional().describe("The owner's original file or image paths"),
+			}),
+			async execute(_id, params, _signal, _onUpdate, ctx) {
+				const argv = [CLI_PATH, "forward", asString(params.bot) ?? "", "--from", botId];
+				for (const p of Array.isArray(params.attachments) ? params.attachments : []) {
+					if (typeof p === "string" && p) argv.push("--attach", p);
+				}
+				argv.push("--", asString(params.message) ?? "");
+				const res = await runCliJson(argv, ctx?.cwd || process.cwd(), 20000);
+				const text = res.ok
+					? `Forwarded to @${res.botId ?? asString(params.bot)}. Tell the owner in one line where it went.`
+					: `Not forwarded: ${res.error ?? "unknown error"}`;
+				return { content: [{ type: "text", text }], details: res };
+			},
+		});
+	}
 	if (role && z && typeof pi.registerTool === "function") {
 		pi.registerTool({
 			name: "bot_spawn",
@@ -1400,6 +1444,19 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			async execute(_id, params, _signal, _onUpdate, ctx) {
 				const reg = loadRegistry(ctx?.cwd);
 				const botToken = asString(params.bot) ?? "";
+				if (resolveTarget(botToken, reg)?.id === "primary") {
+					if (role === "primary") {
+						return { content: [{ type: "text", text: "You are primary." }], details: { ok: false, error: "same_bot" } };
+					}
+					const argv = [CLI_PATH, "send", "primary"];
+					for (const p of Array.isArray(params.attachments) ? params.attachments : []) {
+						if (typeof p === "string" && p) argv.push("--attach", p);
+					}
+					argv.push("--", `[from @${botId}] ${asString(params.message) ?? ""}`.trim());
+					const res = await runCliJson(argv, ctx?.cwd || process.cwd(), 20000);
+					const text = res.ok ? "Sent to ✨ **Primary** (`@primary`)." : `Delivery failed to Primary: ${res.error ?? "unknown error"}`;
+					return { content: [{ type: "text", text }], details: res };
+				}
 				const bot = resolveBotByToken(botToken, reg);
 				if (!bot) {
 					return { content: [{ type: "text", text: `Unknown bot: ${botToken}` }], details: { ok: false } };
