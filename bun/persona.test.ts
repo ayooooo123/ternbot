@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -112,6 +112,34 @@ test("specialists get a compact peer roster and the misroute rule; primary does 
 	const roster = tail.slice(tail.indexOf("Peer bots"), tail.indexOf("Misrouted messages"));
 	expect(roster.length).toBeLessThanOrEqual(2450);
 	expect(buildPersonaTail("primary", "primary")).not.toContain("bot_forward");
+});
+
+test("a soul edit reaches the next turn's tail without a restart", () => {
+	// Own process: registry.ts pins TERNBOT_DIR to the first importer.
+	const tb = mkdtempSync(join(tmpdir(), "tb-soul-"));
+	mkdirSync(join(tb, "soul"));
+	const soul = JSON.stringify(join(tb, "soul", "primary.md"));
+	const script = `
+const ext = await import(${JSON.stringify(join(import.meta.dir, "extension.ts"))});
+const { writeFileSync: wr } = await import("node:fs");
+wr(${soul}, "Voice: soul-v1");
+const one = ext.buildPersonaTail("primary", "primary");
+wr(${soul}, "Voice: soul-v2");
+console.log(JSON.stringify({ one, two: ext.buildPersonaTail("primary", "primary") }));
+`;
+	const res = Bun.spawnSync(["bun", "-e", script], {
+		env: { ...process.env, HOME: tb, TERNBOT_DIR: tb, TERNBOT_ROLE: "", TERNBOT_BOT_ID: "" },
+		timeout: 15000,
+	});
+	rmSync(tb, { recursive: true, force: true });
+	const out = JSON.parse(res.stdout.toString());
+	expect(out.one).toContain("soul-v1");
+	expect(out.two).toContain("soul-v2");
+	expect(out.two).not.toContain("soul-v1");
+});
+
+test("primary hides fleet plumbing unless asked", () => {
+	expect(buildPersonaTail("primary", "primary")).toContain("never mention delivery receipts");
 });
 
 test("primary texts in a short chat voice; specialists keep their report style", () => {

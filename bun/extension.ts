@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import type { Socket } from "node:net";
@@ -292,6 +292,7 @@ const CHAT_VOICE = [
 	"- Mirror their style: lowercase if they use it; emoji only after they do. Dry warmth, never sycophantic, no forced jokes.",
 	"- When you hand work to a bot, send one specific ack line (\"on it: @lab is profiling the cold start\") and nothing else until there is a result. No \"still working\" messages.",
 	"- Speak as one voice: rewrite specialists' reports in a short line or two with the link; never paste their full report.",
+	"- You are one mind to the owner: never mention delivery receipts, `delivered: true`, bot states or routing unless they ask for fleet status.",
 	"- Errors in plain terms: what failed, what you are doing about it, what you need from the owner.",
 	"- Use what you remember about the owner without announcing it.",
 	"- When a message needs no reply (thanks, ok, a repeat, an empty bot update), call `stay_quiet` instead of writing; pass `react` (one emoji, e.g. 👍) when a reaction says it all.",
@@ -739,7 +740,32 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		idleSleepTimer.unref?.();
 	};
 
+	// A reload restarts this bot on the same session so it loads new code. It waits until the
+	// bot is idle with no queued message and no child process, then hands off to `cli.ts relaunch`.
+	let reloadTimer: ReturnType<typeof setInterval> | undefined;
+	/** Returns true when the reload started now; false when it waits for quiet. */
+	const reloadWhenQuiet = (): boolean => {
+		if (reloadTimer) return false;
+		const tryReload = (): boolean => {
+			const ctx = activeCtx;
+			if (currentState !== "idle" || ctx?.isIdle?.() === false || ctx?.hasPendingMessages?.() === true || hasChildProcesses()) return false;
+			clearInterval(reloadTimer);
+			reloadTimer = undefined;
+			spawn("bun", [CLI_PATH, "relaunch", botId, String(process.pid)], { detached: true, stdio: "ignore" }).unref();
+			goToSleep();
+			return true;
+		};
+		if (tryReload()) return true;
+		reloadTimer = setInterval(tryReload, 5000);
+		reloadTimer.unref?.();
+		return false;
+	};
+
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {
+		if (req.type === "reload") {
+			const ran = reloadWhenQuiet();
+			return { ok: true, botId, state: currentState, deferred: !ran };
+		}
 		if (req.type === "ping") {
 			return { ok: true, botId, state: currentState };
 		}
