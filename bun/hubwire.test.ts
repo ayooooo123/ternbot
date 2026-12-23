@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
 import {
+	approvalReply,
 	canRetireHygiene,
 	hygieneKindLabel,
 	hygieneQueue,
 	linkDecision,
+	openApproval,
 	linkDelay,
 	liveTurnView,
 	openAsk,
@@ -174,5 +176,20 @@ describe("hygiene cards", () => {
 		expect(hygieneKindLabel("rule-drift")).toBe("Rule drift");
 		expect(hygieneKindLabel("junk")).toBe("Junk");
 		expect(hygieneKindLabel("bloat")).toBe("Insights");
+	});
+});
+
+describe("approval cards", () => {
+	const row = (side: "start" | "end", approval?: { action: string; draft: string }) => ({ side, approval });
+	test("the newest unanswered draft is open; an owner reply after it closes it", () => {
+		const draft = row("start", { action: "email to Sam", draft: "Hi Sam" });
+		expect(openApproval([row("end"), draft])).toBe(draft);
+		expect(openApproval([row("end"), draft, row("start")])).toBe(draft);
+		expect(openApproval([draft, row("end")])).toBeNull();
+		expect(openApproval([row("start"), row("end")])).toBeNull();
+	});
+	test("send and cancel replies name the action and say what to do", () => {
+		expect(approvalReply("send", "merge PR #36")).toBe("Approved: merge PR #36. Go ahead exactly as drafted.");
+		expect(approvalReply("cancel", "merge PR #36")).toBe("Cancelled: merge PR #36. Do not do it.");
 	});
 });

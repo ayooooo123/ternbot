@@ -146,3 +146,10 @@ test("primary texts in a short chat voice; specialists keep their report style",
 	expect(buildPersonaTail("primary", "primary")).toContain("Match the owner's length");
 	expect(buildPersonaTail("bot", "scout")).not.toContain("Chat voice");
 });
+
+test("primary screens specialist updates and drafts outward actions for approval", () => {
+	const tail = buildPersonaTail("primary", "primary");
+	expect(tail).toContain("is a specialist update, not the owner");
+	expect(tail).toContain("Progress notes, acks and repeats get `stay_quiet`");
+	expect(tail).toContain("call `draft_for_approval`");
+});

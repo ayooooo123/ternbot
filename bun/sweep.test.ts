@@ -45,6 +45,9 @@ const sys = (await Promise.all((handlers.before_agent_start ?? []).map((f) => f(
 		await tools.sweep_log.execute("s1", { action: "invalidate", summary: "Replaced 1 old note about build host order", key: "build.host.order", old_id: "mem-old-001", replacement_id: "mem-new-002", old_preview: "host-a first" });
 		await tools.sweep_log.execute("s2", { action: "propose-rule", summary: "1 rule change proposed" });
 	}
+	if (process.env.DRAFT === "1") {
+		await tools.draft_for_approval.execute("d1", { action: "email to Sam", draft: "Hi Sam, Friday works." }, undefined, undefined, ctx);
+	}
 	await fire("agent_end", {}, ctx);
 	await Bun.sleep(100);
 	if (process.env.SECOND) {
@@ -79,6 +82,7 @@ function run(text: string, log = false, second = ""): { sent: string[]; sys: str
 			TEXT: text,
 			SECOND: second,
 			LOG: log ? "1" : "0",
+			DRAFT: process.env.TB_TEST_DRAFT ?? "0",
 		},
 		timeout: 15000,
 	});
@@ -125,6 +129,19 @@ test("sweep_log writes sweeps.jsonl and posts one 🧹 receipt row for the run",
 	const receipts = out.thread.filter((t) => t.startsWith("🧹 "));
 	expect(receipts).toEqual(["🧹 Replaced 1 old note about build host order · 1 rule change proposed"]);
 	expect(out.pushed).toContain("🧹 Replaced 1 old note about build host order · 1 rule change proposed");
+});
+
+test("draft_for_approval saves an approval card to the Hub thread and pushes it live", () => {
+	process.env.TB_TEST_DRAFT = "1";
+	try {
+		const out = run("draft the email to Sam");
+		const text = "**Approve: email to Sam**\n\nHi Sam, Friday works.";
+		expect(out.pushed).toContain(text);
+		const rows = JSON.parse(readFileSync(join(home, "ternbot", `feed-${SID}-start.json`), "utf8"));
+		expect(rows.find((r: { text: string }) => r.text === text)?.approval).toEqual({ action: "email to Sam", draft: "Hi Sam, Friday works." });
+	} finally {
+		delete process.env.TB_TEST_DRAFT;
+	}
 });
 
 test("sweeps.jsonl records the trigger that started the run, and a later plain turn is a tool sweep", () => {

@@ -110,6 +110,8 @@ export interface TernBotFeedItem {
 	receipt?: TernBotReceipt;
 	/** The thinking and tool calls of the run that led to this reply (bot side only, bounded). */
 	trace?: TernBotTrace;
+	/** A draft of an outward action that waits for the owner's Send, Edit or Cancel. */
+	approval?: { action: string; draft: string };
 }
 
 export type TernBotToolStatus = "running" | "done" | "error";
