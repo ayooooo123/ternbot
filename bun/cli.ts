@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { execFileSync } from "node:child_process";
-import { statSync, writeFileSync, writeSync } from "node:fs";
+import { existsSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import {
 	buildPromptText,
@@ -26,6 +26,7 @@ import {
 	removeRuntimeRecord,
 	resolveBotByToken,
 	saveRegistry,
+	socketPathFor,
 } from "./registry.ts";
 import { buildSnapshot, inspectTern, savedChat, TERN_BIN } from "./snapshot.ts";
 import { getSuggestions } from "./suggest.ts";
@@ -83,11 +84,18 @@ function requireClosed(botId: string, sessionId: string): void {
 }
 
 /** A runtime record counts only while its bot answers on its socket: after a reboot its pid can belong to another process. */
-async function liveRuntime(botId: string) {
+async function liveRuntime(botId: string, sessionId?: string) {
 	const rec = readRuntimeRecord(botId);
 	if (!rec) return null;
 	if ((await sendBotIpc(botId, { type: "ping" }, 1500)).ok) return rec;
-	removeRuntimeRecord(botId);
+	// Keep the runtime record while the bot's Tern tab is still open so launcher.sh
+	// keeps its duplicate-launch guard; only clear orphaned/post-reboot records.
+	const { panes, inspected } = inspectTern();
+	const hasOpenTab =
+		inspected &&
+		((rec.ternPane ? panes.some((p) => String(p.pane) === rec.ternPane) : false) ||
+			(sessionId ? Boolean(savedChat(panes, botId, sessionId)) : false));
+	if (!hasOpenTab) removeRuntimeRecord(botId, rec.pid);
 	return null;
 }
 
@@ -108,7 +116,7 @@ type ReconnectResult =
 // A tab Tern restored before TernBot loaded runs the bot's session without its IPC.
 // Once the tab is quiet, close it and start the bot again on the same session.
 async function reconnectBot(botId: string, sessionId: string, launchIfNoTab: boolean): Promise<ReconnectResult> {
-	if (await liveRuntime(botId)) return { ok: true, botId, alreadyLive: true };
+	if (await liveRuntime(botId, sessionId)) return { ok: true, botId, alreadyLive: true };
 	const { panes, inspected } = inspectTern();
 	if (!inspected) return { ok: false, botId, error: "Could not check open tabs in Tern." };
 	const mine = panes.filter((p) => matchesBotSession(p.omp_session_file, { botId, sessionId }, botId));
@@ -122,18 +130,25 @@ async function reconnectBot(botId: string, sessionId: string, launchIfNoTab: boo
 		execFileSync(TERN_BIN, ["close", String(pane.pane)], { timeout: 5000, stdio: "ignore" });
 		const gone = await waitFor(() => !inspectTern().panes.some((p) => p.pane === pane.pane), 10_000);
 		if (!gone) return { ok: false, botId, error: "The old tab did not close. Close it in Tern, then wake the bot." };
+		removeRuntimeRecord(botId);
 	}
-	const block = execFileSync(LAUNCHER_PATH, ["bot", botId], { encoding: "utf8", timeout: 15000 }).trim();
+	const launchArgs = botId === "primary" ? ["primary"] : ["bot", botId];
+	const block = execFileSync(LAUNCHER_PATH, launchArgs, { encoding: "utf8", timeout: 15000 }).trim();
 	return { ok: true, botId, reconnected: true, block };
 }
 
 if (cmd === "reconnect") {
-	const bot = resolveBotByToken(args[0] || "", loadRegistry());
-	if (!bot) {
+	const reg = loadRegistry();
+	const token = (args[0] || "").trim().replace(/^@/, "");
+	const target =
+		token.toLowerCase() === "primary"
+			? { id: "primary", sessionId: reg.primary.sessionId }
+			: resolveBotByToken(token, reg);
+	if (!target) {
 		printJson({ ok: false, error: `Unknown bot: ${args[0] || ""}` });
 		process.exit(1);
 	}
-	const res = await reconnectBot(bot.id, bot.sessionId, true);
+	const res = await reconnectBot(target.id, target.sessionId, true);
 	printJson(res);
 	process.exit(res.ok ? 0 : 1);
 }
@@ -693,6 +708,10 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 		process.exit(1);
 	}
 	const receiptSession = bot?.sessionId ?? reg.primary.sessionId;
+	if (rt && !existsSync(socketPathFor(targetId))) {
+		printJson({ ok: false, error: `Socket not found for bot "${targetId}"` });
+		process.exit(1);
+	}
 	// Written before delivery so a bot that starts its run first can still raise it.
 	if (clientId) markReceipts(receiptSession, [clientId], "sent");
 	let result;

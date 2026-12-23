@@ -951,8 +951,8 @@ class TernBotHubApp {
 
 	private async retryReconnects(): Promise<void> {
 		for (const id of this.reconnectPending) {
-			const bot = findBot(this.s.bots, id);
-			if (!bot || bot.state !== "native") {
+			const state = id === "primary" ? this.s.primary?.state : findBot(this.s.bots, id)?.state;
+			if (state !== "native") {
 				this.reconnectPending.delete(id);
 				continue;
 			}
@@ -1271,11 +1271,13 @@ class TernBotHubApp {
 			// The failed bubble keeps the text and offers Retry, so nothing is lost.
 			out.phase = "failed";
 			out.error = error ?? "Not delivered";
+			if (out.botId === this.s.selected) this.s.lastError = out.error;
 			this.hub = markFailed(this.hub, out.botId, out.clientId);
 			this.render();
 			return;
 		}
 		out.phase = "delivered";
+		if (out.botId === this.s.selected) this.s.lastError = null;
 		this.hub = markDelivered(this.hub, out.botId, out.clientId);
 		this.render();
 		this.ensureLink(out.botId);

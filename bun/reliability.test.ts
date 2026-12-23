@@ -193,3 +193,122 @@ ${afterStart}
 		await owner.exited;
 	}
 }, 20000);
+
+test("startBotSocketServer self-heals an externally unlinked socket without stealing another holder's socket", async () => {
+	const script = join(home, "heal-check.ts");
+	writeFileSync(
+		script,
+		`
+import { existsSync, rmSync } from "node:fs";
+import { sendBotIpc, startBotSocketServer } from ${JSON.stringify(IPC)};
+
+const first = startBotSocketServer("alpha", () => ({ ok: true, botId: "alpha", state: "idle" }));
+await Bun.sleep(40);
+rmSync(first.socketPath, { force: true });
+const goneBeforeHeal = !existsSync(first.socketPath);
+const healed = first.ensureListening();
+await Bun.sleep(40);
+const pingAfterHeal = await sendBotIpc("alpha", { type: "ping" }, 1500);
+
+// Now a second holder takes over the path; first.ensureListening() must not overwrite it.
+const second = startBotSocketServer("alpha", () => ({ ok: true, botId: "alpha", state: "working" }));
+await Bun.sleep(40);
+const firstStillOwns = first.ensureListening();
+const pingSecond = await sendBotIpc("alpha", { type: "ping" }, 1500);
+first.close();
+second.close();
+console.log(JSON.stringify({ goneBeforeHeal, healed, pingAfterHeal, firstStillOwns, pingSecond }));
+`,
+	);
+	const res = Bun.spawnSync(["bun", script], {
+		cwd: home,
+		env: { ...process.env, HOME: home, TERNBOT_DIR: tb },
+		timeout: 15000,
+	});
+	expect(res.exitCode).toBe(0);
+	const parsed = JSON.parse(res.stdout.toString().trim());
+	expect(parsed.goneBeforeHeal).toBe(true);
+	expect(parsed.healed).toBe(true);
+	expect(parsed.pingAfterHeal).toMatchObject({ ok: true, state: "idle" });
+	expect(parsed.firstStillOwns).toBe(false);
+	expect(parsed.pingSecond).toMatchObject({ ok: true, state: "working" });
+});
+
+test("cli.ts reconnect supports primary, preserves runtime guard while tab is busy, and send does not write stale sent receipt when socket is missing", () => {
+	const PRIMARY_SID = "11111111-1111-4111-8111-111111111111";
+	const logFile = join(home, "calls.log");
+	const panesFile = join(home, "panes.json");
+	const fakeTern = join(home, "fake-tern");
+	const fakeLauncher = join(tb, "launcher.sh");
+	writeFileSync(
+		fakeTern,
+		`#!/bin/sh
+if [ "$1" = "inspect" ]; then cat "${panesFile}"; exit 0; fi
+if [ "$1" = "close" ]; then
+  echo "close $2" >> "${logFile}"
+  printf '{"sessions":[],"panes":[]}' > "${panesFile}"
+  exit 0
+fi
+exit 0
+`,
+	);
+	chmodSync(fakeTern, 0o755);
+	writeFileSync(fakeLauncher, `#!/bin/sh\necho "launch $*" >> "${logFile}"\necho "999"\n`);
+	chmodSync(fakeLauncher, 0o755);
+
+	writeFileSync(
+		join(tb, "bots.json"),
+		JSON.stringify({
+			version: 1,
+			primary: { sessionId: PRIMARY_SID, cwd: home, ternSession: "TernBot" },
+			bots: {},
+		}),
+	);
+	writeFileSync(
+		join(tb, "runtime", "primary.json"),
+		JSON.stringify({
+			botId: "primary",
+			role: "primary",
+			sessionId: PRIMARY_SID,
+			pid: process.pid,
+			ternPane: "42",
+			cwd: home,
+			socketPath: join(tb, "sock", "primary.sock"),
+			state: "working",
+			updatedAt: new Date().toISOString(),
+		}),
+	);
+	const sessionPath = join(home, ".omp", "agent", "sessions", "ternbot", "primary", `2026-12-23_${PRIMARY_SID}.jsonl`);
+	writeFileSync(
+		panesFile,
+		JSON.stringify({
+			sessions: [],
+			panes: [{ pane: 42, exited: null, hibernated: false, working: true, quiet_ms: 500, omp_session_file: sessionPath }],
+		}),
+	);
+	const env = { ...process.env, HOME: home, TERNBOT_DIR: tb, TERN_BIN: fakeTern, TERNBOT_BOT_ID: "" };
+
+	// 1. Sending to a live bot whose socket is missing fails cleanly without leaving a stale "sent" receipt.
+	const sendRes = Bun.spawnSync(["bun", CLI, "send", "primary", "--client-id", "test-client-1234", "--", "hello"], { cwd: home, env });
+	expect(sendRes.exitCode).toBe(1);
+	expect(JSON.parse(sendRes.stdout.toString())).toMatchObject({ ok: false, error: 'Socket not found for bot "primary"' });
+	expect(existsSync(join(tb, "receipts-" + PRIMARY_SID + ".json"))).toBe(false);
+
+	// 2. Reconnect primary while busy returns waiting: true AND preserves runtime/primary.json so launcher.sh keeps its guard.
+	const busyRec = Bun.spawnSync(["bun", CLI, "reconnect", "primary"], { cwd: home, env });
+	expect(JSON.parse(busyRec.stdout.toString())).toMatchObject({ ok: false, botId: "primary", waiting: true });
+	expect(existsSync(join(tb, "runtime", "primary.json"))).toBe(true);
+
+	// 3. Once quiet, reconnect primary closes the pane, clears runtime, and launches ["primary"].
+	writeFileSync(
+		panesFile,
+		JSON.stringify({
+			sessions: [],
+			panes: [{ pane: 42, exited: null, hibernated: false, working: false, quiet_ms: 120_000, omp_session_file: sessionPath }],
+		}),
+	);
+	const okRec = Bun.spawnSync(["bun", CLI, "reconnect", "primary"], { cwd: home, env });
+	expect(okRec.exitCode).toBe(0);
+	expect(JSON.parse(okRec.stdout.toString())).toMatchObject({ ok: true, botId: "primary", reconnected: true, block: "999" });
+	expect(readFileSync(logFile, "utf8").trim().split("\n")).toEqual(["close 42", "launch primary"]);
+});
