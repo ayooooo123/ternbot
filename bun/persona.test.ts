@@ -103,6 +103,17 @@ test("primary stays coordinator-only and does not get the specialist contract", 
 	expect(tail).not.toContain("Autonomy contract:");
 });
 
+test("specialists get a compact peer roster and the misroute rule; primary does not", () => {
+	const tail = buildPersonaTail("bot", "scout");
+	expect(tail).toContain("Peer bots (id: scope):\nprimary: coordinator");
+	expect(tail).not.toContain("\nscout:");
+	expect(tail).toContain("bot_forward");
+	expect(tail).toContain("Never forward a message that already starts with [Forwarded from");
+	const roster = tail.slice(tail.indexOf("Peer bots"), tail.indexOf("Misrouted messages"));
+	expect(roster.length).toBeLessThanOrEqual(1250);
+	expect(buildPersonaTail("primary", "primary")).not.toContain("bot_forward");
+});
+
 test("primary texts in a short chat voice; specialists keep their report style", () => {
 	expect(buildPersonaTail("primary", "primary")).toContain("Match the owner's length");
 	expect(buildPersonaTail("bot", "scout")).not.toContain("Chat voice");
