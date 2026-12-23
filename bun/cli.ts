@@ -125,6 +125,12 @@ if (cmd === "reload") {
 	const self = process.env.TERNBOT_BOT_ID || "";
 	const reloaded: string[] = [];
 	const skipped: string[] = [];
+	const deferred: string[] = [];
+	// Primary is never slept by the CLI: it restarts itself on its own session once quiet.
+	if (self !== "primary" && (await liveRuntime("primary"))) {
+		const res = await sendBotIpc("primary", { type: "reload", from: "hub" }, 4000);
+		(res.ok ? deferred : skipped).push(res.ok ? "primary" : `primary(${res.error})`);
+	}
 	for (const bot of Object.values(reg.bots)) {
 		if (bot.id === self) {
 			skipped.push(`${bot.id}(self)`);
@@ -133,7 +139,9 @@ if (cmd === "reload") {
 		const rec = await liveRuntime(bot.id);
 		if (rec) {
 			if (rec.state !== "idle") {
-				skipped.push(`${bot.id}(${rec.state})`);
+				// The bot restarts itself after this turn; no work is cut off.
+				const res = await sendBotIpc(bot.id, { type: "reload", from: "hub" }, 4000);
+				(res.ok ? deferred : skipped).push(res.ok ? bot.id : `${bot.id}(${rec.state})`);
 				continue;
 			}
 			await sendBotIpc(bot.id, { type: "sleep", from: "hub" }, 4000);
@@ -147,7 +155,36 @@ if (cmd === "reload") {
 		if (res.ok && res.reconnected) reloaded.push(bot.id);
 		else if (!res.ok) skipped.push(`${bot.id}(${res.waiting ? "busy" : res.error})`);
 	}
-	printJson({ ok: true, reloaded, skipped });
+	printJson({ ok: true, reloaded, deferred, skipped });
+	process.exit(0);
+}
+
+// `relaunch <botId> <oldPid>`: started detached by a reloading bot. Waits for the old
+// process and its tab to close, then starts the bot again on the same session.
+if (cmd === "relaunch") {
+	const reg = loadRegistry();
+	const id = args[0] === "primary" ? "primary" : (resolveBotByToken(args[0] || "", reg)?.id ?? "");
+	const oldPid = Number(args[1]);
+	if (!id || !Number.isInteger(oldPid)) {
+		printJson({ ok: false, error: "usage: relaunch <botId> <oldPid>" });
+		process.exit(1);
+	}
+	const sessionId = id === "primary" ? reg.primary.sessionId : reg.bots[id].sessionId;
+	const alive = (pid: number) => {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+	const closed = await waitFor(() => !alive(oldPid) && !savedChat(inspectTern().panes, id, sessionId), 30_000);
+	if (!closed) {
+		printJson({ ok: false, error: `@${id} did not close; wake it from the Hub.` });
+		process.exit(1);
+	}
+	const block = execFileSync(LAUNCHER_PATH, id === "primary" ? ["primary"] : ["bot", id], { encoding: "utf8", timeout: 15000 }).trim();
+	printJson({ ok: true, botId: id, relaunched: true, block });
 	process.exit(0);
 }
 

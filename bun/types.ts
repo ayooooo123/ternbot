@@ -90,7 +90,9 @@ export type TernBotIpcRequest =
 		deliverAs?: "steer" | "followUp" | "aside";
 	}
 	| { type: "stop"; from: string; reason?: string }
-	| { type: "sleep"; from: string };
+	| { type: "sleep"; from: string }
+	/** Restart on the same session to load new code: now when quiet, else after the current turn. */
+	| { type: "reload"; from: string };
 
 /** Harness-set delivery receipt for a message the user sent. The model never sets it. */
 export type TernBotReceipt = "sent" | "delivered" | "seen" | "done";
@@ -137,6 +139,8 @@ export interface TernBotIpcResponse {
 	botId?: string;
 	state?: TernBotRunState;
 	delivered?: boolean;
+	/** `reload` only: the bot restarts after its current turn instead of now. */
+	deferred?: boolean;
 	autoresearchActive?: boolean;
 	activeTools?: string[];
 	accepted?: { clientId: string; queued: boolean };
