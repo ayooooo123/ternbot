@@ -110,7 +110,7 @@ test("specialists get a compact peer roster and the misroute rule; primary does 
 	expect(tail).toContain("bot_forward");
 	expect(tail).toContain("Never forward a message that already starts with [Forwarded from");
 	const roster = tail.slice(tail.indexOf("Peer bots"), tail.indexOf("Misrouted messages"));
-	expect(roster.length).toBeLessThanOrEqual(1250);
+	expect(roster.length).toBeLessThanOrEqual(2450);
 	expect(buildPersonaTail("primary", "primary")).not.toContain("bot_forward");
 });
 

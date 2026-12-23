@@ -58,6 +58,14 @@ test("peer roster lists primary and peers, leaves out self, and stays under the 
 	expect(big.split("\n").every((l) => l.length <= 100)).toBe(true);
 });
 
+test("a 20-bot registry with long roles lists every peer", () => {
+	const ids = Array.from({ length: 20 }, (_, i) => `bot-${String(i).padStart(2, "0")}-specialist`);
+	const twenty = { ...reg, bots: Object.fromEntries(ids.map((id) => [id, bot(id, `${"Long role words ".repeat(20)}.`)])) };
+	const roster = peerRoster(twenty as TernBotRegistryFile, "self");
+	for (const id of ids) expect(roster).toContain(`\n${id}: `);
+	expect(roster.length).toBeLessThanOrEqual(ROSTER_CAP);
+});
+
 function cli(...args: string[]) {
 	const res = Bun.spawnSync(["bun", join(import.meta.dir, "cli.ts"), ...args], {
 		env: { ...process.env, HOME: dir, TERNBOT_DIR: dir },

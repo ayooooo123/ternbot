@@ -41,7 +41,7 @@ export function checkForward(
 	return null;
 }
 
-export const ROSTER_CAP = 1200;
+export const ROSTER_CAP = 2400;
 
 function firstLine(role: string, max: number): string {
 	const line = role.split(/(?<=[.!?])\s|\n/)[0]?.trim() ?? "";
@@ -53,7 +53,7 @@ export function peerRoster(reg: TernBotRegistryFile, selfId: string, cap = ROSTE
 	const lines = ["primary: coordinator; cross-project, ambiguous or multi-bot asks"];
 	for (const b of Object.values(reg.bots)) {
 		if (b.id === selfId) continue;
-		lines.push(`${b.id}: ${firstLine(b.role || b.preset, 90) || b.preset}`);
+		lines.push(`${b.id}: ${firstLine(b.role || b.preset, 68) || b.preset}`);
 	}
 	let out = "";
 	for (const line of lines) {
