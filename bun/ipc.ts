@@ -1,10 +1,12 @@
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { ensureDirs, socketPathFor } from "./registry.ts";
 import type { TernBotEventLine, TernBotIpcRequest, TernBotIpcResponse } from "./types.ts";
 
 export interface BotSocketHandle {
 	socketPath: string;
+	/** Re-binds the socket if its path was externally unlinked; never overwrites another holder's inode. */
+	ensureListening: () => boolean;
 	close: () => void;
 }
 
@@ -24,53 +26,117 @@ export function startBotSocketServer(
 		}
 	}
 
-	const server: Server = createServer((conn) => {
-		let buf = "";
-		let handled = false;
-		conn.setEncoding("utf8");
-		conn.on("data", (chunk: string) => {
-			if (handled) return;
-			buf += chunk;
-			const nl = buf.indexOf("\n");
-			if (nl === -1) return;
-			handled = true;
-			const rawLine = buf.slice(0, nl).trim();
-			void (async () => {
-				let res: TernBotIpcResponse;
-				try {
-					const req = JSON.parse(rawLine) as TernBotIpcRequest;
-					if (req.type === "subscribe" && onSubscribe) {
-						onSubscribe(conn);
-						return;
-					}
-					res = await onRequest(req);
-				} catch (err) {
-					res = { ok: false, error: err instanceof Error ? err.message : String(err) };
-				}
-				try {
-					conn.end(`${JSON.stringify(res)}\n`);
-				} catch {
-					// client already closed
-				}
-			})();
-		});
-		conn.on("error", () => {
-			// ignore transient peer disconnects
-		});
-	});
+	let server: Server | null = null;
+	let ownedInode: { dev: number; ino: number } | null = null;
+	let closed = false;
 
-	server.on("error", () => {
-		// never crash the OMP session on socket error
-	});
-	server.listen(socketPath);
-	// Do not keep process alive solely for the IPC server.
-	if (typeof server.unref === "function") server.unref();
+	const captureInode = () => {
+		try {
+			const st = statSync(socketPath);
+			ownedInode = { dev: st.dev, ino: st.ino };
+		} catch {
+			// socket may have already been removed
+		}
+	};
+
+	const bindServer = () => {
+		ensureDirs();
+		const s: Server = createServer((conn) => {
+			let buf = "";
+			let handled = false;
+			conn.setEncoding("utf8");
+			conn.on("data", (chunk: string) => {
+				if (handled) return;
+				buf += chunk;
+				const nl = buf.indexOf("\n");
+				if (nl === -1) return;
+				handled = true;
+				const rawLine = buf.slice(0, nl).trim();
+				void (async () => {
+					let res: TernBotIpcResponse;
+					try {
+						const req = JSON.parse(rawLine) as TernBotIpcRequest;
+						if (req.type === "subscribe" && onSubscribe) {
+							onSubscribe(conn);
+							return;
+						}
+						res = await onRequest(req);
+					} catch (err) {
+						res = { ok: false, error: err instanceof Error ? err.message : String(err) };
+					}
+					try {
+						conn.end(`${JSON.stringify(res)}\n`);
+					} catch {
+						// client already closed
+					}
+				})();
+			});
+			conn.on("error", () => {
+				// ignore transient peer disconnects
+			});
+		});
+		s.on("listening", captureInode);
+		s.on("error", () => {
+			// never crash the OMP session on socket error
+		});
+		s.listen(socketPath);
+		captureInode();
+		// Do not keep process alive solely for the IPC server.
+		if (typeof s.unref === "function") s.unref();
+		server = s;
+	};
+
+	bindServer();
+
+	const ensureListening = (): boolean => {
+		if (closed) return false;
+		try {
+			const st = statSync(socketPath);
+			// Still owned by us → healthy; replaced by another live holder → leave alone.
+			return Boolean(ownedInode && st.dev === ownedInode.dev && st.ino === ownedInode.ino);
+		} catch {
+			// Path disappeared while we are still the live server: close orphaned listener and re-bind.
+			const old = server;
+			server = null;
+			ownedInode = null;
+			try {
+				old?.close();
+			} catch {
+				// ignore
+			}
+			try {
+				bindServer();
+				return existsSync(socketPath);
+			} catch {
+				return false;
+			}
+		}
+	};
+
+	const healTimer = setInterval(() => {
+		ensureListening();
+	}, 10_000);
+	healTimer.unref?.();
 
 	return {
 		socketPath,
+		ensureListening,
 		close: () => {
+			closed = true;
+			clearInterval(healTimer);
+			// Bun's net.Server.close() unconditionally unlinks the bound path.
+			// If another live instance replaced socketPath with a new inode, leave
+			// both the path and this unref'd server alone so we never delete the owner's socket.
+			let replaced = false;
 			try {
-				server.close();
+				const st = statSync(socketPath);
+				replaced = !ownedInode || st.dev !== ownedInode.dev || st.ino !== ownedInode.ino;
+			} catch {
+				// Path already gone; safe to close server.
+			}
+			if (replaced) return;
+			try {
+				server?.close();
 			} catch {
 				// ignore
 			}
