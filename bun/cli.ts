@@ -126,8 +126,9 @@ if (cmd === "reload") {
 	const reloaded: string[] = [];
 	const skipped: string[] = [];
 	const deferred: string[] = [];
-	// Primary is never slept by the CLI: it restarts itself on its own session once quiet.
-	if (self !== "primary" && (await liveRuntime("primary"))) {
+	// Primary is never slept by the CLI: it restarts itself on its own session once quiet,
+	// so this is safe even when primary runs the reload (it waits for this command to end).
+	if (await liveRuntime("primary")) {
 		const res = await sendBotIpc("primary", { type: "reload", from: "hub" }, 4000);
 		(res.ok ? deferred : skipped).push(res.ok ? "primary" : `primary(${res.error})`);
 	}

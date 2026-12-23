@@ -743,8 +743,9 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	// A reload restarts this bot on the same session so it loads new code. It waits until the
 	// bot is idle with no queued message and no child process, then hands off to `cli.ts relaunch`.
 	let reloadTimer: ReturnType<typeof setInterval> | undefined;
-	const reloadWhenQuiet = (): void => {
-		if (reloadTimer) return;
+	/** Returns true when the reload started now; false when it waits for quiet. */
+	const reloadWhenQuiet = (): boolean => {
+		if (reloadTimer) return false;
 		const tryReload = (): boolean => {
 			const ctx = activeCtx;
 			if (currentState !== "idle" || ctx?.isIdle?.() === false || ctx?.hasPendingMessages?.() === true || hasChildProcesses()) return false;
@@ -754,15 +755,16 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			goToSleep();
 			return true;
 		};
-		if (tryReload()) return;
+		if (tryReload()) return true;
 		reloadTimer = setInterval(tryReload, 5000);
+		reloadTimer.unref?.();
+		return false;
 	};
 
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {
 		if (req.type === "reload") {
-			const now = currentState === "idle";
-			reloadWhenQuiet();
-			return { ok: true, botId, state: currentState, deferred: !now };
+			const ran = reloadWhenQuiet();
+			return { ok: true, botId, state: currentState, deferred: !ran };
 		}
 		if (req.type === "ping") {
 			return { ok: true, botId, state: currentState };
