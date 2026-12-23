@@ -733,7 +733,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		announceSleep();
 		socketHandle?.close();
 		socketHandle = null;
-		removeRuntimeRecord(botId);
+		removeRuntimeRecord(role === "primary" ? "primary" : botId, process.pid);
 		setTimeout(() => process.exit(0), 150).unref?.();
 	};
 
@@ -918,13 +918,23 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		activeCtx = ctx;
 		isMainSession = ctx?.agent?.kind === "main" || ctx?.agent === undefined;
-		if (!role && isMainSession) {
-			const found = identityForSessionFile(loadRegistry(ctx?.cwd), ctx?.sessionManager?.getSessionFile?.());
-			const holder = found && readRuntimeRecord(found.botId);
-			// Another live tab already answers for this bot: stay a plain chat. After a reboot a
-			// stale record's pid can belong to another process, so only a socket that answers counts.
-			const held = holder && holder.pid !== process.pid && (await sendBotIpc(found.botId, { type: "ping" }, 1500)).ok;
-			if (found && !held) ({ role, botId } = found);
+		if (isMainSession && !socketHandle) {
+			const candidate = role
+				? { role, botId: role === "primary" ? "primary" : botId }
+				: identityForSessionFile(loadRegistry(ctx?.cwd), ctx?.sessionManager?.getSessionFile?.());
+			if (candidate) {
+				const holder = readRuntimeRecord(candidate.botId);
+				// Probe the socket directly even if the runtime record is missing: another live
+				// tab answering ping owns this bot, so stay a plain chat and never steal or unlink
+				// its socket/runtime record.
+				const held = (!holder || holder.pid !== process.pid) && (await sendBotIpc(candidate.botId, { type: "ping" }, 1500)).ok;
+				if (held) {
+					role = null;
+					botId = "";
+				} else if (!role) {
+					({ role, botId } = candidate);
+				}
+			}
 		}
 		if (!role || !isMainSession) return;
 
@@ -1280,7 +1290,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		announceSleep();
 		socketHandle?.close();
 		socketHandle = null;
-		removeRuntimeRecord(role === "primary" ? "primary" : botId);
+		removeRuntimeRecord(role === "primary" ? "primary" : botId, process.pid);
 	});
 
 	pi.registerCommand?.("bot", {

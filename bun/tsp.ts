@@ -1,7 +1,52 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
+
+const OSC7577_MAX_BYTES = 8192;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function signOsc7577(body: string, token: string): string {
+	const mac = createHash("sha256").update(`${body}:${token}`).digest("hex");
+	return `\x1b]7577;${body}:mac=${mac}\x1b\\`;
+}
+
+/**
+ * Formats an authenticated Tern Program Resume Protocol (OSC 7577) report so
+ * Tern relaunches this PTY program across daemon crashes/restarts instead of
+ * restoring a bare login shell.
+ */
+export function formatOsc7577Resume(
+	argv: string[],
+	token: string,
+	opts?: { pid?: number; time?: number; cwd?: string },
+): string | null {
+	if (!token || argv.length === 0) return null;
+	const pid = opts?.pid ?? process.pid;
+	const time = opts?.time ?? Math.floor(Date.now() / 1000);
+	if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(time) || time <= 0) return null;
+	if (argv.some((a) => !a || CONTROL_CHAR_RE.test(a))) return null;
+	const encodedArgv = argv.map((a) => Buffer.from(a, "utf8").toString("base64")).join(",");
+	let body = `pid=${pid}:time=${time}:argv=${encodedArgv}`;
+	const cwd = opts?.cwd;
+	if (cwd && isAbsolute(cwd) && !CONTROL_CHAR_RE.test(cwd)) {
+		body += `:cwd=${Buffer.from(cwd, "utf8").toString("base64")}`;
+	}
+	const seq = signOsc7577(body, token);
+	return seq.length <= OSC7577_MAX_BYTES ? seq : null;
+}
+
+/** Formats an authenticated OSC 7577 clear record for user-initiated quit. */
+export function formatOsc7577Clear(
+	token: string,
+	opts?: { pid?: number; time?: number },
+): string | null {
+	if (!token) return null;
+	const pid = opts?.pid ?? process.pid;
+	const time = opts?.time ?? Math.floor(Date.now() / 1000);
+	if (!Number.isInteger(pid) || pid <= 0 || !Number.isInteger(time) || time <= 0) return null;
+	return signOsc7577(`pid=${pid}:time=${time}:clear=1`, token);
+}
 
 export interface TspNode {
 	id: string;
@@ -640,6 +685,7 @@ export class TspSession {
 	private lastFocus: string | null = null;
 	private lastTitle = "";
 	private closed = false;
+	private resumeToken = "";
 	private escTimer: NodeJS.Timeout | undefined = undefined;
 	private creditTimer: NodeJS.Timeout | undefined = undefined;
 	private readonly sentBlobs = new Set<string>();
@@ -709,8 +755,17 @@ export class TspSession {
 		stylesheet?: string;
 		/** Tern draws the surface in the chat style and treats its pane as an agent. */
 		chat?: boolean;
+		/** Authenticated OSC 7577 resume command so daemon restarts relaunch this program. */
+		resumeArgv?: string[];
+		resumeCwd?: string;
+		resumeToken?: string;
 	}): void {
 		const features = opts.features ?? ["edit", "undo", "send"];
+		this.resumeToken = opts.resumeToken ?? process.env.OSC7577_TOKEN ?? "";
+		if (opts.resumeArgv && opts.resumeArgv.length > 0 && this.resumeToken) {
+			const seq = formatOsc7577Resume(opts.resumeArgv, this.resumeToken, { cwd: opts.resumeCwd });
+			if (seq) this.writeRaw(seq);
+		}
 		// 1. TSP hello query
 		const hello = JSON.stringify({
 			q: "hello",
@@ -759,7 +814,7 @@ export class TspSession {
 			}
 		});
 		process.stdin.on("end", () => {
-			this.close();
+			this.close(false);
 		});
 		process.stdout.on("resize", () => {
 			this.cols = process.stdout.columns || this.cols;
@@ -970,7 +1025,8 @@ export class TspSession {
 			if (evName === "gone") {
 				const ids = Array.isArray(parsed.ids) ? parsed.ids : [];
 				if (ids.includes(SURFACE_ID)) {
-					this.close();
+					// `gone` signals terminal/surface loss; keep OSC 7577 so Tern resumes the Hub.
+					this.close(false);
 					return;
 				}
 			}
@@ -1053,7 +1109,7 @@ export class TspSession {
 		}
 	}
 
-	close(): void {
+	close(clearResume = false): void {
 		if (this.closed) return;
 		this.closed = true;
 		clearTimeout(this.escTimer);
@@ -1061,8 +1117,9 @@ export class TspSession {
 		this.escTimer = undefined;
 		this.creditTimer = undefined;
 		try {
+			const clearSeq = clearResume && this.resumeToken ? formatOsc7577Clear(this.resumeToken) : null;
 			this.writeRaw(
-				`\x1b_tsp;x;${JSON.stringify({ id: SURFACE_ID, keep: false })}\x1b\\\x1b[?5522l\x1b[?2004l\x1b[<u`,
+				`${clearSeq ?? ""}\x1b_tsp;x;${JSON.stringify({ id: SURFACE_ID, keep: false })}\x1b\\\x1b[?5522l\x1b[?2004l\x1b[<u`,
 			);
 			if (process.stdin.isTTY) {
 				process.stdin.setRawMode(false);

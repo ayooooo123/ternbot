@@ -279,9 +279,14 @@ export function writeRuntimeRecord(rec: TernBotRuntimeRecord): void {
 	atomicWriteJson(runtimePathFor(rec.botId), rec);
 }
 
-export function removeRuntimeRecord(botId: string): void {
+export function removeRuntimeRecord(botId: string, expectedPid?: number): void {
+	const p = runtimePathFor(botId);
 	try {
-		rmSync(runtimePathFor(botId), { force: true });
+		if (expectedPid !== undefined && existsSync(p)) {
+			const rec = JSON.parse(readFileSync(p, "utf8")) as { pid?: unknown };
+			if (typeof rec?.pid === "number" && rec.pid !== expectedPid) return;
+		}
+		rmSync(p, { force: true });
 	} catch {
 		// ignore
 	}

@@ -782,6 +782,8 @@ class TernBotHubApp {
 	}
 
 	start(): void {
+		const hubLaunch = process.env.TERNBOT_HUB_LAUNCH || join(import.meta.dir, "hub-launch.sh");
+		const resumeArgv = existsSync(hubLaunch) ? [hubLaunch] : [process.execPath, join(import.meta.dir, "hub.ts")];
 		this.tsp.start({
 			app: "ternbot",
 			ver: "0.6.1",
@@ -790,6 +792,7 @@ class TernBotHubApp {
 			font: "sans",
 			features: ["edit", "undo", "send"],
 			stylesheet: HUB_EXTRA_CSS,
+			resumeArgv,
 		});
 		this.render();
 		void this.refreshSnapshot(true, true);
@@ -798,13 +801,12 @@ class TernBotHubApp {
 		setTimeout(runHiveIngest, 2000);
 		setInterval(runHiveIngest, HIVE_INTERVAL_MS);
 
-		const exitClean = () => this.shutdown(0);
-		process.on("SIGINT", exitClean);
-		process.on("SIGTERM", exitClean);
-		process.on("SIGHUP", exitClean);
+		process.on("SIGINT", () => this.shutdown(0, true));
+		process.on("SIGTERM", () => this.shutdown(0, false));
+		process.on("SIGHUP", () => this.shutdown(0, false));
 	}
 
-	private shutdown(code: number): void {
+	private shutdown(code: number, clearResume = false): void {
 		if (this.draftSaveTimer) {
 			clearTimeout(this.draftSaveTimer);
 			saveState(this.s);
@@ -819,7 +821,7 @@ class TernBotHubApp {
 			link.sub?.close();
 		}
 		this.links.clear();
-		this.tsp.close();
+		this.tsp.close(clearResume);
 		process.exit(code);
 	}
 

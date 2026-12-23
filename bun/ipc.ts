@@ -1,4 +1,4 @@
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, rmSync, statSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { ensureDirs, socketPathFor } from "./registry.ts";
 import type { TernBotEventLine, TernBotIpcRequest, TernBotIpcResponse } from "./types.ts";
@@ -59,16 +59,38 @@ export function startBotSocketServer(
 		});
 	});
 
+	let ownedInode: { dev: number; ino: number } | null = null;
+	const captureInode = () => {
+		try {
+			const st = statSync(socketPath);
+			ownedInode = { dev: st.dev, ino: st.ino };
+		} catch {
+			// socket may have already been removed
+		}
+	};
+	server.on("listening", captureInode);
 	server.on("error", () => {
 		// never crash the OMP session on socket error
 	});
 	server.listen(socketPath);
+	captureInode();
 	// Do not keep process alive solely for the IPC server.
 	if (typeof server.unref === "function") server.unref();
 
 	return {
 		socketPath,
 		close: () => {
+			// Bun's net.Server.close() unconditionally unlinks the bound path.
+			// If another live instance replaced socketPath with a new inode, leave
+			// both the path and this unref'd server alone so we never delete the owner's socket.
+			let replaced = false;
+			try {
+				const st = statSync(socketPath);
+				replaced = !ownedInode || st.dev !== ownedInode.dev || st.ino !== ownedInode.ino;
+			} catch {
+				// Path already gone; safe to close server.
+			}
+			if (replaced) return;
 			try {
 				server.close();
 			} catch {

@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { execFileSync } from "node:child_process";
-import { statSync, writeFileSync } from "node:fs";
+import { statSync, writeFileSync, writeSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import {
 	buildPromptText,
@@ -33,8 +33,28 @@ import type { TernBotAttachment, TernBotPresetName } from "./types.ts";
 
 const [cmd, ...args] = process.argv.slice(2);
 
+/**
+ * Writes synchronously to stdout before an immediate `process.exit()`.
+ * `process.stdout.write()` truncates at the 64 KiB macOS pipe buffer when
+ * followed by `process.exit(0)` on large snapshots.
+ */
+function writeStdoutSync(text: string): void {
+	const buf = Buffer.from(text, "utf8");
+	let off = 0;
+	while (off < buf.length) {
+		try {
+			off += writeSync(1, buf, off, buf.length - off);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException)?.code;
+			if (code === "EAGAIN") continue;
+			if (code === "EPIPE") return;
+			throw err;
+		}
+	}
+}
+
 function printJson(obj: unknown): void {
-	process.stdout.write(`${JSON.stringify(obj)}\n`);
+	writeStdoutSync(`${JSON.stringify(obj)}\n`);
 }
 
 /** Validates a `--cwd` value; exits with ok:false unless it is an absolute existing directory. */
@@ -249,7 +269,7 @@ if (cmd === "hygiene") {
 	const outPath = flag("--out");
 	if (outPath) writeFileSync(outPath, `${JSON.stringify(plan, null, 2)}\n`);
 	if (args.includes("--json")) printJson({ ok: true, ...plan });
-	else process.stdout.write(`${renderHygieneReport(plan)}\n`);
+	else writeStdoutSync(`${renderHygieneReport(plan)}\n`);
 	process.exit(0);
 }
 

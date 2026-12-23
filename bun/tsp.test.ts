@@ -1,5 +1,13 @@
+import { createHash } from "node:crypto";
 import { expect, test } from "bun:test";
-import { assignTreeIds, reconcileRegions, type TspNode } from "./tsp.ts";
+import {
+	assignTreeIds,
+	formatOsc7577Clear,
+	formatOsc7577Resume,
+	reconcileRegions,
+	TspSession,
+	type TspNode,
+} from "./tsp.ts";
 
 test("a message's avatar key resolves to the avatar child's full id", () => {
 	const node = assignTreeIds("main.thread", {
@@ -34,4 +42,62 @@ test("rewritten text is a whole-prop set", () => {
 test("non-text kinds never append", () => {
 	const btn = (text: string) => ({ id: "b", k: "button", p: { text } }) as TspNode;
 	expect(reconcileRegions(main(btn("Go")), main(btn("Gone")))).toEqual([["set", "b", { text: "Gone" }]]);
+});
+
+test("OSC 7577 resume and clear sequences match Tern's signed wire format", () => {
+	const token = "test-secret-token";
+	const seq = formatOsc7577Resume(["/tmp/hub-launch.sh", "--flag"], token, {
+		pid: 4242,
+		time: 1700000000,
+		cwd: "/tmp/work",
+	});
+	expect(seq).not.toBeNull();
+	const a0 = Buffer.from("/tmp/hub-launch.sh").toString("base64");
+	const a1 = Buffer.from("--flag").toString("base64");
+	const cwd = Buffer.from("/tmp/work").toString("base64");
+	const body = `pid=4242:time=1700000000:argv=${a0},${a1}:cwd=${cwd}`;
+	const mac = createHash("sha256").update(`${body}:${token}`).digest("hex");
+	expect(seq).toBe(`\x1b]7577;${body}:mac=${mac}\x1b\\`);
+
+	const clear = formatOsc7577Clear(token, { pid: 4242, time: 1700000001 });
+	const clearBody = "pid=4242:time=1700000001:clear=1";
+	const clearMac = createHash("sha256").update(`${clearBody}:${token}`).digest("hex");
+	expect(clear).toBe(`\x1b]7577;${clearBody}:mac=${clearMac}\x1b\\`);
+
+	expect(formatOsc7577Resume(["/tmp/bad\narg"], token)).toBeNull();
+	expect(formatOsc7577Resume([], token)).toBeNull();
+});
+
+test("TspSession emits OSC 7577 on start and clears only on explicit user close", () => {
+	const chunks: string[] = [];
+	const s1 = new TspSession({}, (s) => chunks.push(s));
+	s1.start({
+		app: "ternbot",
+		ver: "0.6.1",
+		role: "plugin.ternbot.hub",
+		title: "Hub",
+		resumeArgv: ["/tmp/hub-launch.sh"],
+		resumeToken: "tok-1",
+	});
+	expect(chunks.join("")).toContain("\x1b]7577;");
+	expect(chunks.join("")).toContain(":argv=");
+	chunks.length = 0;
+	// Daemon restart / SIGHUP / SIGTERM preserves resume record.
+	s1.close(false);
+	expect(chunks.join("")).not.toContain(":clear=1");
+
+	const chunks2: string[] = [];
+	const s2 = new TspSession({}, (s) => chunks2.push(s));
+	s2.start({
+		app: "ternbot",
+		ver: "0.6.1",
+		role: "plugin.ternbot.hub",
+		title: "Hub",
+		resumeArgv: ["/tmp/hub-launch.sh"],
+		resumeToken: "tok-2",
+	});
+	chunks2.length = 0;
+	// Explicit user close clears resume record.
+	s2.close(true);
+	expect(chunks2.join("")).toContain(":clear=1");
 });
