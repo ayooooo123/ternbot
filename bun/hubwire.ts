@@ -3,12 +3,29 @@
 import type { HygieneItem, HygieneKind, HygienePlan } from "./hygiene.ts";
 import type { BotLive, LiveTool, LiveTurn, OutboxItem } from "./live.ts";
 import { statusLine } from "./live.ts";
-import type { TernBotTrace } from "./types.ts";
+import type { TernBotFeedItem, TernBotTrace } from "./types.ts";
 
 export const LINK_MIN_MS = 250;
 export const LINK_MAX_MS = 5000;
 
 /** Delay before reconnect attempt `attempt` (0-based): 250 ms doubling to 5 s. */
+/** The prompt a tap on an approval card sends back to the bot that drafted it. */
+export function approvalReply(decision: "send" | "cancel", action: string): string {
+	return decision === "send"
+		? `Approved: ${action}. Go ahead exactly as drafted.`
+		: `Cancelled: ${action}. Do not do it.`;
+}
+
+/** The newest draft the owner has not answered yet: any owner message after a draft closes it. */
+export function openApproval<T extends Pick<TernBotFeedItem, "side" | "approval">>(items: readonly T[]): T | null {
+	for (let i = items.length - 1; i >= 0; i--) {
+		const item = items[i]!;
+		if (item.side === "end") return null;
+		if (item.approval) return item;
+	}
+	return null;
+}
+
 export function linkDelay(attempt: number): number {
 	return Math.min(LINK_MIN_MS * 2 ** Math.max(0, attempt), LINK_MAX_MS);
 }

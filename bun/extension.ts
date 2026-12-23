@@ -296,6 +296,8 @@ const CHAT_VOICE = [
 	"- Errors in plain terms: what failed, what you are doing about it, what you need from the owner.",
 	"- Use what you remember about the owner without announcing it.",
 	"- When a message needs no reply (thanks, ok, a repeat, an empty bot update), call `stay_quiet` instead of writing; pass `react` (one emoji, e.g. 👍) when a reaction says it all.",
+	"- A message that starts with `[from @bot]` or `[Forwarded from` is a specialist update, not the owner. Surface it only when work finished, failed, is blocked, or needs the owner's decision: one or two lines in your voice with the link. Progress notes, acks and repeats get `stay_quiet`.",
+	"- Before any outward action (send, post, merge, deploy, spend), call `draft_for_approval` with the exact draft and end your turn; act only after the owner's Approved reply.",
 ].join("\n");
 
 const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'", nbsp: " " };
@@ -1376,6 +1378,41 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				const summary = asString(params?.summary);
 				if (summary) sweepSummaries.push(summary);
 				return { content: [{ type: "text", text: `Logged: ${action}` }], details: { ok: true } };
+			},
+		});
+	}
+	if (role && z && typeof pi.registerTool === "function") {
+		pi.registerTool({
+			name: "draft_for_approval",
+			label: "Draft for approval",
+			description:
+				"Show the owner a draft of an outward action (message, post, PR merge, deploy, spend) as a card with Send, Edit and Cancel. End your turn after calling it; act only when the owner replies Approved.",
+			parameters: z.object({
+				action: z.string().describe("Short name of the action, e.g. 'email to Sam' or 'merge PR #36'"),
+				draft: z.string().describe("The exact text or change that will go out"),
+			}),
+			async execute(_id, params, _signal, _onUpdate, ctx) {
+				const action = (asString(params?.action) ?? "").trim().slice(0, 120);
+				const draft = (asString(params?.draft) ?? "").trim().slice(0, 4000);
+				if (!action || !draft) return { content: [{ type: "text", text: "Need both action and draft." }], details: { ok: false } };
+				const reg = loadRegistry(ctx?.cwd);
+				const bot = role === "bot" ? reg.bots[botId] : null;
+				if (role === "bot" && !bot) return { content: [{ type: "text", text: "This bot is not registered." }], details: { ok: false } };
+				const target = bot ?? reg.primary;
+				const entry = appendFeedItem(target.sessionId, {
+					botId: bot?.id ?? "primary",
+					author: bot?.name ?? "Primary",
+					icon: bot?.icon ?? "✨",
+					side: "start",
+					text: `**Approve: ${action}**\n\n${draft}`,
+					approval: { action, draft },
+					ternSession: target.ternSession,
+				});
+				if (isMainSession) emit({ type: "reply_done", msgId: entry.id, text: entry.text });
+				return {
+					content: [{ type: "text", text: "Draft shown to the owner with Send / Edit / Cancel. End your turn now; wait for their reply." }],
+					details: { ok: true, id: entry.id },
+				};
 			},
 		});
 	}

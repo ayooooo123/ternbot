@@ -14,11 +14,13 @@ import {
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
 import {
+	approvalReply,
 	canRetireHygiene,
 	hygieneKindLabel,
 	hygieneQueue,
 	linkDecision,
 	liveTurnView,
+	openApproval,
 	openAsk,
 	outboxProps,
 	replyVariant,
@@ -49,7 +51,7 @@ import {
 	type TspTreeNode,
 	utf16Splice,
 } from "./tsp.ts";
-import type { TernBotAttachment, TernBotReceipt, TernBotTrace } from "./types.ts";
+import type { TernBotAttachment, TernBotFeedItem, TernBotReceipt, TernBotTrace } from "./types.ts";
 
 const HOME = homedir();
 const CLI_PATH = join(import.meta.dir, "cli.ts");
@@ -189,6 +191,7 @@ interface FeedItem {
 	createdAt: string;
 	receipt?: TernBotReceipt;
 	trace?: TernBotTrace;
+	approval?: TernBotFeedItem["approval"];
 }
 
 const TOOL_ICONS: Record<string, string> = { bash: "terminal", web_search: "globe" };
@@ -1208,6 +1211,13 @@ class TernBotHubApp {
 		const text = draft.text.trim();
 		const attachments = [...draft.attachments];
 		if (!text && attachments.length === 0) return;
+		setDraft(draft, "", 0, false);
+		draft.attachments = [];
+		draft.undo = [];
+		this.sendText(text, attachments);
+	}
+
+	private sendText(text: string, attachments: TernBotAttachment[] = []): void {
 		const out: Outgoing = {
 			clientId: randomUUID(),
 			botId: this.s.selected,
@@ -1224,9 +1234,6 @@ class TernBotHubApp {
 			createdAt: Date.now(),
 			phase: this.linked(out.botId) ? "sending" : "waking",
 		});
-		setDraft(draft, "", 0, false);
-		draft.attachments = [];
-		draft.undo = [];
 		this.render();
 		this.queueDelivery(out);
 	}
@@ -1716,6 +1723,21 @@ class TernBotHubApp {
 
 		if (act === "send_draft") {
 			this.sendDraft();
+			return;
+		}
+		// Approval card taps act only on the thread's newest draft, so a stale card cannot fire.
+		const approve = /^approval-(send|edit|cancel):(.+)$/.exec(act);
+		if (approve) {
+			const item = openApproval(this.s.feed.filter((f) => f.botId === this.s.selected));
+			if (!item?.approval || item.id !== approve[2]) return;
+			if (approve[1] === "edit") {
+				const text = `Change the draft for ${item.approval.action}:\n${item.approval.draft}`;
+				setDraft(this.currentDraft(), text, text.length);
+				this.s.focusedField = "draft";
+				this.render();
+				return;
+			}
+			this.sendText(approvalReply(approve[1] as "send" | "cancel", item.approval.action));
 			return;
 		}
 		if (act.startsWith("retry:")) {
@@ -2254,6 +2276,19 @@ class TernBotHubApp {
 				);
 			}
 			previous = author;
+		}
+		const pending = openApproval(shown);
+		if (pending) {
+			messages.push(
+				uiRow(
+					[
+						uiButton("Send", { key: "approval-send", icon: "check", variant: "primary", actions: { click: `approval-send:${pending.id}` } }),
+						uiButton("Edit", { key: "approval-edit", actions: { click: `approval-edit:${pending.id}` } }),
+						uiButton("Cancel", { key: "approval-cancel", icon: "x", variant: "quiet", actions: { click: `approval-cancel:${pending.id}` } }),
+					],
+					{ key: "approval-actions", role: "tb-approval", gap: "xs", align: "center" },
+				),
+			);
 		}
 		const pushTurn = this.linked(this.s.selected) ? liveTurnView(this.hub.bots[this.s.selected], shown) : null;
 		if (pushTurn) {
