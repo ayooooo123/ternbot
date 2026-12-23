@@ -25,7 +25,7 @@ const ext = (await import(process.env.EXT)).default;
 const handlers = {}, sent = [];
 const stub = new Proxy(function () {}, { get: () => stub, apply: () => stub });
 const pi = new Proxy({ on: (e, f) => (handlers[e] ??= []).push(f), registerTool: () => {}, zod: stub,
-	sendUserMessage: (c, o) => sent.push({ text: typeof c === "string" ? c : c.find((p) => p.type === "text")?.text, as: o?.deliverAs ?? "prompt" }) },
+	sendUserMessage: (c, o) => sent.push({ text: typeof c === "string" ? c : c.find((p) => p.type === "text")?.text, as: o?.deliverAs ?? "prompt", by: o?.attribution }) },
 	{ get: (t, k) => (k in t ? t[k] : stub) });
 await ext(pi);
 const fire = async (e, ev, ctx) => { for (const f of handlers[e] ?? []) await f(ev, ctx); };
@@ -36,10 +36,14 @@ const { sendBotIpc } = await import(process.env.IPC);
 await fire("agent_start", {}, ctx);
 await sendBotIpc("primary", { type: "prompt", from: "hub", text: "plain note" });
 await sendBotIpc("primary", { type: "prompt", from: "hub", text: "orchestrate: fix the three bugs" });
+await sendBotIpc("primary", { type: "prompt", from: "bot", text: "ultrathink about the cache" });
 const during = sent.slice();
+const slept = await sendBotIpc("primary", { type: "sleep", from: "hub" });
 await fire("agent_end", {}, ctx);
 await Bun.sleep(100);
-console.log(JSON.stringify({ during, after: sent }));
+await fire("agent_end", {}, ctx);
+await Bun.sleep(100);
+console.log(JSON.stringify({ during, after: sent, slept }));
 process.exit(0);
 `);
 });
@@ -54,8 +58,18 @@ test("a keyword message that arrives mid-turn waits and then starts its own prom
 		timeout: 15000,
 	});
 	const out = JSON.parse(res.stdout.toString().trim().split("\n").at(-1) || "{}");
-	expect(out.during).toEqual([{ text: "[from @hub] plain note", as: "steer" }]);
-	expect(out.after.at(-1)).toEqual({ text: "[from @hub] orchestrate: fix the three bugs", as: "prompt" });
+	expect(out.during).toEqual([{ text: "[from @hub] plain note", as: "steer", by: "user" }]);
+	expect(out.after.slice(1)).toEqual([
+		{ text: "[from @hub] orchestrate: fix the three bugs", as: "prompt", by: "user" },
+		{ text: expect.stringContaining("ultrathink about the cache"), as: "prompt", by: "agent" },
+	]);
+	expect(out.slept).toMatchObject({ ok: false, error: "held messages pending" });
+});
+
+test("primary must delegate execution; specialists do not get that rule", async () => {
+	const { buildPersonaTail } = await import("./extension.ts");
+	expect(buildPersonaTail("primary", "primary")).toContain("never run it inline");
+	expect(buildPersonaTail("bot", "scout")).not.toContain("never run it inline");
 });
 
 test("hasMagicKeyword follows OMP's standalone lowercase prose rule", async () => {

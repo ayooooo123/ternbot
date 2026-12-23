@@ -347,6 +347,7 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 			"Keep it phone-sized: the answer first, bullets or a small table only when the content is a list, never raw stdout walls.",
 			"Stay coordinator-only: hand heavy coding, builds and verification to specialist Bot Tabs (`bot_message`, `bot_spawn`) instead of running them inline. Use quick OMP subagents only for small lookups.",
 			"Act on safe, reversible asks at once. Never end with \"want me to do this now or park it?\".",
+			"Hard rule: when the owner asks you to execute something (diagnostics, probes, edits, builds, verification), never run it inline. Delegate at once to specialist Bot Tabs or isolated OMP subagents, with independent tracks in parallel.",
 			PARALLEL_RULES,
 			CHAT_VOICE,
 			`Known Bot Tabs: ${rosterSummary}.`,
@@ -783,14 +784,15 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	};
 
 	// Messages with a magic keyword that arrived mid-turn; each starts its own turn once idle.
-	const heldPrompts: ReturnType<typeof buildOmpUserMessageContent>[] = [];
+	const heldPrompts: { content: ReturnType<typeof buildOmpUserMessageContent>; attribution: "user" | "agent" }[] = [];
 	const releaseHeld = (): void => {
 		if (heldPrompts.length === 0) return;
 		if (currentState !== "idle" || activeCtx?.isIdle?.() === false) {
 			setTimeout(releaseHeld, 250).unref?.();
 			return;
 		}
-		pi.sendUserMessage?.(heldPrompts.shift()!);
+		const held = heldPrompts.shift()!;
+		pi.sendUserMessage?.(held.content, { attribution: held.attribution });
 	};
 
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {
@@ -828,12 +830,13 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				const queued = currentState === "working";
 				// OMP adds magic-keyword notices only to a prompt that starts a turn; a queued
 				// steer or follow-up never gets them. Hold such a message until this turn ends.
-				if (currentState !== "idle" && hasMagicKeyword(rawText)) heldPrompts.push(content);
+				// The owner types Hub messages; other bots relay agent text.
+				const attribution = req.from === "hub" ? "user" : "agent";
+				if (currentState !== "idle" && hasMagicKeyword(rawText)) heldPrompts.push({ content, attribution });
 				else
 					pi.sendUserMessage?.(content, {
 						deliverAs: currentState === "idle" ? undefined : req.deliverAs ?? "steer",
-						// The owner types Hub messages; other bots relay agent text.
-						attribution: req.from === "hub" ? "user" : "agent",
+						attribution,
 					});
 				const clientId = req.clientId;
 				if (clientId) {
@@ -899,6 +902,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			}
 		}
 		if (req.type === "sleep") {
+			// Sleeping exits the process; a held keyword message would be lost.
+			if (heldPrompts.length > 0) return { ok: false, error: "held messages pending" };
 			try {
 				activeCtx?.abort?.();
 				goToSleep();
