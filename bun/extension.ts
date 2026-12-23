@@ -279,10 +279,25 @@ const AUTONOMY_CONTRACT = [
 	"- Do safe, reversible, $0 work in your lane end to end. Pick the boring, safe default; never stop to ask \"Should I proceed?\" or go idle with a menu of options.",
 	"- Work in isolated ovnfs checkouts, hand parallel sub-tasks to your own subagents, verify with evidence, open clean PRs, then chain to the next safe item in your queue.",
 	"- Report short BLUF milestones to @primary: Checked vs Not checked, plus PR or artifact links.",
+	"- Act on safe, reversible asks at once. Never end with \"want me to do this now or park it?\".",
 	"- Pause and escalate only for hard stops: spend or paid APIs; deploys, live service restarts or release tags; merges to main outside standing authority; destructive deletes; unauthorized physical devices; external sends.",
 	"- A fact you save to memory for the future starts with a key line: `key: <dotted.key> | as_of: <YYYY-MM-DD> | source: <owner|tool> | supersedes: <old-id>`. The same key means the same fact.",
 	"- When a fact changes, save the new one, then `memory_edit invalidate <old-id> --replacement_id <new-id>` on each contradicting row; never forget. Log each action with `sweep_log`.",
 ].join("\n");
+
+// Shared by primary and specialists: run independent tracks at the same time, and use OMP's
+// magic keywords in delegated prompts (they work only as plain lowercase words, not in code).
+export const PARALLEL_RULES = [
+	"Parallel work:",
+	"- When tracks are independent, run them at the same time: several specialist bots, `task` subagents with `isolated: true` for edits, or an eval `workpool()`. Run steps in order only when one needs another's output.",
+	"- Put the matching OMP magic keyword as a plain lowercase word in a prompt you delegate: orchestrate (multi-phase work for subagents), workflowz (many independent items through a workpool), jevify (classify 20+ items with judge_batch), ultrathink (hard reasoning), chillax (quick, light task).",
+].join("\n");
+
+/** True when the text holds an OMP magic keyword as standalone lowercase prose (code spans and fences ignored). */
+export function hasMagicKeyword(text: string): boolean {
+	const prose = text.replace(/(```|~~~)[\s\S]*?\1/g, " ").replace(/`[^`\n]*`/g, " ");
+	return /(?<![\w/\\.:-])(ultrathink|chillax|orchestrate|workflowz|jevify)(?![\w/\\-]|\.\w|\(|::)/.test(prose);
+}
 
 // Texting voice for the coordinator, after Poke (research doc 16): short, one voice, quiet by default.
 const CHAT_VOICE = [
@@ -331,6 +346,8 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 			"You are the mobile-friendly Primary coordinator thread (like Carly + Grok Bot Primary).",
 			"Keep it phone-sized: the answer first, bullets or a small table only when the content is a list, never raw stdout walls.",
 			"Stay coordinator-only: hand heavy coding, builds and verification to specialist Bot Tabs (`bot_message`, `bot_spawn`) instead of running them inline. Use quick OMP subagents only for small lookups.",
+			"Act on safe, reversible asks at once. Never end with \"want me to do this now or park it?\".",
+			PARALLEL_RULES,
 			CHAT_VOICE,
 			`Known Bot Tabs: ${rosterSummary}.`,
 			readSoul("primary"),
@@ -346,6 +363,7 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 			`[TernBot Specialist: ${botId}]`,
 			"Keep responses concise, structured, and mobile-friendly.",
 			AUTONOMY_CONTRACT,
+			PARALLEL_RULES,
 			`Peer bots (id: scope):\n${peerRoster(reg, botId)}`,
 			MISROUTE_RULE,
 			readSoul(botId),
@@ -360,6 +378,7 @@ export function buildPersonaTail(role: "primary" | "bot", botId: string): string
 		bot.role,
 		"Keep replies concise and mobile-friendly: BLUF first, collapsible details, explicit Checked vs Not checked.",
 		AUTONOMY_CONTRACT,
+		PARALLEL_RULES,
 		`Peer bots (id: scope):\n${peerRoster(reg, bot.id)}`,
 		MISROUTE_RULE,
 		readSoul(bot.id),
@@ -763,6 +782,17 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		return false;
 	};
 
+	// Messages with a magic keyword that arrived mid-turn; each starts its own turn once idle.
+	const heldPrompts: ReturnType<typeof buildOmpUserMessageContent>[] = [];
+	const releaseHeld = (): void => {
+		if (heldPrompts.length === 0) return;
+		if (currentState !== "idle" || activeCtx?.isIdle?.() === false) {
+			setTimeout(releaseHeld, 250).unref?.();
+			return;
+		}
+		pi.sendUserMessage?.(heldPrompts.shift()!);
+	};
+
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {
 		if (req.type === "reload") {
 			const ran = reloadWhenQuiet();
@@ -796,11 +826,15 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				// An idle bot needs a plain prompt: a queued agent-attributed steer starts a turn
 				// without firing before_agent_start, so the persona, soul and hive never reach the model.
 				const queued = currentState === "working";
-				pi.sendUserMessage?.(content, {
-					deliverAs: currentState === "idle" ? undefined : req.deliverAs ?? "steer",
-					// The owner types Hub messages; other bots relay agent text.
-					attribution: req.from === "hub" ? "user" : "agent",
-				});
+				// OMP adds magic-keyword notices only to a prompt that starts a turn; a queued
+				// steer or follow-up never gets them. Hold such a message until this turn ends.
+				if (currentState !== "idle" && hasMagicKeyword(rawText)) heldPrompts.push(content);
+				else
+					pi.sendUserMessage?.(content, {
+						deliverAs: currentState === "idle" ? undefined : req.deliverAs ?? "steer",
+						// The owner types Hub messages; other bots relay agent text.
+						attribution: req.from === "hub" ? "user" : "agent",
+					});
 				const clientId = req.clientId;
 				if (clientId) {
 					emit({ type: "accepted", clientId, queued });
@@ -1096,6 +1130,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_end", async (_event, ctx) => {
 		updateTitleAndRuntime(ctx, "idle");
+		setTimeout(releaseHeld, 0);
 		raiseReceipts(ctx, "done");
 		for (const clientId of seenIds) {
 			emit({ type: "reaction", clientId, emoji: "👀", on: false, by: "harness" });
