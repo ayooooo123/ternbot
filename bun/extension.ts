@@ -1399,6 +1399,10 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				const bot = role === "bot" ? reg.bots[botId] : null;
 				if (role === "bot" && !bot) return { content: [{ type: "text", text: "This bot is not registered." }], details: { ok: false } };
 				const target = bot ?? reg.primary;
+				// Only the bot's own thread posts to the Hub, as message_end and agent_end do.
+				if (!threadSessionFor(ctx, target.sessionId)) {
+					return { content: [{ type: "text", text: "This chat is not the bot's Hub thread; ask the owner in chat instead." }], details: { ok: false } };
+				}
 				const entry = appendFeedItem(target.sessionId, {
 					botId: bot?.id ?? "primary",
 					author: bot?.name ?? "Primary",
