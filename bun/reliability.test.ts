@@ -288,10 +288,10 @@ exit 0
 	);
 	const env = { ...process.env, HOME: home, TERNBOT_DIR: tb, TERN_BIN: fakeTern, TERNBOT_BOT_ID: "" };
 
-	// 1. Sending to a live bot whose socket is missing fails cleanly without leaving a stale "sent" receipt.
+	// 1. Sending to a busy live bot whose socket is missing says it is waiting, without a stale "sent" receipt.
 	const sendRes = Bun.spawnSync(["bun", CLI, "send", "primary", "--client-id", "test-client-1234", "--", "hello"], { cwd: home, env });
 	expect(sendRes.exitCode).toBe(1);
-	expect(JSON.parse(sendRes.stdout.toString())).toMatchObject({ ok: false, error: 'Socket not found for bot "primary"' });
+	expect(JSON.parse(sendRes.stdout.toString())).toMatchObject({ ok: false, waiting: true });
 	expect(existsSync(join(tb, "receipts-" + PRIMARY_SID + ".json"))).toBe(false);
 
 	// 2. Reconnect primary while busy returns waiting: true AND preserves runtime/primary.json so launcher.sh keeps its guard.
