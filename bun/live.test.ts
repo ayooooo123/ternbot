@@ -5,6 +5,7 @@ import {
 	type HubLive,
 	markDelivered,
 	markFailed,
+	markQueued,
 	queueSend,
 	REACTION_WINDOW_MS,
 	setLink,
@@ -51,6 +52,16 @@ test("accepted delivers with 👀, working.seen marks seen, link goes live", () 
 	expect(item(hub).phase).toBe("seen");
 	expect(hub.bots[BOT]!.working).toEqual({ phase: "thinking", since: T0, activity: undefined });
 	expect(setLink(hub, BOT, "down").bots[BOT]!.link).toBe("down");
+});
+
+test("a held send shows Queued, not Delivered, until the bot's accepted event", () => {
+	let hub = markQueued(sent(), BOT, "c1");
+	expect(item(hub)).toMatchObject({ phase: "queued", reactions: [] });
+	expect(statusLine(item(hub).phase)).toBe("Queued");
+	hub = play(hub, { type: "accepted", clientId: "c1", queued: true });
+	expect(item(hub)).toMatchObject({ phase: "delivered", reactions: [{ text: "👀", count: 1 }] });
+	// A late held reply never takes back a delivery the bot already confirmed.
+	expect(item(markQueued(hub, BOT, "c1")).phase).toBe("delivered");
 });
 
 test("✅ replaces 👀, ⚠️ adds, off removes", () => {

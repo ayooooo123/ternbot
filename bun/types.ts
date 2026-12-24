@@ -97,7 +97,7 @@ export type TernBotIpcRequest =
 	| { type: "reload"; from: string };
 
 /** Harness-set delivery receipt for a message the user sent. The model never sets it. */
-export type TernBotReceipt = "sent" | "delivered" | "seen" | "done";
+export type TernBotReceipt = "sent" | "queued" | "delivered" | "seen" | "done";
 
 export interface TernBotFeedItem {
 	id: string;

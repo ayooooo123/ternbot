@@ -789,23 +789,37 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	// Read at use: role and botId are known only after session_start.
 	const inboxKey = (): string => (role === "primary" ? "primary" : botId);
 	const arrivals = new Map<string, () => void>();
-	// OMP adds keyword notices only to a prompt that starts a turn. A steered keyword message
-	// gets a short hidden note instead, sent once the message is in, so it always follows it.
-	const noteOnArrival = new Set<string>();
+	/** clientIds whose text is in the session, so a retry of the same send is not sent again. */
+	const arrivedClients = new Set<string>();
 	const STEER_CONFIRM_MS = Number(process.env.TERNBOT_STEER_CONFIRM_MS) || 3000;
+	// OMP adds keyword notices only to a prompt that starts a turn. A queued keyword message gets
+	// a short hidden note just before it, in the same queue: both drain in one poll, so the note
+	// never interrupts a tool batch on its own or forces an extra turn.
 	const send = (entry: InboxEntry, content: ReturnType<typeof buildOmpUserMessageContent>, deliverAs?: "steer" | "followUp"): void => {
-		if (deliverAs && keywordNotice(entry.text)) noteOnArrival.add(entry.id);
+		const note = deliverAs ? keywordNotice(entry.text) : undefined;
+		if (note) pi.sendMessage?.({ customType: "ternbot-keyword-notice", content: note, display: false, attribution: "user" }, { deliverAs });
 		pi.sendUserMessage?.(content, { ...(deliverAs ? { deliverAs } : {}), attribution: entry.attribution });
 	};
-	const onArrival = (arrivedText: string): void => {
-		const id = settleInbox(inboxKey(), arrivedText);
-		if (!id) return;
-		arrivals.get(id)?.();
-		arrivals.delete(id);
-		if (noteOnArrival.delete(id)) {
-			const note = keywordNotice(arrivedText);
-			if (note) pi.sendMessage?.({ customType: "ternbot-keyword-notice", content: note, display: false, attribution: "user" }, { deliverAs: "steer" });
+	// The text is in the session: raise the sender's receipt from queued to delivered.
+	const arrivedEntry = (e: InboxEntry, ctx: ExtensionCtx | null | undefined): void => {
+		arrivals.get(e.id)?.();
+		arrivals.delete(e.id);
+		if (!e.clientId) return;
+		arrivedClients.add(e.clientId);
+		if (arrivedClients.size > 200) arrivedClients.delete(arrivedClients.values().next().value!);
+		try {
+			const reg = loadRegistry(ctx?.cwd);
+			const bot = role === "bot" ? reg.bots[botId] : null;
+			markReceipts((bot ?? reg.primary).sessionId, [e.clientId], "delivered");
+		} catch {
+			// Receipts are status only.
 		}
+		if (!turn.unseen.includes(e.clientId)) turn.unseen.push(e.clientId);
+		emit({ type: "accepted", clientId: e.clientId, queued: e.queued === true });
+	};
+	const onArrival = (arrivedText: string, ctx: ExtensionCtx | null | undefined): void => {
+		const e = settleInbox(inboxKey(), arrivedText);
+		if (e) arrivedEntry(e, ctx);
 	};
 	// Sends again, in order, every inbox entry the session does not hold. Main session only:
 	// subagents share the env and would read the parent's inbox.
@@ -823,7 +837,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		let first = currentState === "idle";
 		for (const e of left) {
 			if (arrived.some((a) => a.text === e.match && a.at >= Date.parse(e.at))) {
-				settleInbox(key, e.match);
+				const gone = settleInbox(key, e.match);
+				if (gone) arrivedEntry(gone, ctx);
 				continue;
 			}
 			let content: ReturnType<typeof buildOmpUserMessageContent>;
@@ -861,6 +876,14 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		}
 		if (req.type === "prompt") {
 			try {
+				// A retry of a send the bot already has (same clientId) is never sent twice.
+				if (req.clientId) {
+					const dup = arrivedClients.has(req.clientId) || loadInbox(inboxKey()).some((e) => e.clientId === req.clientId);
+					if (dup) {
+						const delivered = arrivedClients.has(req.clientId);
+						return { ok: true, botId, state: currentState, delivered, ...(delivered ? {} : { held: true }), accepted: { clientId: req.clientId, queued: currentState === "working" } };
+					}
+				}
 				const rawText = req.text ?? "";
 				const correct = req.from === "hub" ? /^\/correct\s+([\s\S]+)$/.exec(rawText.trim()) : null;
 				if (correct) {
@@ -882,6 +905,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 					text: correct ? correctionPrompt(correct[1]!) : rawText,
 					...(req.attachments && req.attachments.length > 0 ? { attachments: req.attachments } : {}),
 					attribution,
+					...(req.clientId ? { clientId: req.clientId } : {}),
+					...(queued ? { queued } : {}),
 					match: contentText(content),
 					at: new Date().toISOString(),
 				};
@@ -899,8 +924,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				send(entry, content, currentState === "idle" ? undefined : req.deliverAs === "followUp" ? "followUp" : "steer");
 				const clientId = req.clientId;
 				if (clientId) {
-					emit({ type: "accepted", clientId, queued });
-					if (!turn.unseen.includes(clientId)) turn.unseen.push(clientId);
+					// "accepted" (Delivered in the Hub) follows only once the text is in the session.
 					emit({ type: "working", since: queued ? turn.since : Date.now(), phase: "queued" });
 					// The bot saves the sent message itself, so the Hub never writes the thread file.
 					const reg = loadRegistry(activeCtx?.cwd);
@@ -1120,7 +1144,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	pi.on("message_start", (event, ctx) => {
 		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
 		if (event?.message?.role === "user") {
-			onArrival(contentText(event.message.content));
+			onArrival(contentText(event.message.content), ctx);
 			return;
 		}
 		if (event?.message?.role !== "assistant") return;
@@ -1215,10 +1239,17 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_end", async (_event, ctx) => {
 		updateTitleAndRuntime(ctx, "idle");
-		// A steer the harness dropped (abort, error) is still in the inbox with nothing queued: send it again.
-		setTimeout(() => {
-			if (currentState === "idle" && ctx?.hasPendingMessages?.() !== true) replayInbox(ctx);
-		}, 0);
+		// A steer the harness dropped (abort, error) is still in the inbox with nothing queued: send it
+		// again, but only once the session is idle, or the "prompt" would go in as a steer without the persona.
+		const replayWhenIdle = (tries: number): void => {
+			if (currentState !== "idle" || ctx?.hasPendingMessages?.() === true) return;
+			if (ctx?.isIdle?.() === false) {
+				if (tries < 40) setTimeout(() => replayWhenIdle(tries + 1), 250).unref?.();
+				return;
+			}
+			replayInbox(ctx);
+		};
+		setTimeout(() => replayWhenIdle(0), 0);
 		raiseReceipts(ctx, "done");
 		for (const clientId of seenIds) {
 			emit({ type: "reaction", clientId, emoji: "👀", on: false, by: "harness" });

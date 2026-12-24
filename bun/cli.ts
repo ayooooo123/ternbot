@@ -808,7 +808,8 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 		}
 	}
 
-	if (clientId) markReceipts(receiptSession, [clientId], "delivered");
+	// A held message is queued in the bot's inbox; the bot raises it to delivered when it arrives.
+	if (clientId) markReceipts(receiptSession, [clientId], result?.held === true ? "queued" : "delivered");
 	appendFeedItem(receiptSession, {
 		...(clientId ? { id: clientId } : {}),
 		botId: targetId,

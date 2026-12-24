@@ -25,7 +25,8 @@ const base = {
 	on: (e, f) => (handlers[e] ??= []).push(f),
 	registerCommand: (name, opts) => (commands[name] = opts),
 	sendMessage: (m) => cards.push(m.content),
-	sendUserMessage: () => {},
+	// Like OMP: a sent prompt starts a user message in the session.
+	sendUserMessage: (c) => setTimeout(() => fire("message_start", { message: { role: "user", content: c } }), 5),
 	registerTool: undefined,
 	zod: undefined,
 };
@@ -120,8 +121,10 @@ test("a prompt with a clientId is accepted, shown working, and saved once", () =
 	expect(out.res.accepted).toEqual({ clientId: "cid-1", queued: false });
 	const ev = out.events as Array<Record<string, unknown>>;
 	const accepted = ev.findIndex((e) => e.type === "accepted");
+	// Working at once; accepted (Delivered) only after the text is in the session, and only once.
 	expect(ev[accepted]).toMatchObject({ clientId: "cid-1", queued: false });
-	expect(ev[accepted + 1]).toMatchObject({ type: "working", phase: "queued" });
+	expect(ev.findIndex((e) => e.type === "working" && e.phase === "queued")).toBeLessThan(accepted);
+	expect(ev.filter((e) => e.type === "accepted")).toHaveLength(1);
 	expect(ev.find((e) => e.type === "working" && Array.isArray(e.seen))?.seen).toEqual(["cid-1"]);
 	expect(ev.some((e) => e.type === "reaction" && e.clientId === "cid-1" && e.emoji === "✅" && e.on)).toBe(true);
 	const thread = JSON.parse(readFileSync(join(tb, `feed-${BOT_SESSION}-end.json`), "utf8"));

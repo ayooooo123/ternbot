@@ -15,6 +15,10 @@ export interface InboxEntry {
 	text: string;
 	attachments?: TernBotAttachment[];
 	attribution: "user" | "agent";
+	/** Hub or CLI receipt id: raised to delivered when the text arrives. */
+	clientId?: string;
+	/** The bot was busy at send time, so this went in as a steer. */
+	queued?: boolean;
 	/** The text part the session will hold; used to see that it arrived. */
 	match: string;
 	at: string;
@@ -56,14 +60,14 @@ export function pushInbox(botKey: string, entry: InboxEntry): void {
 	save(botKey, [...loadInbox(botKey), entry]);
 }
 
-/** Removes the oldest entry whose text arrived in the session; returns its id. */
-export function settleInbox(botKey: string, arrivedText: string): string | undefined {
+/** Removes the oldest entry whose text arrived in the session and returns it. */
+export function settleInbox(botKey: string, arrivedText: string): InboxEntry | undefined {
 	const list = loadInbox(botKey);
 	const i = list.findIndex((e) => e.match === arrivedText);
 	if (i < 0) return undefined;
 	const [gone] = list.splice(i, 1);
 	save(botKey, list);
-	return gone!.id;
+	return gone;
 }
 
 /** Text of a user message's content (string or blocks). */
@@ -86,7 +90,7 @@ const KEYWORD_NOTES: Record<string, string> = {
 
 /**
  * OMP adds its keyword notices only to a prompt that starts a turn. A steer misses them,
- * so the bot adds this short hidden note instead.
+ * so the bot queues this short hidden note just before the message, in the same queue.
  */
 export function keywordNotice(text: string): string | undefined {
 	const prose = text.replace(/(```|~~~)[\s\S]*?\1/g, " ").replace(/`[^`\n]*`/g, " ");
@@ -94,7 +98,7 @@ export function keywordNotice(text: string): string | undefined {
 		new RegExp(`(?<![\\w/\\\\.:-])${k}(?![\\w/\\\\-]|\\.\\w|\\(|::)`).test(prose),
 	);
 	if (found.length === 0) return undefined;
-	return `The message above arrived mid-turn and uses the ${found.join(", ")} keyword${found.length > 1 ? "s" : ""}: ${found
+	return `The next message arrived mid-turn and uses the ${found.join(", ")} keyword${found.length > 1 ? "s" : ""}: ${found
 		.map((k) => KEYWORD_NOTES[k])
 		.join("; ")}.`;
 }

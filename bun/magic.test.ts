@@ -34,7 +34,8 @@ await ext(pi);
 const stamp = (at) => ({ type: "message", timestamp: at, message: { role: "user", content: process.env.SEEN } });
 // SEEN arrived after the send (it counts); SEEN_OLD: the same words, sent long before (they do not).
 const entries = process.env.SEEN ? [stamp(process.env.SEEN_OLD ? "2026-01-01T00:00:00.000Z" : new Date().toISOString())] : [];
-ctx = { cwd: process.cwd(), agent: { kind: process.env.SUB ? "sub" : "main" }, isIdle: () => true, hasPendingMessages: () => false,
+let idle = true;
+ctx = { cwd: process.cwd(), agent: { kind: process.env.SUB ? "sub" : "main" }, isIdle: () => idle, hasPendingMessages: () => false,
 	sessionManager: { getSessionId: () => process.env.SID, getSessionFile: () => undefined, getEntries: () => entries } };
 await fire("session_start", {}, ctx);
 await Bun.sleep(mode === "restart" ? 400 : 50);
@@ -44,12 +45,30 @@ const { sendBotIpc } = await import(process.env.IPC);
 const replies = [];
 if (mode !== "restart") {
 	await fire("agent_start", {}, ctx);
-	replies.push(await sendBotIpc("primary", { type: "prompt", from: "hub", text: "orchestrate: fix the three bugs" }, 8000));
-	replies.push(await sendBotIpc("primary", { type: "prompt", from: "bot", text: "ultrathink about the cache" }, 8000));
-	replies.push(await sendBotIpc("primary", { type: "prompt", from: "hub", text: "plain note" }, 8000));
+	const cid = (n) => (process.env.CLIENT ? { clientId: "c" + n } : {});
+	replies.push(await sendBotIpc("primary", { type: "prompt", from: "hub", text: "orchestrate: fix the three bugs", ...cid(1) }, 8000));
+	replies.push(await sendBotIpc("primary", { type: "prompt", from: "bot", text: "ultrathink about the cache", ...cid(2) }, 8000));
+	replies.push(await sendBotIpc("primary", { type: "prompt", from: "hub", text: "plain note", ...cid(3) }, 8000));
 	replies.push(await sendBotIpc("primary", { type: "sleep", from: "hub" }, 8000));
 }
-console.log(JSON.stringify({ sent, replies }));
+const extra = {};
+// MODE=late: the long tool call ends and the session takes every held steer.
+if (mode === "late") {
+	extra.before = JSON.parse(require("node:fs").readFileSync(process.env.RECEIPTS, "utf8"));
+	for (const s of sent.filter((x) => x.kind === "user")) await fire("message_start", { message: { role: "user", content: s.text } }, ctx);
+}
+// MODE=busyend: the turn ends but the session is not idle yet; the replay must wait for idle.
+if (mode === "busyend") {
+	idle = false;
+	const n = sent.length;
+	await fire("agent_end", {}, ctx);
+	await Bun.sleep(400);
+	extra.whileBusy = sent.length - n;
+	idle = true;
+	await Bun.sleep(600);
+	extra.afterIdle = sent.slice(n).filter((x) => x.kind === "user").map((x) => x.as);
+}
+console.log(JSON.stringify({ sent, replies, ...extra }));
 process.exit(0);
 `;
 
@@ -89,10 +108,11 @@ test("keyword messages from the owner and a bot to a busy bot go in at once, in 
 		{ kind: "user", text: expect.stringContaining("ultrathink about the cache"), as: "steer", by: "agent" },
 		{ kind: "user", text: "[from @hub] plain note", as: "steer", by: "user" },
 	]);
-	// Each notice follows its own message, never the other way round.
+	// Each notice goes just before its own message, in the same steer queue, so both drain in one
+	// poll: the notice never interrupts a tool batch or forces a turn of its own.
 	const kinds = out.sent.map((s: { kind: string; text: string }) => (s.kind === "notice" ? `note:${/orchestrate|ultrathink/.exec(s.text)?.[0]}` : s.text.slice(0, 22)));
-	expect(kinds).toEqual(["[from @hub] orchestrat", "note:orchestrate", expect.stringContaining("ultrathink"), "note:ultrathink", "[from @hub] plain note"]);
-	expect(out.sent.find((s: { kind: string }) => s.kind === "notice")).toMatchObject({ as: "steer", hidden: true });
+	expect(kinds).toEqual(["note:orchestrate", "[from @hub] orchestrat", "note:ultrathink", expect.stringContaining("ultrathink"), "[from @hub] plain note"]);
+	expect(out.sent.filter((s: { kind: string }) => s.kind === "notice").map((s: { as: string; hidden: boolean }) => [s.as, s.hidden])).toEqual([["steer", true], ["steer", true]]);
 	expect(out.replies.slice(0, 3).map((r: { delivered: boolean }) => r.delivered)).toEqual([true, true, true]);
 	expect(inbox()).toEqual([]);
 	expect(out.replies[3]).toMatchObject({ ok: true, state: "sleeping" });
@@ -125,6 +145,23 @@ test("a held message with the same words as an older session message is still re
 	run("stall");
 	const out = run("restart", "[from @hub] plain note", { SEEN_OLD: "1" });
 	expect(users(out.sent).map((s: { text: string }) => s.text.slice(0, 22))).toEqual(["[from @hub] orchestrat", expect.stringContaining("ultrathink"), "[from @hub] plain note"]);
+});
+
+test("a held message is queued, never delivered, until the session takes it; then its receipt is delivered", () => {
+	const receipts = join(home, "ternbot", `receipts-${SID}.json`);
+	writeFileSync(receipts, JSON.stringify({ c1: "sent", c2: "sent", c3: "sent" }));
+	const out = run("late", "", { CLIENT: "1", RECEIPTS: receipts });
+	expect(out.replies.slice(0, 3).map((r: { delivered: boolean; held: boolean }) => [r.delivered, r.held])).toEqual([[false, true], [false, true], [false, true]]);
+	// The bot itself never says delivered while the text is only in its inbox.
+	expect(out.before).toEqual({ c1: "sent", c2: "sent", c3: "sent" });
+	expect(JSON.parse(readFileSync(receipts, "utf8"))).toEqual({ c1: "delivered", c2: "delivered", c3: "delivered" });
+	expect(inbox()).toEqual([]);
+});
+
+test("after a turn ends, a dropped steer is replayed only once the session is idle, as a prompt", () => {
+	const out = run("busyend");
+	expect(out.whileBusy).toBe(0);
+	expect(out.afterIdle).toEqual(["prompt", "followUp", "followUp"]);
 });
 
 test("a subagent never replays its parent's inbox", () => {
