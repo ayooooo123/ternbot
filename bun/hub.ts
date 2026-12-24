@@ -1401,7 +1401,7 @@ class TernBotHubApp {
 		}
 		const head = uiRow(
 			[
-				uiText([span("Catch-up", "bold")], { key: "cu-title", grow: 1 }),
+				uiText([span("Catch-up", "bold"), ...(d?.moving.length ? [span(` · ${d.moving.length} working`, "muted")] : [])], { key: "cu-title", grow: 1 }),
 				uiButton("", {
 					key: "cu-close",
 					icon: "x",
