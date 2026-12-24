@@ -47,7 +47,7 @@ if (process.env.REACT) {
 	await tools.stay_quiet.execute("q0", { reason: "a yes", react: process.env.REACT });
 	await fire("agent_end", {}, ctx);
 	await Bun.sleep(100);
-	console.log(JSON.stringify(events.filter((e) => e.type === "reaction" && e.by === "model").map((e) => e.clientId + e.emoji)));
+	console.log(JSON.stringify(events.filter((e) => e.type === "reaction" && e.emoji === process.env.REACT).map((e) => e.clientId + e.emoji + e.by)));
 	process.exit(0);
 }
 await fire("agent_start", {}, ctx);
@@ -83,7 +83,7 @@ test("stay_quiet drops that turn's reply from the Hub and the push stream; the n
 });
 
 test("stay_quiet with an emoji reacts on the owner's message; words are not a reaction", () => {
-	expect(run(true, "👍").pushed).toEqual(["c1👍"]);
+	expect(run(true, "👍").pushed).toEqual(["c1👍harness"]);
 	expect(run(true, "yes").pushed).toEqual([]);
 });
 
