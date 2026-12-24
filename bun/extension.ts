@@ -30,6 +30,7 @@ import {
 	TERNBOT_DIR,
 	writeRuntimeRecord,
 } from "./registry.ts";
+import { contentText, type InboxEntry, keywordNotice, loadInbox, pushInbox, settleInbox } from "./inbox.ts";
 import type {
 	TernBotAttachment,
 	TernBotEvent,
@@ -295,8 +296,7 @@ export const PARALLEL_RULES = [
 
 /** True when the text holds an OMP magic keyword as standalone lowercase prose (code spans and fences ignored). */
 export function hasMagicKeyword(text: string): boolean {
-	const prose = text.replace(/(```|~~~)[\s\S]*?\1/g, " ").replace(/`[^`\n]*`/g, " ");
-	return /(?<![\w/\\.:-])(ultrathink|chillax|orchestrate|workflowz|jevify)(?![\w/\\-]|\.\w|\(|::)/.test(prose);
+	return keywordNotice(text) !== undefined;
 }
 
 // Texting voice for the coordinator, after Poke (research doc 16): short, one voice, quiet by default.
@@ -783,16 +783,36 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		return false;
 	};
 
-	// Messages with a magic keyword that arrived mid-turn; each starts its own turn once idle.
-	const heldPrompts: { content: ReturnType<typeof buildOmpUserMessageContent>; attribution: "user" | "agent" }[] = [];
-	const releaseHeld = (): void => {
-		if (heldPrompts.length === 0) return;
-		if (currentState !== "idle" || activeCtx?.isIdle?.() === false) {
-			setTimeout(releaseHeld, 250).unref?.();
-			return;
+	// A message to a busy bot is a steer, written to the durable inbox first. It counts as
+	// delivered only once its text starts a message in the session (message_start).
+	const inboxKey = role === "primary" ? "primary" : botId;
+	const arrivals = new Map<string, () => void>();
+	const STEER_CONFIRM_MS = Number(process.env.TERNBOT_STEER_CONFIRM_MS) || 3000;
+	const steer = (content: ReturnType<typeof buildOmpUserMessageContent>, text: string, attribution: "user" | "agent", deliverAs: "steer" | "followUp"): void => {
+		pi.sendUserMessage?.(content, { deliverAs, attribution });
+		const note = keywordNotice(text);
+		if (note) pi.sendMessage?.({ customType: "ternbot-keyword-notice", content: note, display: false, attribution: "user" }, { deliverAs });
+	};
+	// After a restart: send again, in order, every inbox entry the session does not hold yet.
+	const replayInbox = (ctx: ExtensionCtx): void => {
+		const left = loadInbox(inboxKey);
+		if (left.length === 0) return;
+		const seen = new Set<string>();
+		for (const e of ctx.sessionManager?.getEntries?.() ?? []) {
+			const m = (e as { type?: string; message?: { role?: string; content?: unknown } }).message;
+			if ((e as { type?: string }).type === "message" && m?.role === "user") seen.add(contentText(m.content));
 		}
-		const held = heldPrompts.shift()!;
-		pi.sendUserMessage?.(held.content, { attribution: held.attribution });
+		let first = currentState === "idle";
+		for (const e of left) {
+			if (seen.has(e.match)) {
+				settleInbox(inboxKey, e.match);
+				continue;
+			}
+			const content = buildOmpUserMessageContent(e.from, e.text, e.attachments);
+			if (first) pi.sendUserMessage?.(content, { attribution: e.attribution });
+			else steer(content, e.text, e.attribution, "followUp");
+			first = false;
+		}
 	};
 
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {
@@ -832,12 +852,33 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				// steer or follow-up never gets them. Hold such a message until this turn ends.
 				// The owner types Hub messages; other bots relay agent text.
 				const attribution = req.from === "hub" ? "user" : "agent";
-				if (currentState !== "idle" && hasMagicKeyword(rawText)) heldPrompts.push({ content, attribution });
-				else
-					pi.sendUserMessage?.(content, {
-						deliverAs: currentState === "idle" ? undefined : req.deliverAs ?? "steer",
+				let delivered = true;
+				if (currentState === "idle") pi.sendUserMessage?.(content, { attribution });
+				else {
+					const text = correct ? correctionPrompt(correct[1]!) : rawText;
+					const entry: InboxEntry = {
+						id: crypto.randomUUID(),
+						from: req.from,
+						text,
+						...(req.attachments && req.attachments.length > 0 ? { attachments: req.attachments } : {}),
 						attribution,
+						match: contentText(content),
+						at: new Date().toISOString(),
+					};
+					pushInbox(inboxKey, entry);
+					const arrived = new Promise<boolean>((resolve) => {
+						const timer = setTimeout(() => {
+							arrivals.delete(entry.id);
+							resolve(false);
+						}, STEER_CONFIRM_MS);
+						arrivals.set(entry.id, () => {
+							clearTimeout(timer);
+							resolve(true);
+						});
 					});
+					steer(content, text, attribution, req.deliverAs === "followUp" ? "followUp" : "steer");
+					delivered = await arrived;
+				}
 				const clientId = req.clientId;
 				if (clientId) {
 					emit({ type: "accepted", clientId, queued });
@@ -863,7 +904,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 					ok: true,
 					botId,
 					state: currentState,
-					delivered: true,
+					delivered,
+					...(delivered ? {} : { held: true }),
 					...(clientId ? { accepted: { clientId, queued } } : {}),
 				};
 			} catch (err) {
@@ -903,7 +945,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		}
 		if (req.type === "sleep") {
 			// Sleeping exits the process; a held keyword message would be lost.
-			if (heldPrompts.length > 0) return { ok: false, error: "held messages pending" };
+			if (loadInbox(inboxKey).length > 0) return { ok: false, error: "held messages pending" };
 			try {
 				activeCtx?.abort?.();
 				goToSleep();
@@ -942,6 +984,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		const myId = role === "primary" ? "primary" : botId;
 		socketHandle = startBotSocketServer(myId, handleIpc, onSubscribe);
 		updateTitleAndRuntime(ctx, "idle");
+		setTimeout(() => replayInbox(ctx), 0);
 
 		if (role === "bot") {
 			const bot = reg.bots[botId];
@@ -1053,6 +1096,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("message_start", (event, ctx) => {
 		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		if (event?.message?.role === "user") {
+			const id = settleInbox(inboxKey, contentText(event.message.content));
+			if (id) arrivals.get(id)?.();
+			return;
+		}
 		if (event?.message?.role !== "assistant") return;
 		flushDelta();
 		turn.msgId = crypto.randomUUID().slice(0, 8);
@@ -1145,7 +1193,10 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_end", async (_event, ctx) => {
 		updateTitleAndRuntime(ctx, "idle");
-		setTimeout(releaseHeld, 0);
+		// A steer the harness dropped (abort, error) is still in the inbox with nothing queued: send it again.
+		setTimeout(() => {
+			if (currentState === "idle" && ctx?.hasPendingMessages?.() !== true) replayInbox(ctx);
+		}, 0);
 		raiseReceipts(ctx, "done");
 		for (const clientId of seenIds) {
 			emit({ type: "reaction", clientId, emoji: "👀", on: false, by: "harness" });

@@ -143,6 +143,8 @@ export interface TernBotIpcResponse {
 	botId?: string;
 	state?: TernBotRunState;
 	delivered?: boolean;
+	/** `prompt` only: the message is in the bot's durable inbox, not yet in its session. */
+	held?: boolean;
 	/** `reload` only: the bot restarts after its current turn instead of now. */
 	deferred?: boolean;
 	autoresearchActive?: boolean;
