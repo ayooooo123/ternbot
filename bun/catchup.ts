@@ -36,7 +36,7 @@ export interface CatchupInput {
 }
 
 export type CatchupKind = "needs" | "dropped" | "moving" | "done";
-export type CatchupStatus = "waiting" | "approved-not-started" | "tried-failed" | "not-passed-on" | "no-reply";
+export type CatchupStatus = "waiting" | "approved-not-started" | "started-blocked" | "tried-failed" | "not-passed-on" | "no-reply";
 
 export interface CatchupItem {
 	key: string;
@@ -85,6 +85,8 @@ const INSTALLED = /\binstalled\b/i;
 const OUTCOME_NOT = /\b(not|never|no|will|once|until)\b|n't\b|\bwhat is installed\b/i;
 const NOT_DONE = /\bis open\b|\bopened\b|\bdraft\b|\bwaiting\b|\bstarting\b|^\s*(i'm|i am|now |next:)/i;
 const FAILED = /\bfail(ed|s|ure)?\b|\brolled back\b|\brollback\b|\brevert(ed)?\b|\babort(ed)?\b/i;
+/** "blocked on X", "stuck behind X", "waiting for X": the clause after it is the reason. */
+const BLOCKED = /\b(?:blocked|stuck|held up)\b(?:\s+(?:on|by|behind|until|because(?: of)?))?\s+([^.;\n]{3,60})|\bwaiting (?:on|for)\s+([^.;\n]{3,60})/i;
 const WH_QUESTION = /^(who|what|which|when|where|why|how)\b/i;
 const URL_RE = /https?:\/\/[^\s)<>\]"'`]+/;
 const ACTIONS = new Set(
@@ -290,6 +292,8 @@ function askAction(ask: Ask): string {
 	if (ask.labeled && ask.label.length <= 30 && !/^your decision$/i.test(ask.label)) {
 		a = /^#\d+$/.test(ask.label) && act ? `${ask.label} ${act}` : ask.label;
 	} else a = [pr, act].filter(Boolean).join(" ") || "decision";
+	// "ffi" is build jargon: the owner knows it as the engine.
+	a = a.replace(/\bffi(?:-[\w.*-]+)?\b/gi, "engine");
 	// Lower-case a leading capitalised word ("Redeploy" -> "redeploy"), keep acronyms.
 	return /^[A-Z][a-z]/.test(a) ? a[0].toLowerCase() + a.slice(1) : a;
 }
@@ -326,7 +330,7 @@ function outcome(text: string): string | undefined {
 		const rel = RELEASED.exec(s);
 		if (rel) {
 			const tag = rel[1] ?? rel[2];
-			return /^ffi-/i.test(tag) ? "ffi release published" : `${tag} released`;
+			return /^ffi-/i.test(tag) ? "engine release published" : `${tag} released`;
 		}
 		if (INSTALLED.test(s) && !NOT_DONE.test(s)) return "build installed";
 	}
@@ -443,8 +447,12 @@ export function computeCatchup(input: CatchupInput): Catchup {
 							(nums.size ? shares(nums, prNumbers(r.text)) > 0 : !!act && words(r.text).includes(act)),
 					);
 					const failed = later.filter((r) => FAILED.test(r.text)).at(-1);
+					const blocked = later.at(-1) && BLOCKED.exec(stripMd(later.at(-1)!.text));
 					if (failed) {
 						dropped.push(make("dropped", th, failed, ask.label, `${project}: ${action} tried, failed, rolled back`, { status: "tried-failed", approvedBy }));
+					} else if (blocked) {
+						const why = clip(plain(blocked[1] ?? blocked[2] ?? ""), 50);
+						dropped.push(make("dropped", th, later.at(-1)!, ask.label, `${project}: ${action} started, blocked${why ? `: ${why}` : ""}`, { status: "started-blocked", approvedBy }));
 					} else if (!later.length && input.now.getTime() - ms(approval.createdAt) >= 2 * HOUR) {
 						// A fresh approval gives the bot time to start before it counts as dropped.
 						dropped.push(make("dropped", th, askReply, ask.label, `${project}: ${action} approved ${when(approval.createdAt, input.now)}, not started`, { status: "approved-not-started", approvedBy }));
@@ -521,7 +529,14 @@ export function computeCatchup(input: CatchupInput): Catchup {
 }
 
 export function catchupRows(c: Catchup, showAll: boolean): { rows: CatchupItem[]; hidden: number; collapsed: boolean; summary: string } {
-	const all = [...c.needs, ...c.dropped, ...c.moving, ...c.done];
+	// Moving folds into one line unless the owner asks for all rows.
+	const n = c.moving.length;
+	const moving =
+		showAll || n <= 1
+			? c.moving
+			: [{ ...c.moving[0]!, key: "moving-all", text: `${n} bots working: ${c.moving.map((m) => m.project).join(", ")}` }];
+	// Needs and Dropped lead; Done waits behind "Show all" so the card stays short on a phone.
+	const all = [...c.needs, ...c.dropped, ...moving, ...(showAll ? c.done : [])];
 	const rows = showAll ? all : all.slice(0, CATCHUP_ROW_CAP);
 	const collapsed = c.needs.length === 0 && c.dropped.length === 0;
 	const parts = [
@@ -531,7 +546,9 @@ export function catchupRows(c: Catchup, showAll: boolean): { rows: CatchupItem[]
 		c.moving.length ? `${c.moving.length} moving` : "",
 		c.done.length ? `${c.done.length} done` : "",
 	].filter(Boolean);
-	return { rows, hidden: all.length - rows.length, collapsed, summary: parts.join(" · ") };
+	const total = c.needs.length + c.dropped.length + n + c.done.length;
+	// Rows not shown one by one, including the moving rows behind the folded line.
+	return { rows, hidden: total - rows.filter((r) => r.key !== "moving-all").length, collapsed, summary: parts.join(" · ") };
 }
 
 const REPORT_RE = /^\[from @hub\] \[from @([A-Za-z0-9_-]+)\]/;
