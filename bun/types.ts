@@ -20,6 +20,8 @@ export interface TernBotRecord {
 	ternSession: string;
 	/** Undefined/null means unrestricted tools (required for the lab preset's /autoresearch). */
 	toolProfile?: string[] | null;
+	/** omp model selector passed as `--model` on every launch, wake and reconnect; overrides the session's saved model. */
+	model?: string;
 	/** Isolated Tern Browser Block profile name (e.g. "ternbot-scout"). */
 	browserProfile?: string;
 	/** Autoresearch bounds (only used for the lab preset). */

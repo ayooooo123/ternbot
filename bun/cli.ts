@@ -360,7 +360,7 @@ if (cmd === "spawn-primary") {
 }
 
 if (cmd === "create") {
-	// Strict create-only: Usage: create <preset> <name> [--session NAME] [--role TEXT] [--cwd ABS] [--dry-run] [goal...]
+	// Strict create-only: Usage: create <preset> <name> [--session NAME] [--role TEXT] [--cwd ABS] [--model ID] [--dry-run] [goal...]
 	const presetRaw = (args[0] || "custom").toLowerCase() as TernBotPresetName;
 	const preset: TernBotPresetName = presetRaw in PRESETS ? presetRaw : "custom";
 	const rawName = (args[1] || "").trim();
@@ -381,6 +381,7 @@ if (cmd === "create") {
 	let targetSession: string | undefined;
 	let customRole: string | undefined;
 	let cwd: string | undefined;
+	let model: string | undefined;
 	let dryRun = false;
 	const rawAttachPaths: string[] = [];
 	const goalParts: string[] = [];
@@ -393,6 +394,9 @@ if (cmd === "create") {
 			i++;
 		} else if (args[i] === "--cwd" && args[i + 1]) {
 			cwd = requireDirCwd(args[i + 1]);
+			i++;
+		} else if (args[i] === "--model" && args[i + 1]) {
+			model = args[i + 1].trim() || undefined;
 			i++;
 		} else if (args[i] === "--attach" && args[i + 1]) {
 			rawAttachPaths.push(args[i + 1]);
@@ -422,6 +426,7 @@ if (cmd === "create") {
 		cwd: resolvedCwd,
 		ternSession: sessionName,
 		goal: goal || undefined,
+		model,
 	});
 	if (dryRun) {
 		printJson({ ok: true, created: true, dryRun: true, botId: bot.id, session: bot.ternSession, attachments });
@@ -439,13 +444,14 @@ if (cmd === "create") {
 }
 
 if (cmd === "spawn-preset") {
-	// Usage: spawn-preset <preset> [name] [--session NAME] [--role TEXT] [--cwd ABS] [goal...]
+	// Usage: spawn-preset <preset> [name] [--session NAME] [--role TEXT] [--cwd ABS] [--model ID] [goal...]
 	const presetRaw = (args[0] || "scout").toLowerCase() as TernBotPresetName;
 	const preset: TernBotPresetName = presetRaw in PRESETS ? presetRaw : "custom";
 	let name = args[1] && !args[1].startsWith("--") ? args[1] : preset;
 	let targetSession: string | undefined;
 	let customRole: string | undefined;
 	let cwd: string | undefined;
+	let model: string | undefined;
 	const restStart = args[1] && !args[1].startsWith("--") ? 2 : 1;
 	const goalParts: string[] = [];
 	for (let i = restStart; i < args.length; i++) {
@@ -457,6 +463,9 @@ if (cmd === "spawn-preset") {
 			i++;
 		} else if (args[i] === "--cwd" && args[i + 1]) {
 			cwd = requireDirCwd(args[i + 1]);
+			i++;
+		} else if (args[i] === "--model" && args[i + 1]) {
+			model = args[i + 1].trim() || undefined;
 			i++;
 		} else {
 			goalParts.push(args[i]);
@@ -476,6 +485,7 @@ if (cmd === "spawn-preset") {
 		cwd: cwd ?? reg.primary.cwd,
 		ternSession: sessionName,
 		goal: goal || undefined,
+		model,
 	});
 	const existing = await liveRuntime(bot.id);
 	if (existing) {
@@ -496,6 +506,25 @@ if (cmd === "spawn-preset") {
 		timeout: 15000,
 	}).trim();
 	printJson({ ok: true, botId: bot.id, block: out, session: bot.ternSession });
+	process.exit(0);
+}
+
+if (cmd === "model") {
+	// Usage: model <bot> [ID | --clear]: show, pin or clear the omp model a bot launches with.
+	// A live bot keeps its current model until its next wake, reconnect or relaunch.
+	const reg = loadRegistry();
+	const bot = resolveBotByToken(args[0] || "", reg);
+	if (!bot) {
+		printJson({ ok: false, error: `Unknown bot: ${args[0] || ""}` });
+		process.exit(1);
+	}
+	const value = (args[1] || "").trim();
+	if (!value) {
+		printJson({ ok: true, botId: bot.id, model: bot.model ?? null });
+		process.exit(0);
+	}
+	const { bot: saved } = createOrUpdateBot({ name: bot.id, cwd: bot.cwd, model: value === "--clear" ? null : value });
+	printJson({ ok: true, botId: saved.id, model: saved.model ?? null, live: Boolean(await liveRuntime(saved.id)) });
 	process.exit(0);
 }
 

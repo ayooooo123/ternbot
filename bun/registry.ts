@@ -186,6 +186,8 @@ export function createOrUpdateBot(opts: {
 	goal?: string;
 	maxIterations?: number;
 	maxTimeSeconds?: number;
+	/** omp model selector; `null` clears a pinned model. */
+	model?: string | null;
 }): { bot: TernBotRecord; created: boolean } {
 	const reg = loadRegistry(opts.cwd);
 	const id = normalizeBotId(opts.name);
@@ -195,6 +197,8 @@ export function createOrUpdateBot(opts: {
 		if (opts.role) existing.role = opts.role;
 		if (opts.cwd) existing.cwd = opts.cwd;
 		if (opts.ternSession) existing.ternSession = opts.ternSession;
+		if (opts.model === null) delete existing.model;
+		else if (opts.model) existing.model = opts.model;
 		if (existing.preset === "lab" && opts.goal) {
 			existing.autoresearch = {
 				goal: opts.goal,
@@ -223,6 +227,7 @@ export function createOrUpdateBot(opts: {
 		ternSession: opts.ternSession || reg.primary.ternSession || "TernBot",
 		toolProfile: tpl.toolProfile ? [...tpl.toolProfile] : null,
 		browserProfile: `ternbot-${id}`,
+		...(opts.model ? { model: opts.model } : {}),
 		library: [],
 		createdAt: now,
 		updatedAt: now,
