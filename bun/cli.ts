@@ -114,8 +114,9 @@ type ReconnectResult =
 	| { ok: false; botId: string; waiting?: true; error: string };
 
 // A tab Tern restored before TernBot loaded runs the bot's session without its IPC.
-// Once the tab is quiet, close it and start the bot again on the same session.
-async function reconnectBot(botId: string, sessionId: string, launchIfNoTab: boolean): Promise<ReconnectResult> {
+// Once the tab is quiet, close it and start the bot again on the same session. An owner
+// action (`explicit`) needs only an idle tab; automatic reloads also wait for a quiet minute.
+async function reconnectBot(botId: string, sessionId: string, launchIfNoTab: boolean, explicit = false): Promise<ReconnectResult> {
 	if (await liveRuntime(botId, sessionId)) return { ok: true, botId, alreadyLive: true };
 	const { panes, inspected } = inspectTern();
 	if (!inspected) return { ok: false, botId, error: "Could not check open tabs in Tern." };
@@ -124,7 +125,7 @@ async function reconnectBot(botId: string, sessionId: string, launchIfNoTab: boo
 	const pane = mine[0];
 	if (!pane && !launchIfNoTab) return { ok: true, botId, noTab: true };
 	if (pane) {
-		if (!pane.hibernated && (pane.working !== false || (pane.quiet_ms ?? 0) < RECONNECT_QUIET_MS)) {
+		if (!pane.hibernated && (pane.working !== false || (!explicit && (pane.quiet_ms ?? 0) < RECONNECT_QUIET_MS))) {
 			return { ok: false, botId, waiting: true, error: `@${botId} is busy. TernBot reconnects it after a minute of quiet.` };
 		}
 		execFileSync(TERN_BIN, ["close", String(pane.pane)], { timeout: 5000, stdio: "ignore" });
@@ -148,7 +149,7 @@ if (cmd === "reconnect") {
 		printJson({ ok: false, error: `Unknown bot: ${args[0] || ""}` });
 		process.exit(1);
 	}
-	const res = await reconnectBot(target.id, target.sessionId, true);
+	const res = await reconnectBot(target.id, target.sessionId, true, true);
 	printJson(res);
 	process.exit(res.ok ? 0 : 1);
 }
@@ -708,9 +709,18 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 		process.exit(1);
 	}
 	const receiptSession = bot?.sessionId ?? reg.primary.sessionId;
+	// A live bot without its socket (after an install or a restored tab): reconnect it on its
+	// session, wait for the socket, then deliver as usual.
 	if (rt && !existsSync(socketPathFor(targetId))) {
-		printJson({ ok: false, error: `Socket not found for bot "${targetId}"` });
-		process.exit(1);
+		const rc = await reconnectBot(targetId, receiptSession, true, true);
+		if (!rc.ok) {
+			printJson({ ok: false, waiting: rc.waiting, error: rc.waiting ? `@${targetId} is busy; not sent yet. TernBot reconnects it once its turn ends.` : rc.error });
+			process.exit(1);
+		}
+		if (!(await waitFor(() => existsSync(socketPathFor(targetId)), 20_000))) {
+			printJson({ ok: false, error: `@${targetId} restarted but did not come back within 20 s; not sent.` });
+			process.exit(1);
+		}
 	}
 	// Written before delivery so a bot that starts its run first can still raise it.
 	if (clientId) markReceipts(receiptSession, [clientId], "sent");

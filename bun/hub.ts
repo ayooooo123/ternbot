@@ -234,6 +234,10 @@ function traceNode(key: string, trace: TernBotTrace, live: boolean): TspTreeNode
 	);
 }
 
+/** Retry spacing and cap for a message to a busy bot whose socket is missing. */
+const HUB_RECONNECT_RETRY_MS = 15_000;
+const HUB_RECONNECT_TRIES = 40;
+
 /** A message the Hub showed at once, before the bot confirmed it. */
 interface Outgoing {
 	clientId: string;
@@ -243,6 +247,8 @@ interface Outgoing {
 	createdAt: string;
 	phase: "sending" | "delivered" | "failed";
 	error?: string;
+	/** Delivery attempts made while the bot was busy reconnecting. */
+	tries?: number;
 }
 
 type ReceiptView = "sending" | "failed" | TernBotReceipt;
@@ -1253,9 +1259,11 @@ class TernBotHubApp {
 
 	/** A linked bot takes the prompt over its socket; sleeping or native bots go through the CLI (wake). */
 	private async deliver(out: Outgoing): Promise<void> {
-		let ok: boolean;
+		let ok = false;
 		let error: string | undefined;
-		if (this.linked(out.botId)) {
+		let waiting = false;
+		let viaCli = !this.linked(out.botId);
+		if (!viaCli) {
 			const res = await sendBotIpc(
 				out.botId,
 				{ type: "prompt", from: "hub", clientId: out.clientId, text: out.text, attachments: out.attachments },
@@ -1263,15 +1271,28 @@ class TernBotHubApp {
 			);
 			ok = res.ok;
 			error = res.error;
-		} else {
+			// The socket went away (install, restart): the CLI reconnects the bot and delivers.
+			viaCli = !ok && /^Socket not found/.test(error ?? "");
+		}
+		if (viaCli) {
 			const argv = ["send", out.botId, "--client-id", out.clientId];
 			for (const att of out.attachments) argv.push("--attach", att.path);
 			if (out.text) argv.push("--", out.text);
-			const res = await execCli(argv, 20000);
+			const res = await execCli(argv, 45000);
 			ok = res.ok && !!res.parsed;
 			error = res.error;
+			waiting = res.parsed?.waiting === true;
 		}
 		if (this.unmounted) return;
+		// Busy bot without a socket: keep the bubble sending and try again; give up after ~10 min.
+		if (!ok && waiting && (out.tries ?? 0) < HUB_RECONNECT_TRIES) {
+			out.tries = (out.tries ?? 0) + 1;
+			if (out.botId === this.s.selected) this.s.notice = `Waiting for @${out.botId} to finish its turn…`;
+			this.render();
+			setTimeout(() => !this.unmounted && this.queueDelivery(out), HUB_RECONNECT_RETRY_MS).unref?.();
+			return;
+		}
+		if (out.botId === this.s.selected && out.tries) this.s.notice = null;
 		if (!ok) {
 			// The failed bubble keeps the text and offers Retry, so nothing is lost.
 			out.phase = "failed";

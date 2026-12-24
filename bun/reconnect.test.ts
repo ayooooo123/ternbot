@@ -83,8 +83,54 @@ test("reconnect closes a quiet tab that has no IPC and starts the bot on its ses
 test("reconnect never closes a working tab", () => {
 	panes([pane({ working: true, quiet_ms: 500_000 })]);
 	expect(cli("reconnect", "memeget")).toMatchObject({ ok: false, waiting: true });
+	expect(logged()).toEqual([]);
+});
+
+test("an owner reconnect of an idle tab does not wait a quiet minute; reload still does", () => {
 	panes([pane({ working: false, quiet_ms: 5_000 })]);
-	expect(cli("reconnect", "memeget")).toMatchObject({ ok: false, waiting: true });
+	expect(cli("reload")).toMatchObject({ ok: true, reloaded: [] });
+	expect(logged()).toEqual([]);
+	expect(cli("reconnect", "memeget")).toMatchObject({ ok: true, reconnected: true });
+	expect(logged()).toEqual(["close 42", "launch bot memeget"]);
+});
+
+test("send to a live bot whose socket is missing reconnects it and delivers once the socket is back", () => {
+	panes([pane({ working: false, quiet_ms: 0 })]);
+	writeFileSync(
+		join(tb, "runtime", "memeget.json"),
+		JSON.stringify({ botId: "memeget", role: "bot", sessionId: SESSION, pid: process.pid, cwd: home, socketPath: join(tb, "sock", "memeget.sock"), state: "idle", updatedAt: new Date().toISOString() }),
+	);
+	const got = join(home, "got.json");
+	writeFileSync(
+		join(home, "server.ts"),
+		`const { startBotSocketServer } = await import(${JSON.stringify(join(import.meta.dir, "ipc.ts"))});
+const { writeFileSync } = await import("node:fs");
+const h = startBotSocketServer("memeget", (req) => {
+	if (req.type === "prompt") writeFileSync(${JSON.stringify(got)}, JSON.stringify(req));
+	return { ok: true, botId: "memeget", state: "idle", delivered: true };
+});
+setTimeout(() => { h.close(); process.exit(0); }, 8000);
+`,
+	);
+	writeFileSync(
+		join(tb, "launcher.sh"),
+		`#!/bin/bash\necho "launch $*" >> "${log}"\n(sleep 0.5; TERNBOT_DIR="${tb}" bun "${home}/server.ts") >/dev/null 2>&1 &\necho 999\n`,
+	);
+	const res = cli("send", "memeget", "hello again");
+	expect(res).toMatchObject({ ok: true, delivered: true });
+	expect(logged()).toEqual(["close 42", "launch bot memeget"]);
+	expect(JSON.parse(readFileSync(got, "utf8"))).toMatchObject({ type: "prompt", text: "hello again" });
+}, 30000);
+
+test("send to a busy bot whose socket is missing says it is waiting, not a raw socket error", () => {
+	panes([pane({ working: true })]);
+	writeFileSync(
+		join(tb, "runtime", "memeget.json"),
+		JSON.stringify({ botId: "memeget", role: "bot", sessionId: SESSION, pid: process.pid, cwd: home, socketPath: join(tb, "sock", "memeget.sock"), state: "idle", updatedAt: new Date().toISOString() }),
+	);
+	const res = cli("send", "memeget", "hi");
+	expect(res).toMatchObject({ ok: false, waiting: true });
+	expect(String(res.error)).not.toContain("Socket not found");
 	expect(logged()).toEqual([]);
 });
 
