@@ -39,7 +39,7 @@ import {
 } from "./hubwire.ts";
 import { sendBotIpc, subscribeBot } from "./ipc.ts";
 import { deriveRows, evaluate, wakeText } from "./ledger.ts";
-import type { BotHealth } from "./ledger-types.ts";
+import type { BotHealth, LedgerState } from "./ledger-types.ts";
 import { probeProofs, readBotHealth } from "./probes.ts";
 import { loadLedgerState, loadPromises, saveLedgerState } from "./promises.ts";
 import {
@@ -958,6 +958,8 @@ class TernBotHubApp {
 	private ledgerFirst?: NodeJS.Timeout;
 	private ledgerTimer?: NodeJS.Timeout;
 	private ledgerBusy = false;
+	/** Last ledger state, so dedup and the gh budget hold even when the state file cannot be written. */
+	private ledgerMem?: LedgerState;
 
 	/** Promise ledger watcher: probe proofs read-only, wake Primary once per change (information only). */
 	private async ledgerTick(): Promise<void> {
@@ -965,8 +967,11 @@ class TernBotHubApp {
 		this.ledgerBusy = true;
 		try {
 			const explicit = loadPromises();
-			const rows = [...explicit, ...deriveRows(this.s.catchupData ?? EMPTY_CATCHUP, explicit)];
-			const prev = loadLedgerState();
+			// Memory after the first tick (holds even if a save failed); disk on start, so a restart keeps dedup.
+			const prev = this.ledgerMem ?? loadLedgerState();
+			// A kept row no longer covers its owner: the fallback rows come back for that bot.
+			const live = explicit.filter((r) => prev.states[r.id]?.state !== "kept");
+			const rows = [...explicit, ...deriveRows(this.s.catchupData ?? EMPTY_CATCHUP, live)];
 			const now = new Date();
 			const { proofs, ghCalls } = await probeProofs(rows, prev, now);
 			let bots: BotHealth[] = [];
@@ -992,20 +997,15 @@ class TernBotHubApp {
 				} catch (err) {
 					logLedgerOnce("wake send", err);
 				}
-				// Not delivered: forget the key so the next tick retries this wake.
-				// Row wakes also roll back the row's state: evaluate never re-wakes a row already "kept".
+				// Not delivered: forget the key so a later tick retries (evaluate re-emits a wake whose key is not sent).
 				if (!sent) {
 					state.sent = state.sent.filter((k) => k !== w.key);
 					// Drop this tick's wake event too, so the retry is scored once.
 					const i = state.events.findLastIndex((e) => e.at === nowIso && e.kind === w.kind && e.rowId === w.rowId && e.botId === w.botId);
 					if (i >= 0) state.events.splice(i, 1);
-					if (w.rowId) {
-						const before = prev.states[w.rowId];
-						if (before) state.states[w.rowId] = before;
-						else delete state.states[w.rowId];
-					}
 				}
 			}
+			this.ledgerMem = state;
 			saveLedgerState(state);
 		} catch (err) {
 			logLedgerOnce("tick", err);

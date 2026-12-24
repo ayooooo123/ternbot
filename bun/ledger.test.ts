@@ -240,6 +240,49 @@ describe("botHealthFromJsonl", () => {
 	});
 });
 
+describe("evaluate over many ticks", () => {
+	const pr = (n: number) => ({ kind: "pr-merged" as const, repo: "o/app", pr: n });
+	const mk = (n: number) => row({ id: `p-${n}`, owner: "w1", proof: pr(n), createdAt: T("09:00:00"), checkAt: T("12:00:00") });
+
+	test("more than 500 kept rows never re-send an old wake", () => {
+		const rows = Array.from({ length: 600 }, (_, i) => mk(i + 1));
+		const met = Object.fromEntries(rows.map((r) => [proofKey(r.proof), { met: true, detail: "PR merged" } as ProofResult]));
+		const t1 = evaluate(rows, { now: T("10:00:00"), proofs: met, bots: [] }, emptyLedgerState());
+		expect(t1.wakes).toHaveLength(600);
+		const t2 = evaluate(rows, { now: T("10:01:00"), proofs: {}, bots: [] }, t1.state);
+		const t3 = evaluate(rows, { now: T("10:02:00"), proofs: met, bots: [] }, t2.state);
+		expect(t2.wakes.length + t3.wakes.length).toBe(0);
+	});
+
+	test("a tick without a probe keeps the last state and logs no state change", () => {
+		const r = mk(1);
+		const t1 = evaluate([r], { now: T("10:00:00"), proofs: { [proofKey(r.proof)]: { met: false, detail: "PR not merged" } }, bots: [] }, emptyLedgerState());
+		const t2 = evaluate([r], { now: T("10:01:00"), proofs: {}, bots: [] }, t1.state);
+		expect(t2.states[r.id].state).toBe("open");
+		expect(t2.state.events.filter((e) => e.kind === "state")).toHaveLength(1);
+		const t3 = evaluate([r], { now: T("10:02:00"), proofs: { [proofKey(r.proof)]: "unknown" }, bots: [] }, t2.state);
+		expect(t3.states[r.id].state).toBe("unknown");
+	});
+
+	test("state churn never pushes a wake out of the history", () => {
+		const prev: LedgerState = { ...emptyLedgerState(), events: [{ at: T("09:00:00"), kind: "kept", rowId: "p-old" }, ...Array.from({ length: 2500 }, (_, i) => ({ at: T("09:30:00"), kind: "state" as const, rowId: `p-${i}`, state: "open" as RowState }))] };
+		const out = evaluate([], { now: T("10:00:00"), proofs: {}, bots: [] }, prev);
+		expect(out.state.events.filter((e) => e.kind === "kept")).toHaveLength(1);
+		expect(out.state.events.filter((e) => e.kind === "state")).toHaveLength(2000);
+	});
+
+	test("a kill key is forgotten only after its window, so a fresh kill still wakes", () => {
+		const bots = [{ botId: "w1", killedAt: T("10:00:00") }];
+		const t1 = evaluate([], { now: T("10:01:00"), proofs: {}, bots }, emptyLedgerState());
+		expect(t1.wakes).toHaveLength(1);
+		const t2 = evaluate([], { now: T("11:30:00"), proofs: {}, bots }, t1.state);
+		expect(t2.wakes).toHaveLength(0);
+		expect(t2.state.sent).toEqual(["w1:killed:2026-12-01T10:00:00Z"]);
+		const t3 = evaluate([], { now: T("12:30:00"), proofs: {}, bots: [] }, t2.state);
+		expect(t3.state.sent).toEqual([]);
+	});
+});
+
 describe("safetyBlockNote", () => {
 	test("tool-policy text is not a safety block", () => {
 		expect(safetyBlockNote("w1", 'Tool "bash" is blocked by tool policy.\nReason: use read.')).toBeUndefined();
@@ -253,10 +296,18 @@ describe("deriveRows and wakeText", () => {
 
 	test("derives fallback rows; explicit live row for the same owner wins", () => {
 		const rows = deriveRows(c([item({}), item({ fingerprint: "f2", botId: "w2", status: "no-reply" })]), []);
-		expect(rows).toEqual([{ id: "d-f1", what: "P: thing approved, not started", owner: "w1", proof: { kind: "none" }, checkAt: T("14:00:00.000"), createdAt: T("10:00:00"), source: "derived", sourceRef: "s1" }]);
+		expect(rows).toEqual([{ id: rows[0].id, what: "P: thing approved, not started", owner: "w1", proof: { kind: "none" }, checkAt: T("14:00:00.000"), createdAt: T("10:00:00"), source: "derived", sourceRef: "s1" }]);
 		const explicit = row({ id: "p-1", owner: "w1", proof: { kind: "none" }, createdAt: T("09:00:00"), checkAt: T("12:00:00") });
 		expect(deriveRows(c([item({})]), [explicit])).toEqual([]);
 		expect(deriveRows(c([item({})]), [{ ...explicit, dropped: true }])).toHaveLength(1);
+	});
+
+	test("a derived row keeps its id when its text ages from a clock time to 'yesterday'", () => {
+		const [a] = deriveRows(c([item({ text: "P: approved 20:00, not started", fingerprint: "f1" })]), []);
+		const [b] = deriveRows(c([item({ text: "P: approved yesterday, not started", fingerprint: "f9" })]), []);
+		const [other] = deriveRows(c([item({ key: "k2" })]), []);
+		expect(a.id).toBe(b.id);
+		expect(a.id).not.toBe(other.id);
 	});
 
 	test("wake text is one information-only line", () => {

@@ -1,12 +1,12 @@
 // Promise ledger core: pure functions, no I/O. The Hub watcher feeds observations in and sends the
 // returned wakes to Primary. A wake is information only: never approval, never a reason to act.
+import { createHash } from "node:crypto";
 import type { Catchup } from "./catchup";
 import { type BotHealth, type LedgerRow, type LedgerState, type Observation, type RowState, type Wake, type WakeKind, proofKey } from "./ledger-types";
 
 const HOUR = 3_600_000;
 const KILL_WINDOW_MS = 2 * HOUR;
 const DERIVED_CHECK_MS = 4 * HOUR;
-const SENT_CAP = 500;
 const EVENTS_CAP = 2000;
 const DERIVED_STATUSES: Record<string, true> = { "approved-not-started": true, "started-blocked": true, answered: true };
 
@@ -18,7 +18,8 @@ export function deriveRows(c: Catchup, explicit: LedgerRow[]): LedgerRow[] {
 	for (const item of c.dropped) {
 		if (!item.status || !DERIVED_STATUSES[item.status]) continue;
 		if (owned.has(item.botId)) continue;
-		const id = `d-${item.fingerprint}`;
+		// item.key (kind, bot, source, ask label) is stable; the text and its fingerprint change as "20:00" ages to "yesterday".
+		const id = `d-${createHash("sha256").update(item.key).digest("hex").slice(0, 12)}`;
 		if (seen.has(id)) continue;
 		const t = Date.parse(item.sourceAt);
 		if (!Number.isFinite(t)) continue;
@@ -45,7 +46,12 @@ function judge(row: LedgerRow, obs: Observation, nowMs: number, prev: LedgerStat
 	if (prev.states[row.id]?.state === "kept") return { state: "kept", detail: prev.states[row.id].detail, wake: "kept" };
 	const due = nowMs >= Date.parse(row.checkAt);
 	if (row.proof.kind === "none") return due ? { state: "no-proof", wake: "no-proof" } : { state: "open" };
-	const r = obs.proofs[proofKey(row.proof)] ?? "unknown";
+	const r = obs.proofs[proofKey(row.proof)];
+	// Not probed this tick (rate limit): keep the last known state; only a failed probe is "unknown".
+	if (r === undefined) {
+		const before = prev.states[row.id];
+		return before ? { state: before.state, detail: before.detail } : { state: "unknown" };
+	}
 	if (r === "unknown") return { state: "unknown" };
 	if (r.met) return { state: "kept", detail: r.detail, wake: "kept" };
 	return due ? { state: "overdue", detail: r.detail, wake: "overdue" } : { state: "open", detail: r.detail };
@@ -97,12 +103,38 @@ export function evaluate(
 		states,
 		wakes,
 		state: {
-			sent: [...prev.sent, ...newSent].slice(-SENT_CAP),
+			sent: keepSent([...prev.sent, ...newSent], nextStates, nowMs),
 			states: nextStates,
-			events: events.slice(-EVENTS_CAP),
+			events: capEvents(events),
 			ghCalls: [...prev.ghCalls],
 		},
 	};
+}
+
+/**
+ * Sent keys stay while they can still match: row keys for every row the ledger has a state for
+ * (rows are never forgotten, so their wakes never repeat), kill keys while the kill is inside the window.
+ * Row and bot ids hold no ":"; kill keys are `<bot>:killed:<iso>`.
+ */
+function keepSent(keys: string[], states: LedgerState["states"], nowMs: number): string[] {
+	const out = new Set<string>();
+	for (const k of keys) {
+		const head = k.slice(0, k.indexOf(":"));
+		const killed = `${head}:killed:`;
+		if (k.startsWith(killed)) {
+			const t = Date.parse(k.slice(killed.length));
+			if (Number.isFinite(t) && nowMs - t <= KILL_WINDOW_MS) out.add(k);
+		} else if (states[head]) out.add(k);
+	}
+	return [...out];
+}
+
+/** State changes and wakes are capped apart, so state churn never pushes wakes out of the score history. */
+function capEvents(events: LedgerState["events"]): LedgerState["events"] {
+	const wakes = events.filter((e) => e.kind !== "state").slice(-EVENTS_CAP);
+	const states = events.filter((e) => e.kind === "state").slice(-EVENTS_CAP);
+	const keep = new Set([...wakes, ...states]);
+	return events.filter((e) => keep.has(e));
 }
 
 function hhmm(iso: string): string {

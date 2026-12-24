@@ -3,6 +3,7 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { defaultPrimaryJsonl, messageText } from "./catchup.ts";
+import { messageSender } from "./hubwire.ts";
 import type { LedgerRow, LedgerState } from "./ledger-types.ts";
 import { loadLedgerState, loadPromises } from "./promises.ts";
 import { loadRegistry, readRuntimeRecord } from "./registry.ts";
@@ -93,7 +94,7 @@ export function computeScore(input: ScoreInput): Score {
 	};
 }
 
-const HUB_PREFIX = "[from @hub]";
+const HUB_PREFIX_RE = /^(?:\[from @hub\]\s*)+/;
 
 /** Reads ledger state, explicit rows and the live Primary session JSONL. Missing files yield empty input. */
 export function loadScoreInput(now: Date, days: number): ScoreInput {
@@ -128,8 +129,9 @@ export function loadScoreInput(now: Date, days: number): ScoreInput {
 		const ref = `${file}:${i + 1}`;
 		if (m.role === "user") {
 			const text = messageText(m.content).trimStart();
-			if (!text.startsWith(HUB_PREFIX)) return;
-			const body = text.slice(HUB_PREFIX.length).trimStart();
+			// Owner text arrives with a `[from @hub]` prefix, or bare when typed in the tab or when it wakes Primary.
+			if (!text || messageSender("", text)) return;
+			const body = text.replace(HUB_PREFIX_RE, "").trimStart();
 			if (/^(Approved|Cancelled):/.test(body)) return;
 			ownerMessages.push({ at: rec.timestamp, ref, text: body.slice(0, 2000) });
 		} else if (m.role === "assistant" && m.stopReason === "stop") {
