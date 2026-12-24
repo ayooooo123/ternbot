@@ -578,7 +578,7 @@ export function catchupRows(c: Catchup, showAll: boolean): { rows: CatchupItem[]
 const REPORT_RE = /^\[from @hub\] \[from @([A-Za-z0-9_-]+)\]/;
 let logCache: { path: string; size: number; mtimeMs: number; log: PrimaryLog } | null = null;
 
-function messageText(content: unknown): string {
+export function messageText(content: unknown): string {
 	if (typeof content === "string") return content;
 	if (!Array.isArray(content)) return "";
 	return content
@@ -623,7 +623,7 @@ export function readPrimaryLog(path: string): PrimaryLog {
 	return log;
 }
 
-function defaultPrimaryJsonl(sessionId: string): string | undefined {
+export function defaultPrimaryJsonl(sessionId: string): string | undefined {
 	const dir = join(SESSIONS_DIR, "primary");
 	try {
 		const f = readdirSync(dir).find((n) => n.endsWith(`_${sessionId}.jsonl`));

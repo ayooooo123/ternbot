@@ -38,6 +38,10 @@ import {
 	workingText,
 } from "./hubwire.ts";
 import { sendBotIpc, subscribeBot } from "./ipc.ts";
+import { deriveRows, evaluate, wakeText } from "./ledger.ts";
+import type { BotHealth } from "./ledger-types.ts";
+import { probeProofs, readBotHealth } from "./probes.ts";
+import { loadLedgerState, loadPromises, saveLedgerState } from "./promises.ts";
 import {
 	applyBotEvent,
 	emptyHubLive,
@@ -530,6 +534,16 @@ function savedDrafts(drafts: Record<string, Draft>): Record<string, SavedDraft> 
 }
 
 const HIVE_INTERVAL_MS = 15 * 60 * 1000;
+const LEDGER_INTERVAL_MS = 60 * 1000;
+const LEDGER_FIRST_MS = 20 * 1000;
+const EMPTY_CATCHUP: Catchup = { needs: [], dropped: [], moving: [], done: [] };
+const ledgerLogged = new Set<string>();
+
+function logLedgerOnce(kind: string, err: unknown): void {
+	if (ledgerLogged.has(kind)) return;
+	ledgerLogged.add(kind);
+	console.error(`ledger: ${kind} failed: ${err instanceof Error ? err.message : String(err)}`);
+}
 let hiveMissingLogged = false;
 
 /** One read-only pass of the X likes DB into hive.jsonl; a missing DB logs once and is skipped. */
@@ -910,6 +924,10 @@ class TernBotHubApp {
 		this.schedulePoll();
 		setTimeout(runHiveIngest, 2000);
 		setInterval(runHiveIngest, HIVE_INTERVAL_MS);
+		this.ledgerFirst = setTimeout(() => void this.ledgerTick(), LEDGER_FIRST_MS);
+		this.ledgerFirst.unref?.();
+		this.ledgerTimer = setInterval(() => void this.ledgerTick(), LEDGER_INTERVAL_MS);
+		this.ledgerTimer.unref?.();
 
 		process.on("SIGINT", () => this.shutdown(0, true));
 		process.on("SIGTERM", () => this.shutdown(0, false));
@@ -923,6 +941,8 @@ class TernBotHubApp {
 		}
 		if (this.unmounted) return;
 		this.unmounted = true;
+		clearTimeout(this.ledgerFirst);
+		clearInterval(this.ledgerTimer);
 		clearTimeout(this.pollTimer);
 		this.pollTimer = undefined;
 		this.runtimeWatch?.close();
@@ -933,6 +953,65 @@ class TernBotHubApp {
 		this.links.clear();
 		this.tsp.close(clearResume);
 		process.exit(code);
+	}
+
+	private ledgerFirst?: NodeJS.Timeout;
+	private ledgerTimer?: NodeJS.Timeout;
+	private ledgerBusy = false;
+
+	/** Promise ledger watcher: probe proofs read-only, wake Primary once per change (information only). */
+	private async ledgerTick(): Promise<void> {
+		if (this.ledgerBusy || this.unmounted) return;
+		this.ledgerBusy = true;
+		try {
+			const explicit = loadPromises();
+			const rows = [...explicit, ...deriveRows(this.s.catchupData ?? EMPTY_CATCHUP, explicit)];
+			const prev = loadLedgerState();
+			const now = new Date();
+			const { proofs, ghCalls } = await probeProofs(rows, prev, now);
+			let bots: BotHealth[] = [];
+			try {
+				bots = readBotHealth(now);
+			} catch (err) {
+				logLedgerOnce("bot health", err);
+			}
+			const nowIso = now.toISOString();
+			const { wakes, state } = evaluate(rows, { now: nowIso, proofs, bots }, prev);
+			state.ghCalls = ghCalls;
+			const byId = new Map(rows.map((r) => [r.id, r]));
+			for (const w of wakes) {
+				let sent = false;
+				try {
+					const res = await sendBotIpc(
+						"primary",
+						{ type: "prompt", from: "ledger", text: wakeText(w, w.rowId ? byId.get(w.rowId) : undefined), deliverAs: "followUp" },
+						4000,
+					);
+					sent = res.ok;
+					if (!res.ok) logLedgerOnce("wake send", new Error(res.error ?? "not ok"));
+				} catch (err) {
+					logLedgerOnce("wake send", err);
+				}
+				// Not delivered: forget the key so the next tick retries this wake.
+				// Row wakes also roll back the row's state: evaluate never re-wakes a row already "kept".
+				if (!sent) {
+					state.sent = state.sent.filter((k) => k !== w.key);
+					// Drop this tick's wake event too, so the retry is scored once.
+					const i = state.events.findLastIndex((e) => e.at === nowIso && e.kind === w.kind && e.rowId === w.rowId && e.botId === w.botId);
+					if (i >= 0) state.events.splice(i, 1);
+					if (w.rowId) {
+						const before = prev.states[w.rowId];
+						if (before) state.states[w.rowId] = before;
+						else delete state.states[w.rowId];
+					}
+				}
+			}
+			saveLedgerState(state);
+		} catch (err) {
+			logLedgerOnce("tick", err);
+		} finally {
+			this.ledgerBusy = false;
+		}
 	}
 
 	/** Slow poll: Tern's tabs are only seen by inspect, so it runs while some bot has no link. */
