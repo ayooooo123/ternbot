@@ -232,7 +232,10 @@ describe("botHealthFromJsonl", () => {
 	});
 	test("idle exit after a restart's aborted-turn marker is not a second kill", () => {
 		const lines = [...killed, msg(T("10:05:00"), "assistant", "aborted"), exit(T("10:32:00"))];
-		expect(botHealthFromJsonl("w1", lines).killedAt).toBeUndefined();
+		// The first kill stays (its wake key dedups); the idle exit at 10:32 is not a new kill.
+		expect(botHealthFromJsonl("w1", lines).killedAt).toBe(T("10:02:00"));
+		// The marker written 1 s after the kill must not hide it from the next tick.
+		expect(botHealthFromJsonl("w1", [...killed, msg(T("10:02:01"), "assistant", "aborted")]).killedAt).toBe(T("10:02:00"));
 		expect(botHealthFromJsonl("w1", [msg(T("10:00:00"), "assistant", "error"), exit(T("10:02:00"))]).killedAt).toBeUndefined();
 	});
 });

@@ -177,9 +177,10 @@ export function botHealthFromJsonl(botId: string, lines: string[]): BotHealth {
 			const m = e.message;
 			sawMessage = true;
 			finished = m?.role === "assistant" && (m?.stopReason === "stop" || m?.stopReason === "aborted" || m?.stopReason === "error");
-			if (finished) killedAt = undefined;
+			// A restart's "aborted" marker ends the dead turn but must not erase the kill it records.
+			if (finished && m?.stopReason !== "aborted") killedAt = undefined;
 		} else if (e.type === "custom" && e.customType === "session_exit" && e.data?.kind === "process_exit") {
-			killedAt = sawMessage && !finished && typeof e.timestamp === "string" ? e.timestamp : undefined;
+			if (sawMessage && !finished && typeof e.timestamp === "string") killedAt = e.timestamp;
 		}
 	}
 	return killedAt ? { botId, killedAt, detail: "process exited mid-turn" } : { botId };
