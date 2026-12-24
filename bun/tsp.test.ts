@@ -101,3 +101,22 @@ test("TspSession emits OSC 7577 on start and clears only on explicit user close"
 	s2.close(true);
 	expect(chunks2.join("")).toContain(":clear=1");
 });
+
+test("TspSession rebuilds the surface after Tern rejects a frame", () => {
+	const chunks: string[] = [];
+	const s = new TspSession({}, (c) => chunks.push(c));
+	s.start({ app: "ternbot", ver: "0", role: "plugin.ternbot.hub", title: "Hub" });
+	const apc = (raw: string) => (s as never as { handleApc(r: string): void }).handleApc(raw);
+	const regions = (label: string) => ({
+		main: { id: "main", k: "col", c: [{ id: "send", k: "button", p: { label } }] },
+	}) as never;
+	s.render(regions("Send"));
+	apc(`tsp;e;${JSON.stringify({ ev: "ack", s: 1 })}`);
+	s.render(regions("Send now"));
+	chunks.length = 0;
+	apc(`tsp;e;${JSON.stringify({ ev: "error", msg: "malformed f body: unexpected end of hex escape" })}`);
+	const out = chunks.join("");
+	expect(out).toContain('["del","main"]');
+	expect(out).toContain('["add","main"');
+	s.close(false);
+});

@@ -680,6 +680,8 @@ export class TspSession {
 	private chunkSeq = 0;
 	private pasteReadSeq = 0;
 	private prevRegions: SurfaceRegions | null = null;
+	/** Tern rejected a frame, so its tree no longer matches `prevRegions`: the next frame rebuilds every region. */
+	private resync = false;
 	private pendingRegions: SurfaceRegions | null = null;
 	private pendingFocus: string | null = null;
 	private lastFocus: string | null = null;
@@ -910,7 +912,16 @@ export class TspSession {
 		}
 		const next = this.pendingRegions;
 		this.pendingRegions = null;
-		const ops = reconcileRegions(this.prevRegions, next, SURFACE_ID);
+		let ops: TspFrameOp[];
+		if (this.resync) {
+			this.resync = false;
+			this.lastFocus = null;
+			const old = this.prevRegions;
+			ops = old ? [old.main, old.dock, old.layer].filter((r) => r !== undefined).map((r): TspFrameOp => ["del", r!.id]) : [];
+			ops.push(...reconcileRegions(null, next, SURFACE_ID));
+		} else {
+			ops = reconcileRegions(this.prevRegions, next, SURFACE_ID);
+		}
 		if (this.pendingFocus && this.pendingFocus !== this.lastFocus) {
 			ops.push(["focus", this.pendingFocus]);
 			this.lastFocus = this.pendingFocus;
@@ -1002,6 +1013,14 @@ export class TspSession {
 			const evName = parsed.ev;
 			if (evName === "error") {
 				this.logTspError(parsed);
+				// A rejected frame left Tern's tree behind ours; later diffs would target
+				// nodes Tern never got (Send, editor) and the Hub would look alive but ignore taps.
+				if (parsed.op === "f" || (typeof parsed.msg === "string" && parsed.msg.includes(" f body"))) {
+					this.resync = true;
+					this.inFlight = Math.max(0, this.inFlight - 1);
+					this.pendingRegions ??= this.prevRegions;
+					this.flushFrame();
+				}
 			}
 			if (evName === "ack") {
 				this.inFlight = Math.max(0, this.inFlight - 1);
