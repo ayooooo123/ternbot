@@ -36,7 +36,7 @@ export interface CatchupInput {
 }
 
 export type CatchupKind = "needs" | "dropped" | "moving" | "done";
-export type CatchupStatus = "waiting" | "approved-not-started" | "started-blocked" | "tried-failed" | "not-passed-on" | "no-reply";
+export type CatchupStatus = "waiting" | "answered" | "approved-not-started" | "started-blocked" | "tried-failed" | "not-passed-on" | "no-reply";
 
 export interface CatchupItem {
 	key: string;
@@ -254,7 +254,13 @@ function parseBullet(raw: string): Ask {
 }
 
 const prNumbers = (s: string) => new Set(s.match(/(?<![\w-])#\d+/g) ?? []);
-const words = (s: string) => s.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+// One subject, three names: the engine release is the native (ffi) release.
+const words = (s: string) =>
+	s
+		.toLowerCase()
+		.replace(/\b(?:engine|ffi)[\s-]+release\b/g, "native release")
+		.split(/[^a-z0-9]+/)
+		.filter(Boolean);
 const distinctive = (s: string) => new Set(words(s).filter((w) => w.length >= 5 && !STOP.has(w) && !ACTIONS.has(w)));
 const actionOf = (s: string) => words(s).find((w) => ACTIONS.has(w));
 
@@ -303,7 +309,12 @@ function segments(text: string): string[] {
 	return text
 		.split(/\n|;\s+/)
 		// "do not block / wait for / hold X" pushes X forward; it is neither a hold nor a go.
-		.map((s) => stripMd(s).replace(/\b(?:do not|don'?t|never)\s+(?:block|hold|wait|delay)\w*/gi, ""))
+		// "do not come back to ask" and "without asking" push it forward too.
+		.map((s) =>
+			stripMd(s)
+				.replace(/\b(?:do not|don'?t|never)\s+(?:block|hold|wait|delay)\w*/gi, "")
+				.replace(/\b(?:do not|don'?t|never)\s+(?:come back (?:to|and) )?ask\w*(?: again)?|\bwithout asking\b/gi, ""),
+		)
 		.filter(Boolean);
 }
 
@@ -398,13 +409,16 @@ export function computeCatchup(input: CatchupInput): Catchup {
 				const raised = replies.find(isThisAsk) ?? askReply;
 				// Latest segment-scoped owner approval within 36h, even if it predates the ask (owner-initiated).
 				let approval: TernBotFeedItem | undefined;
+				// First go of the unbroken run of approvals: the owner has waited since then.
+				let firstApproval: TernBotFeedItem | undefined;
 				let seg: string | undefined;
 				// Rule B via Primary: a forward segment stating the owner approved this action and it failed / rolled back.
 				let failNote: { msg: TernBotFeedItem; seg: string } | undefined;
 				for (const e of recentOwner) {
 					const v = approvalVerdict(e, topic);
-					if (v === null) approval = seg = failNote = undefined;
+					if (v === null) approval = firstApproval = seg = failNote = undefined;
 					else if (v) {
+						firstApproval ??= e;
 						approval = e;
 						seg = v;
 						failNote = undefined; // A later go supersedes an earlier failure note (same-message note re-set below).
@@ -412,7 +426,12 @@ export function computeCatchup(input: CatchupInput): Catchup {
 					if (isPrimaryFwd(e) && !BOT_RELAY.test(e.text)) {
 						// Past-tense outcome only: "keep a rollback ready" is a plan, not a failure.
 						const s = segments(e.text).find(
-							(x) => sameTopic(topic, x) && /\b(failed|rolled back|reverted|aborted)\b/i.test(x) && /\bapproved\b/i.test(x),
+							// The segment's own first action must be this one: a relay redeploy note that mentions a release is not about the release.
+							(x) =>
+								sameTopic(topic, x) &&
+								actionOf(x) === actionOf(topic) &&
+								/\b(failed|rolled back|reverted|aborted)\b/i.test(x) &&
+								/\bapproved\b/i.test(x),
 						);
 						if (s) failNote = { msg: e, seg: s };
 					}
@@ -446,23 +465,32 @@ export function computeCatchup(input: CatchupInput): Catchup {
 							!isThisAsk(r) &&
 							(nums.size ? shares(nums, prNumbers(r.text)) > 0 : !!act && words(r.text).includes(act)),
 					);
-					const failed = later.filter((r) => FAILED.test(r.text)).at(-1);
+					// "The code did not fail" is not a failure.
+					const failed = later.filter((r) => FAILED.test(r.text.replace(/\b(?:did not|didn'?t|does not|doesn'?t|not|never)\s+fail\w*/gi, ""))).at(-1);
 					const blocked = later.at(-1) && BLOCKED.exec(stripMd(later.at(-1)!.text));
 					if (failed) {
 						dropped.push(make("dropped", th, failed, ask.label, `${project}: ${action} tried, failed, rolled back`, { status: "tried-failed", approvedBy }));
 					} else if (blocked) {
 						const why = clip(plain(blocked[1] ?? blocked[2] ?? ""), 50);
 						dropped.push(make("dropped", th, later.at(-1)!, ask.label, `${project}: ${action} started, blocked${why ? `: ${why}` : ""}`, { status: "started-blocked", approvedBy }));
-					} else if (!later.length && input.now.getTime() - ms(approval.createdAt) >= 2 * HOUR) {
+					} else if (!later.length && input.now.getTime() - ms((firstApproval ?? approval).createdAt) >= 2 * HOUR) {
 						// A fresh approval gives the bot time to start before it counts as dropped.
-						dropped.push(make("dropped", th, askReply, ask.label, `${project}: ${action} approved ${when(approval.createdAt, input.now)}, not started`, { status: "approved-not-started", approvedBy }));
+						const first = firstApproval ?? approval;
+						dropped.push(make("dropped", th, askReply, ask.label, `${project}: ${action} approved ${when(first.createdAt, input.now)}, not started`, { status: "approved-not-started", approvedBy }));
 					}
 					continue;
 				}
+				// An owner or Primary message on this subject after the bot first asked answered it, even
+				// without a clear verdict: never ask again. Show the row with Open only.
 				if (ownerEnds.some((e) => ms(e.createdAt) > ms(askReply.createdAt) && answers(e.text, topic))) continue;
+				const onSubject = ownerEnds.filter((e) => ms(e.createdAt) > ms(raised.createdAt) && segments(e.text).some((s) => sameTopic(topic, s)));
+				if (onSubject.length) {
+					dropped.push(make("dropped", th, onSubject.at(-1)!, ask.label, `${project}: ${action} answered ${when(onSubject.at(-1)!.createdAt, input.now)}, check progress`, { status: "answered" }));
+					continue;
+				}
 				const choices: Array<{ label: string; reply: string }> = [];
 				if (!WH_QUESTION.test(ask.body)) choices.push({ label: "Yes, go", reply: `Re ${ask.label}: yes, go ahead.` });
-				if (ask.defaultText || choices.length) choices.push({ label: "Keep default", reply: `Re ${ask.label}: keep your default.` });
+				if (ask.defaultText || choices.length) choices.push({ label: "Not now", reply: `Re ${ask.label}: not now; do not start it.` });
 				needs.push(make("needs", th, askReply, ask.label, `${project}: ${action} waiting since ${when(raised.createdAt, input.now)}`, {
 					question: ask.question,
 					defaultText: ask.defaultText,
@@ -529,12 +557,9 @@ export function computeCatchup(input: CatchupInput): Catchup {
 }
 
 export function catchupRows(c: Catchup, showAll: boolean): { rows: CatchupItem[]; hidden: number; collapsed: boolean; summary: string } {
-	// Moving folds into one line unless the owner asks for all rows.
+	// Moving and Done wait behind "Show all"; the title line carries the working count.
 	const n = c.moving.length;
-	const moving =
-		showAll || n <= 1
-			? c.moving
-			: [{ ...c.moving[0]!, key: "moving-all", text: `${n} bots working: ${c.moving.map((m) => m.project).join(", ")}` }];
+	const moving = showAll ? c.moving : [];
 	// Needs and Dropped lead; Done waits behind "Show all" so the card stays short on a phone.
 	const all = [...c.needs, ...c.dropped, ...moving, ...(showAll ? c.done : [])];
 	const rows = showAll ? all : all.slice(0, CATCHUP_ROW_CAP);
@@ -547,8 +572,7 @@ export function catchupRows(c: Catchup, showAll: boolean): { rows: CatchupItem[]
 		c.done.length ? `${c.done.length} done` : "",
 	].filter(Boolean);
 	const total = c.needs.length + c.dropped.length + n + c.done.length;
-	// Rows not shown one by one, including the moving rows behind the folded line.
-	return { rows, hidden: total - rows.filter((r) => r.key !== "moving-all").length, collapsed, summary: parts.join(" · ") };
+	return { rows, hidden: total - rows.length, collapsed, summary: parts.join(" · ") };
 }
 
 const REPORT_RE = /^\[from @hub\] \[from @([A-Za-z0-9_-]+)\]/;

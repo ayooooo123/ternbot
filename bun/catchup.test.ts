@@ -115,6 +115,22 @@ describe("approval (rule A)", () => {
 		expect(out.dropped.some((d) => d.status === "approved-not-started")).toBe(false);
 	});
 
+	test("a re-asked engine release that Primary already approved as the ffi release never asks again", () => {
+		const ask = item("tube", "start", "@tube", "**Waiting on you**\n- **Engine release:** may I cut the engine release? Default: I do not start it.", 900);
+		const go = item("tube", "end", "@primary -> @tube", "[Forwarded from @primary (hop=1)] FFI RELEASE: GO NOW. The owner approved the native release; do not come back to ask.", 600);
+		const reask = item("tube", "start", "@tube", "**Waiting on you**\n- **Engine release:** may I cut the engine release? Default: I do not start it.", 300);
+		const out = computeCatchup({ now: NOW, threads: [thread("primary", []), thread("tube", [ask, go, reask])] });
+		expect(out.needs).toHaveLength(0);
+		expect(out.dropped.map((d) => d.status)).toEqual(["approved-not-started"]);
+		expect(all(out).some((i) => i.answers?.length)).toBe(false);
+	});
+
+	test("control: a real unanswered ask still shows with Yes, go and Not now", () => {
+		const ask = item("tube", "start", "@tube", "**Waiting on you**\n- **Engine release:** may I cut the engine release? Default: I do not start it.", 300);
+		const out = computeCatchup({ now: NOW, threads: [thread("primary", []), thread("tube", [ask])] });
+		expect(out.needs.map((n) => n.answers?.map((a) => a.label))).toEqual([["Yes, go", "Not now"]]);
+	});
+
 	test("an owner go conditional on other work landing is not a standing approval", () => {
 		const ask5 = item("relay", "start", "@relay", "**Waiting on you**\n- **Redeploy:** may I redeploy the relay server? Default: I wait.", 100);
 		const cond = item("relay", "end", "You → @relay", "Approved: redeploy the relay server once the network fixes land.", 300);
@@ -307,8 +323,7 @@ describe("catchupRows", () => {
 
 	test("caps at 6 in needs, dropped, moving, done order", () => {
 		const r = catchupRows(c, false);
-		expect(r.rows.map((x) => x.key)).toEqual(["needs7", "needs8", "needs9", "dropped5", "dropped6", "moving-all"]);
-		expect(r.rows.at(-1)?.text).toBe("2 bots working: P, P");
+		expect(r.rows.map((x) => x.key)).toEqual(["needs7", "needs8", "needs9", "dropped5", "dropped6"]);
 		expect(r.hidden).toBe(4);
 		expect(r.collapsed).toBe(false);
 		const full = catchupRows(c, true);
