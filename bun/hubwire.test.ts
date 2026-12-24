@@ -1,11 +1,34 @@
 import { describe, expect, test } from "bun:test";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
+
+describe("messageSender", () => {
+	test("owner messages stay the owner's, including a bare [from @hub] prefix", () => {
+		expect(messageSender("You → @primary", "fix the build")).toBeNull();
+		expect(messageSender("You → @primary", "[from @hub] fix the build")).toBeNull();
+	});
+	test("a [from @bot] prefix names the bot and leaves a clean body", () => {
+		expect(messageSender("You → @primary", "[from @infra] host is up")).toEqual({ from: "infra", body: "host is up" });
+	});
+	test("nested hub, forward and From prefixes all strip; the first bot wins", () => {
+		expect(messageSender("You → @primary", "[from @hub] [Forwarded from @opp-finder (hop=1)] From @opp-finder: 3 leads")).toEqual({
+			from: "opp-finder",
+			body: "3 leads",
+		});
+	});
+	test("a forward author names the sender even without a prefix", () => {
+		expect(messageSender("@peartube-manager → @tern", "please rebase")).toEqual({ from: "peartube-manager", body: "please rebase" });
+	});
+	test("text that only mentions a bot mid-sentence is not a bot message", () => {
+		expect(messageSender("You", "ask [from @infra] later")).toBeNull();
+	});
+});
 import {
 	approvalReply,
 	canRetireHygiene,
 	hygieneKindLabel,
 	hygieneQueue,
 	linkDecision,
+	messageSender,
 	openApproval,
 	linkDelay,
 	liveTurnView,

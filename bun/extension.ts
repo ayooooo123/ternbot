@@ -849,7 +849,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 					appendFeedItem((bot ?? reg.primary).sessionId, {
 						id: clientId,
 						botId: bot?.id ?? "primary",
-						author: `You → @${bot?.id ?? "primary"}`,
+						author: `${req.from && req.from !== "hub" ? `@${req.from}` : "You"} → @${bot?.id ?? "primary"}`,
 						icon: bot?.icon ?? "✨",
 						side: "end",
 						text: req.text ?? "",
