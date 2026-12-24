@@ -22,7 +22,7 @@ import {
 	linkDecision,
 	messageSender,
 	liveTurnView,
-	openApproval,
+	approvalStates,
 	openAsk,
 	outboxProps,
 	replyVariant,
@@ -1756,11 +1756,12 @@ class TernBotHubApp {
 			this.sendDraft();
 			return;
 		}
-		// Approval card taps act only on the thread's newest draft, so a stale card cannot fire.
+		// A tap acts on its own card, and only while that card is still open.
 		const approve = /^approval-(send|edit|cancel):(.+)$/.exec(act);
 		if (approve) {
-			const item = openApproval(this.s.feed.filter((f) => f.botId === this.s.selected));
-			if (!item?.approval || item.id !== approve[2]) return;
+			const thread = this.s.feed.filter((f) => f.botId === this.s.selected);
+			const item = thread.find((f) => f.id === approve[2]);
+			if (!item?.approval || approvalStates(thread).get(item.id) !== "pending") return;
 			if (approve[1] === "edit") {
 				const text = `Change the draft for ${item.approval.action}:\n${item.approval.draft}`;
 				setDraft(this.currentDraft(), text, text.length);
@@ -2240,6 +2241,7 @@ class TernBotHubApp {
 			});
 			views.set(out.clientId, out.phase);
 		}
+		const approvals = approvalStates(shown);
 		for (const shownItem of shown) {
 			// A message another bot sent sits on the bot side under that bot's badge, not as "You".
 			const sender = shownItem.side === "end" ? messageSender(shownItem.author, shownItem.text) : null;
@@ -2313,20 +2315,24 @@ class TernBotHubApp {
 					),
 				);
 			}
+			// Each approval card keeps its own buttons until the owner answers that card.
+			const approvalState = item.approval ? approvals.get(item.id) : undefined;
+			if (approvalState === "pending") {
+				messages.push(
+					uiRow(
+						[
+							uiButton("Send", { key: `approval-send-${item.id}`, icon: "check", variant: "primary", actions: { click: `approval-send:${item.id}` } }),
+							uiButton("Edit", { key: `approval-edit-${item.id}`, actions: { click: `approval-edit:${item.id}` } }),
+							uiButton("Cancel", { key: `approval-cancel-${item.id}`, icon: "x", variant: "quiet", actions: { click: `approval-cancel:${item.id}` } }),
+						],
+						{ key: `approval-actions-${item.id}`, role: "tb-approval", gap: "xs", align: "center" },
+					),
+				);
+			} else if (approvalState) {
+				const label = approvalState === "approved" ? "Approved" : approvalState === "edited" ? "Edited" : "Cancelled";
+				messages.push(uiRow([uiText([span(label, "muted")])], { key: `approval-done-${item.id}`, role: "tb-approval", gap: "xs", align: "center" }));
+			}
 			previous = author;
-		}
-		const pending = openApproval(shown);
-		if (pending) {
-			messages.push(
-				uiRow(
-					[
-						uiButton("Send", { key: "approval-send", icon: "check", variant: "primary", actions: { click: `approval-send:${pending.id}` } }),
-						uiButton("Edit", { key: "approval-edit", actions: { click: `approval-edit:${pending.id}` } }),
-						uiButton("Cancel", { key: "approval-cancel", icon: "x", variant: "quiet", actions: { click: `approval-cancel:${pending.id}` } }),
-					],
-					{ key: "approval-actions", role: "tb-approval", gap: "xs", align: "center" },
-				),
-			);
 		}
 		const pushTurn = this.linked(this.s.selected) ? liveTurnView(this.hub.bots[this.s.selected], shown) : null;
 		if (pushTurn) {
