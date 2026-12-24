@@ -11,6 +11,7 @@ import {
 	saveAttachmentBuffer,
 	type RecentAttachableItem,
 } from "./attachments.ts";
+import { type Catchup, type CatchupItem, computeCatchup, loadCatchupInput } from "./catchup.ts";
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
 import {
@@ -336,6 +337,49 @@ interface HubState {
 	lastError: string | null;
 	hygiene: HubHygieneState;
 	blobCache: Map<string, string>;
+	catchup: CatchupSaved;
+	catchupOpen: boolean;
+	catchupData: Catchup | null;
+	catchupByButton: boolean;
+}
+
+interface CatchupSaved {
+	lastLooked?: string;
+	day?: string;
+	seen: Record<string, string>;
+	dismissed: Record<string, string>;
+	snoozed: Record<string, string>;
+}
+
+function strMap(v: unknown): Record<string, string> {
+	const out: Record<string, string> = {};
+	if (v && typeof v === "object") {
+		for (const [k, x] of Object.entries(v as Record<string, unknown>)) if (typeof x === "string") out[k] = x;
+	}
+	return out;
+}
+
+function loadCatchupSaved(v: unknown): CatchupSaved {
+	const r = v && typeof v === "object" ? (v as Record<string, unknown>) : {};
+	return {
+		lastLooked: typeof r.lastLooked === "string" ? r.lastLooked : undefined,
+		day: typeof r.day === "string" ? r.day : undefined,
+		seen: strMap(r.seen),
+		dismissed: strMap(r.dismissed),
+		snoozed: strMap(r.snoozed),
+	};
+}
+
+function localDay(d = new Date()): string {
+	const p = (n: number) => String(n).padStart(2, "0");
+	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+function nextMorning(now = new Date()): string {
+	const d = new Date(now);
+	d.setHours(8, 0, 0, 0);
+	if (d <= now) d.setDate(d.getDate() + 1);
+	return d.toISOString();
 }
 
 const HUB_EXTRA_CSS = `
@@ -476,17 +520,23 @@ function runHiveIngest(): void {
 	}
 }
 
-function loadSavedState(): { selected?: string; targetSession?: string; drafts: Record<string, Draft> } {
+function loadSavedState(): {
+	selected?: string;
+	targetSession?: string;
+	drafts: Record<string, Draft>;
+	catchup: CatchupSaved;
+} {
 	try {
-		if (!existsSync(STATE_PATH)) return { drafts: {} };
+		if (!existsSync(STATE_PATH)) return { drafts: {}, catchup: loadCatchupSaved(undefined) };
 		const raw = JSON.parse(readFileSync(STATE_PATH, "utf8")) as Record<string, unknown>;
 		return {
 			selected: typeof raw.selected === "string" ? raw.selected : undefined,
 			targetSession: typeof raw.targetSession === "string" ? raw.targetSession : undefined,
 			drafts: loadSavedDrafts(raw.drafts),
+			catchup: loadCatchupSaved(raw.catchup),
 		};
 	} catch {
-		return { drafts: {} };
+		return { drafts: {}, catchup: loadCatchupSaved(undefined) };
 	}
 }
 
@@ -496,7 +546,12 @@ function saveState(s: HubState): void {
 		const tmp = `${STATE_PATH}.${process.pid}.tmp`;
 		writeFileSync(
 			tmp,
-			JSON.stringify({ selected: s.selected, targetSession: s.targetSession, drafts: savedDrafts(s.drafts) }),
+			JSON.stringify({
+				selected: s.selected,
+				targetSession: s.targetSession,
+				drafts: savedDrafts(s.drafts),
+				catchup: s.catchup,
+			}),
 			{ mode: 0o600 },
 		);
 		renameSync(tmp, STATE_PATH);
@@ -778,6 +833,10 @@ class TernBotHubApp {
 			lastError: null,
 			hygiene: { plan: null, loading: false, error: null, index: 0, expanded: null, dismissed: {}, applied: [] },
 			blobCache: new Map(),
+			catchup: saved.catchup,
+			catchupOpen: false,
+			catchupData: null,
+			catchupByButton: false,
 		};
 
 		this.tsp = new TspSession({
@@ -807,6 +866,12 @@ class TernBotHubApp {
 			stylesheet: HUB_EXTRA_CSS,
 			resumeArgv,
 		});
+		const today = localDay();
+		if (this.s.catchup.day !== today) {
+			this.s.catchupOpen = true;
+			this.s.catchup.day = today;
+			saveState(this.s);
+		}
 		this.render();
 		void this.refreshSnapshot(true, true);
 		this.startLinks();
@@ -982,14 +1047,17 @@ class TernBotHubApp {
 		return d;
 	}
 
+	private botStates = "";
+
 	private selectBot(id: string, allowMissing = false): void {
 		if (id !== "primary" && !allowMissing && !findBot(this.s.bots, id)) return;
 		if (this.s.selected !== id) {
 			this.s.selected = id;
 			this.s.selectionVersion += 1;
 			this.s.confirmDelete = null;
-			saveState(this.s);
 		}
+		this.s.catchup.seen[id] = new Date().toISOString();
+		saveState(this.s);
 		if (!this.s.drafts[id]) {
 			this.s.drafts[id] = newEmptyDraft();
 		}
@@ -1155,7 +1223,10 @@ class TernBotHubApp {
 		this.s.primary = (p.primary as PrimaryInfo) ?? null;
 		const bots = Array.isArray(p.bots) ? ([...(p.bots as BotInfo[])]) : [];
 		bots.sort(sortByUrgency);
+		const prevStates = this.botStates;
+		this.botStates = [`primary:${this.s.primary?.state ?? ""}`, ...bots.map((b) => `${b.id}:${b.state}`)].join(",");
 		this.s.bots = bots;
+		if (this.botStates !== prevStates) this.recomputeCatchup();
 		this.s.sessions =
 			Array.isArray(p.sessions) && p.sessions.length > 0 ? (p.sessions as string[]) : ["TernBot"];
 		this.s.feed = Array.isArray(p.feed) ? (p.feed as FeedItem[]) : [];
@@ -1232,10 +1303,108 @@ class TernBotHubApp {
 		this.sendText(text, attachments);
 	}
 
-	private sendText(text: string, attachments: TernBotAttachment[] = []): void {
+	private recomputeCatchup(): void {
+		const c = this.s.catchup;
+		try {
+			this.s.catchupData = computeCatchup(
+				loadCatchupInput({ lastLooked: c.lastLooked, seen: c.seen, dismissed: c.dismissed, snoozed: c.snoozed }),
+			);
+		} catch {
+			this.s.catchupData = null;
+		}
+		const d = this.s.catchupData;
+		const empty = !d || d.needs.length + d.dropped.length + d.moving.length + d.done.length === 0;
+		if (empty && !this.s.catchupByButton) this.s.catchupOpen = false;
+	}
+
+	private catchupItem(key: string): CatchupItem | undefined {
+		const d = this.s.catchupData;
+		if (!d) return undefined;
+		return [...d.needs, ...d.dropped, ...d.moving, ...d.done].find((i) => i.key === key);
+	}
+
+	private dismissCatchup(item: CatchupItem): void {
+		this.s.catchup.dismissed[item.key] = item.fingerprint;
+		saveState(this.s);
+		this.recomputeCatchup();
+	}
+
+	private catchupCard(): TspTreeNode | null {
+		const d = this.s.catchupData;
+		const sections: Array<[string, CatchupItem[]]> = d
+			? [
+					["Needs you", d.needs],
+					["Dropped", d.dropped],
+					["Moving", d.moving],
+					["Done since you last looked", d.done],
+				]
+			: [];
+		const body: TspTreeNode[] = [];
+		for (const [title, items] of sections) {
+			if (items.length === 0) continue;
+			body.push(uiText([span(title, "muted")], { key: `cu-h-${title}` }));
+			for (const item of items) body.push(this.catchupRow(item));
+		}
+		if (body.length === 0) {
+			if (!this.s.catchupByButton) return null;
+			body.push(uiText([span("All caught up", "muted")], { key: "cu-empty" }));
+		}
+		const head = uiRow(
+			[
+				uiText([span("Catch-up", "bold")], { key: "cu-title", grow: 1 }),
+				uiButton("", {
+					key: "cu-close",
+					icon: "x",
+					variant: "quiet",
+					shrink: 0,
+					title: "Close catch-up",
+					aria: "Close catch-up",
+					actions: { click: "cu:close" },
+				}),
+			],
+			{ key: "cu-head", gap: "xs" },
+		);
+		return uiCol([head, ...body], { key: "cu-card", gap: "xs" });
+	}
+
+	private catchupRow(item: CatchupItem): TspTreeNode {
+		const k = `cu-${item.key}`;
+		const small = (text: string, act: string, aria: string, icon?: string): TspTreeNode =>
+			uiButton(text, { key: `${k}-${act}`, icon, variant: "quiet", shrink: 0, title: aria, aria, actions: { click: act } });
+		const lead =
+			item.kind === "moving" && item.stage
+				? `${"●".repeat(Math.max(0, item.stage.done))}${"○".repeat(Math.max(0, item.stage.total - item.stage.done))} `
+				: "";
+		const line = uiEl(
+			"button",
+			{ key: `${k}-sel`, grow: 1, basis: 0, aria: item.text, actions: { click: `select:${item.botId}` } },
+			[uiText([span(`${lead}${item.kind === "needs" && item.question ? item.question : item.text}`)])],
+		);
+		const rowKids: TspTreeNode[] = [line];
+		if (item.kind === "done" && item.url) rowKids.push(uiText([span(item.url, "muted")], { key: `${k}-url`, shrink: 1 }));
+		rowKids.push(
+			small("", `cu:snooze:${item.key}`, "Snooze until tomorrow", "clock"),
+			small("", `cu:dismiss:${item.key}`, "Dismiss", "x"),
+		);
+		const kids: TspTreeNode[] = [uiRow(rowKids, { key: `${k}-row`, gap: "xs" })];
+		if (item.kind === "needs") {
+			if (item.defaultText) kids.push(uiText([span(`Default: ${item.defaultText}`, "muted")], { key: `${k}-def` }));
+			if (item.answers?.length) {
+				kids.push(
+					uiRow(
+						item.answers.map((a, n) => small(a.label, `cu:answer:${item.key}:${n}`, a.label)),
+						{ key: `${k}-ans`, gap: "xs", wrap: true },
+					),
+				);
+			}
+		}
+		return uiCol(kids, { key: k, gap: "none" });
+	}
+
+	private sendText(text: string, attachments: TernBotAttachment[] = [], botId = this.s.selected): void {
 		const out: Outgoing = {
 			clientId: randomUUID(),
-			botId: this.s.selected,
+			botId,
 			text,
 			attachments,
 			createdAt: new Date().toISOString(),
@@ -1917,6 +2086,52 @@ class TernBotHubApp {
 			this.render();
 			return;
 		}
+		if (act === "cu:close") {
+			this.s.catchupOpen = false;
+			this.s.catchupByButton = false;
+			this.s.catchup.lastLooked = new Date().toISOString();
+			saveState(this.s);
+			this.render();
+			return;
+		}
+		if (act === "cu:toggle") {
+			if (this.s.catchupOpen && this.catchupCard()) {
+				this.s.catchupOpen = false;
+				this.s.catchupByButton = false;
+				this.s.catchup.lastLooked = new Date().toISOString();
+				saveState(this.s);
+			} else {
+				this.s.catchupOpen = true;
+				this.s.catchupByButton = true;
+				this.recomputeCatchup();
+			}
+			this.render();
+			return;
+		}
+		if (act.startsWith("cu:dismiss:") || act.startsWith("cu:snooze:")) {
+			const snooze = act.startsWith("cu:snooze:");
+			const item = this.catchupItem(act.slice(snooze ? 10 : 11));
+			if (item) {
+				if (snooze) {
+					this.s.catchup.snoozed[item.key] = nextMorning();
+					saveState(this.s);
+					this.recomputeCatchup();
+				} else this.dismissCatchup(item);
+			}
+			this.render();
+			return;
+		}
+		if (act.startsWith("cu:answer:")) {
+			const m = /^cu:answer:(.+):(\d+)$/.exec(act);
+			const item = m ? this.catchupItem(m[1]) : undefined;
+			const answer = item?.answers?.[Number(m?.[2])];
+			if (item && answer) {
+				this.sendText(answer.reply, [], item.botId);
+				this.dismissCatchup(item);
+			}
+			this.render();
+			return;
+		}
 		if (act.startsWith("select:")) {
 			const id = act.slice(7);
 			this.selectBot(id);
@@ -2185,6 +2400,17 @@ class TernBotHubApp {
 					}),
 				);
 			}
+			items.push(
+				uiButton(cols < 45 ? "" : "Catch-up", {
+					key: "catchup",
+					icon: "sparkle",
+					variant: "quiet",
+					shrink: 0,
+					title: "Catch-up",
+					aria: "Catch-up",
+					actions: { click: "cu:toggle" },
+				}),
+			);
 			items.push(
 				uiButton(cols < 45 ? "" : "Hygiene", {
 					key: "hygiene",
@@ -3203,7 +3429,8 @@ class TernBotHubApp {
 			grow: 1,
 		});
 
-		const mainTree = uiCol([convoCol]);
+		const card = this.s.catchupOpen ? this.catchupCard() : null;
+		const mainTree = uiCol(card ? [card, convoCol] : [convoCol]);
 
 		const dockTree = this.composer(recipientKey, selectedName, selectedState, selectedPreset);
 
