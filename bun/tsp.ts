@@ -106,6 +106,8 @@ export interface TspSessionCallbacks {
 	onClose?: () => void;
 	/** Tern acked frame `seq` at local epoch ms `at` (for latency tracing). */
 	onAck?: (seq: number, at: number) => void;
+	/** Tern rejected the rebuild too; the screen may be stale until `rebuild()` succeeds. */
+	onSyncLost?: (msg: string) => void;
 }
 
 export const SURFACE_ID = "p";
@@ -120,10 +122,20 @@ export function utf16Splice(
 	toU16: number,
 	insert: string,
 ): { text: string; cursor: number } {
-	const start = Math.max(0, Math.min(text.length, Math.floor(fromU16)));
-	const end = Math.max(start, Math.min(text.length, Math.floor(toU16)));
+	const start = codePointBoundary(text, Math.max(0, Math.min(text.length, Math.floor(fromU16))), false);
+	const to = Math.max(0, Math.min(text.length, Math.floor(toU16)));
+	const end = to <= Math.floor(fromU16) ? start : codePointBoundary(text, to, true);
 	const next = text.slice(0, start) + insert + text.slice(end);
 	return { text: next, cursor: start + insert.length };
+}
+
+/** Moves `pos` off the middle of a surrogate pair, so a splice never leaves half an emoji. */
+function codePointBoundary(text: string, pos: number, forward: boolean): number {
+	if (pos <= 0 || pos >= text.length) return pos;
+	const lead = text.charCodeAt(pos - 1);
+	const trail = text.charCodeAt(pos);
+	const inside = lead >= 0xd800 && lead <= 0xdbff && trail >= 0xdc00 && trail <= 0xdfff;
+	return inside ? (forward ? pos + 1 : pos - 1) : pos;
 }
 
 export function adjacentUtf16Cursor(text: string, cursor: number, forward: boolean): number {
@@ -486,14 +498,33 @@ export class TerminalStreamParser {
 		this.onPlainChar = handlers.onPlainChar;
 	}
 
+	/** A lead surrogate that ended the last chunk; it joins the next chunk's first unit. */
+	private lead = "";
+
 	feed(chunk: string): void {
+		if (this.lead) {
+			chunk = this.lead + chunk;
+			this.lead = "";
+		}
 		for (let i = 0; i < chunk.length; i++) {
-			const ch = chunk[i]!;
+			let ch = chunk[i]!;
 			const code = chunk.charCodeAt(i);
 			switch (this.state) {
 				case "normal": {
 					if (code === 0x1b) {
 						this.state = "esc";
+					} else if (code >= 0xd800 && code <= 0xdbff) {
+						// Emoji arrive as two UTF-16 units; key handlers get the whole code point.
+						if (i + 1 >= chunk.length) {
+							this.lead = ch;
+							return;
+						}
+						const next = chunk.charCodeAt(i + 1);
+						if (next >= 0xdc00 && next <= 0xdfff) {
+							ch += chunk[i + 1]!;
+							i += 1;
+						}
+						this.onPlainChar(ch);
 					} else {
 						this.onPlainChar(ch);
 					}
@@ -680,6 +711,10 @@ export class TspSession {
 	private chunkSeq = 0;
 	private pasteReadSeq = 0;
 	private prevRegions: SurfaceRegions | null = null;
+	/** Tern rejected a frame, so its tree no longer matches `prevRegions`: the next frame rebuilds every region. */
+	private resync = false;
+	/** A rebuild went out and has no ack yet; a second rejection stops instead of looping. */
+	private rebuildInFlight = false;
 	private pendingRegions: SurfaceRegions | null = null;
 	private pendingFocus: string | null = null;
 	private lastFocus: string | null = null;
@@ -887,6 +922,15 @@ export class TspSession {
 		}
 	}
 
+	/** Sends every region again, so Tern's tree matches ours after a rejected frame. */
+	rebuild(): void {
+		if (this.closed) return;
+		this.resync = true;
+		this.rebuildInFlight = true;
+		this.pendingRegions ??= this.prevRegions;
+		this.flushFrame();
+	}
+
 	render(regions: SurfaceRegions, focusId?: string | null): void {
 		if (this.closed) return;
 		this.pendingRegions = regions;
@@ -910,7 +954,16 @@ export class TspSession {
 		}
 		const next = this.pendingRegions;
 		this.pendingRegions = null;
-		const ops = reconcileRegions(this.prevRegions, next, SURFACE_ID);
+		let ops: TspFrameOp[];
+		if (this.resync) {
+			this.resync = false;
+			this.lastFocus = null;
+			const old = this.prevRegions;
+			ops = old ? [old.main, old.dock, old.layer].filter((r) => r !== undefined).map((r): TspFrameOp => ["del", r!.id]) : [];
+			ops.push(...reconcileRegions(null, next, SURFACE_ID));
+		} else {
+			ops = reconcileRegions(this.prevRegions, next, SURFACE_ID);
+		}
 		if (this.pendingFocus && this.pendingFocus !== this.lastFocus) {
 			ops.push(["focus", this.pendingFocus]);
 			this.lastFocus = this.pendingFocus;
@@ -920,7 +973,10 @@ export class TspSession {
 
 		this.seq += 1;
 		this.inFlight += 1;
-		const payload = JSON.stringify({ sf: SURFACE_ID, s: this.seq, ops });
+		// A lone surrogate serializes as `\udXXX`, which Tern rejects and so drops the whole frame.
+		const payload = JSON.stringify({ sf: SURFACE_ID, s: this.seq, ops }, (_k, v) =>
+			typeof v === "string" ? v.toWellFormed() : v,
+		);
 		this.sendApc("f", "", payload);
 	}
 
@@ -1002,9 +1058,21 @@ export class TspSession {
 			const evName = parsed.ev;
 			if (evName === "error") {
 				this.logTspError(parsed);
+				// A rejected frame left Tern's tree behind ours; later diffs would target
+				// nodes Tern never got (Send, editor) and the Hub would look alive but ignore taps.
+				if (parsed.op === "f" || (typeof parsed.msg === "string" && parsed.msg.includes(" f body"))) {
+					this.inFlight = Math.max(0, this.inFlight - 1);
+					if (this.rebuildInFlight) {
+						this.rebuildInFlight = false;
+						this.cb.onSyncLost?.(typeof parsed.msg === "string" ? parsed.msg : "frame rejected");
+					} else {
+						this.rebuild();
+					}
+				}
 			}
 			if (evName === "ack") {
 				this.inFlight = Math.max(0, this.inFlight - 1);
+				this.rebuildInFlight = false;
 				this.cb.onAck?.(typeof parsed.s === "number" ? parsed.s : this.seq, Date.now());
 				clearTimeout(this.creditTimer);
 				this.creditTimer = undefined;

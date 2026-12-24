@@ -734,6 +734,8 @@ class TernBotHubApp {
 	private outbox: Outgoing[] = [];
 	/** Sends to one bot run in order; other bots are not held up. */
 	private sendChains = new Map<string, Promise<void>>();
+	/** Tern rejected a frame and its rebuild; the dock shows why, with a Reload button. */
+	private syncLost = false;
 	private unmounted = false;
 	/** Push state per bot: streaming turn, working phase, receipts, link. */
 	private hub: HubLive = emptyHubLive();
@@ -785,6 +787,10 @@ class TernBotHubApp {
 			onKey: (key) => this.handleKey(key),
 			onResize: () => this.render(),
 			onClose: () => this.shutdown(0),
+			onSyncLost: () => {
+				this.syncLost = true;
+				this.render();
+			},
 		});
 	}
 
@@ -1793,6 +1799,11 @@ class TernBotHubApp {
 			});
 			return;
 		}
+		if (act === "tsp_reload") {
+			this.syncLost = false;
+			this.tsp.rebuild();
+			return;
+		}
 		if (act === "retry_sync") {
 			this.s.snapshotError = null;
 			this.s.notice = "Syncing…";
@@ -2468,6 +2479,11 @@ class TernBotHubApp {
 					{ key: "working-row", role: "tb-working", gap: "xs", align: "center" },
 				),
 			);
+		} else if (this.syncLost) {
+			dock.push(uiRow([
+				uiText([span("Tern did not take the last screen update, so this screen may be out of date.", "error")]),
+				uiButton("Reload", { key: "tsp-reload", icon: "refresh", size: "sm", actions: { click: "tsp_reload" } }),
+			], { key: "sync-lost", gap: "xs", align: "center" }));
 		} else if (this.s.lastError) {
 			dock.push(uiText([span(this.s.lastError, "error")], { key: "err-note" }));
 		} else if (state === "native") {
