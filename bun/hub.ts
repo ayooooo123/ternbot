@@ -391,6 +391,26 @@ function nextMorning(now = new Date()): string {
 }
 
 const HUB_EXTRA_CSS = `
+/* Name over status ("Primary" / "Ready"), never run together; long text ends in an ellipsis. */
+.tb-label {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+.tb-name,
+.tb-detail {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tb-name {
+  font-weight: 550;
+}
+.tb-detail {
+  font-size: 12px;
+  color: var(--t3);
+}
 [data-role="tb-bar"] {
   min-height: 28px;
   padding: 0 2px;
