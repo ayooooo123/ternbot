@@ -84,6 +84,7 @@ if (mode === "primary") {
     cwd: bot.cwd,
     ternSession: bot.ternSession || reg.primary.ternSession || "TernBot",
     preset: bot.preset,
+    model: bot.model || "",
     maxTime: bot.autoresearch?.maxTimeSeconds || 0,
     goal: bot.autoresearch?.goal || ""
   }));
@@ -98,6 +99,7 @@ TERN_SESSION="${SESSION_OVERRIDE:-$(printf '%s' "${META}" | "${BUN_BIN}" -e 'con
 PRESET="$(printf '%s' "${META}" | "${BUN_BIN}" -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.preset)')"
 META_MAX_TIME="$(printf '%s' "${META}" | "${BUN_BIN}" -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.maxTime)')"
 META_GOAL="$(printf '%s' "${META}" | "${BUN_BIN}" -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.goal)')"
+META_MODEL="$(printf '%s' "${META}" | "${BUN_BIN}" -e 'const d = JSON.parse(await Bun.stdin.text()); console.log(d.model || "")')"
 
 MAX_TIME="${MAX_TIME_OVERRIDE:-${META_MAX_TIME}}"
 BOT_SESSION_DIR="${SESSIONS_DIR}/${RESOLVED_BOT_ID}"
@@ -116,6 +118,11 @@ OMP_CMD=(
   --session-id "${SESSION_ID}"
   --session-dir "${BOT_SESSION_DIR}"
 )
+
+# A pinned model wins over the one the session saved (omp: an explicit --model skips the restore).
+if [[ -n "${META_MODEL}" ]]; then
+  OMP_CMD+=(--model "${META_MODEL}")
+fi
 
 if [[ -n "${MAX_TIME}" && "${MAX_TIME}" != "0" ]]; then
   OMP_CMD+=(--max-time "${MAX_TIME}")
