@@ -73,6 +73,14 @@ test("a model reaction more than 3 s after the send is dropped", () => {
 	expect(emojis(ok)).toEqual(["🎉"]);
 });
 
+test("a stay_quiet reaction sent at turn end survives past the 3 s window", () => {
+	const hub = applyBotEvent(sent(), BOT, line(
+		{ type: "reaction", clientId: "c1", emoji: "👍", on: true, by: "harness" },
+		{ at: T0 + REACTION_WINDOW_MS + 60_000 },
+	));
+	expect(emojis(hub)).toEqual(["👍"]);
+});
+
 test("stale and duplicate seq lines are ignored", () => {
 	const first = line({ type: "accepted", clientId: "c1", queued: false });
 	const hub = applyBotEvent(sent(), BOT, first);

@@ -310,7 +310,7 @@ const CHAT_VOICE = [
 	"- You are one mind to the owner: never mention delivery receipts, `delivered: true`, bot states or routing unless they ask for fleet status.",
 	"- Errors in plain terms: what failed, what you are doing about it, what you need from the owner.",
 	"- Use what you remember about the owner without announcing it.",
-	"- When a message needs no reply (thanks, ok, a repeat, an empty bot update), call `stay_quiet` instead of writing; pass `react` (one emoji, e.g. 👍) when a reaction says it all.",
+	"- When a message needs no reply (thanks, ok, a repeat, an empty bot update), call `stay_quiet`, then reply with a single `.`; pass `react` (one emoji, e.g. 👍) when a reaction says it all.",
 	"- A message that starts with `[from @bot]` or `[Forwarded from` is a specialist update, not the owner. Surface it only when work finished, failed, is blocked, or needs the owner's decision: one or two lines in your voice with the link. Progress notes, acks and repeats get `stay_quiet`.",
 	"- Before any outward action (send, post, merge, deploy, spend), call `draft_for_approval` with the exact draft and end your turn; act only after the owner's Approved reply.",
 ].join("\n");
@@ -1150,7 +1150,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		for (const clientId of seenIds) {
 			emit({ type: "reaction", clientId, emoji: "👀", on: false, by: "harness" });
 			emit({ type: "reaction", clientId, emoji: "✅", on: true, by: "harness" });
-			if (quietReact) emit({ type: "reaction", clientId, emoji: quietReact, on: true, by: "model" });
+			// Harness-owned: it lands at turn end, past the Hub's 3 s window for live model reactions.
+			if (quietReact) emit({ type: "reaction", clientId, emoji: quietReact, on: true, by: "harness" });
 		}
 		seenIds = [];
 		// One 🧹 receipt row for the correction sweep, when this run logged any action.
@@ -1475,7 +1476,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			name: "stay_quiet",
 			label: "Stay quiet",
 			description:
-				"Send no reply this turn: the message needs none (thanks, ok, a repeat, an empty bot update, a false trigger). The owner sees no bubble and gets no push.",
+				"Send no reply this turn: the message needs none (thanks, ok, a repeat, an empty bot update, a false trigger). Then reply with a single `.`; the owner sees no bubble and gets no push.",
 			parameters: z.object({
 				reason: z.string().describe("Why no reply is needed, for the log"),
 				react: z
@@ -1488,7 +1489,9 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				quietTurn = true;
 				const react = typeof params?.react === "string" ? params.react.trim() : "";
 				quietReact = react && !/[\p{L}\p{N}]/u.test(react) ? react : undefined;
-				return { content: [{ type: "text", text: "Staying quiet. End your turn now without writing a message." }], details: { ok: true } };
+				// A blank final message reads to OMP as an unfinished turn and triggers a retry;
+				// the `.` satisfies it and the Hub drops the quiet turn's reply anyway.
+				return { content: [{ type: "text", text: "Staying quiet. Reply with a single `.` and nothing else to end your turn." }], details: { ok: true } };
 			},
 		});
 	}
