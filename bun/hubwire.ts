@@ -36,14 +36,39 @@ export function approvalReply(decision: "send" | "cancel", action: string): stri
 		: `Cancelled: ${action}. Do not do it.`;
 }
 
-/** The newest draft the owner has not answered yet: any owner message after a draft closes it. */
-export function openApproval<T extends Pick<TernBotFeedItem, "side" | "approval">>(items: readonly T[]): T | null {
-	for (let i = items.length - 1; i >= 0; i--) {
-		const item = items[i]!;
-		if (item.side === "end") return null;
-		if (item.approval) return item;
-	}
+export type ApprovalState = "pending" | "approved" | "edited" | "cancelled";
+
+/** What an owner message does to a draft with this action, if anything. */
+function answerFor(text: string, action: string): ApprovalState | null {
+	if (text === approvalReply("send", action)) return "approved";
+	if (text === approvalReply("cancel", action)) return "cancelled";
+	if (text.startsWith(`Change the draft for ${action}:`)) return "edited";
 	return null;
+}
+
+/**
+ * State of every approval card in a thread, by row id. Only the owner's own Send / Edit /
+ * Cancel reply closes a card (the oldest open card with that action); other messages never do.
+ * Derived from the saved thread, so it survives snapshots and reloads.
+ */
+export function approvalStates(items: readonly Pick<TernBotFeedItem, "id" | "side" | "text" | "approval">[]): Map<string, ApprovalState> {
+	const states = new Map<string, ApprovalState>();
+	const open: { id: string; action: string }[] = [];
+	for (const item of items) {
+		if (item.side === "start" && item.approval) {
+			states.set(item.id, "pending");
+			open.push({ id: item.id, action: item.approval.action });
+		} else if (item.side === "end") {
+			for (let i = 0; i < open.length; i++) {
+				const answer = answerFor(item.text, open[i]!.action);
+				if (!answer) continue;
+				states.set(open[i]!.id, answer);
+				open.splice(i, 1);
+				break;
+			}
+		}
+	}
+	return states;
 }
 
 export function linkDelay(attempt: number): number {

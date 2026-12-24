@@ -29,7 +29,7 @@ import {
 	hygieneQueue,
 	linkDecision,
 	messageSender,
-	openApproval,
+	approvalStates,
 	linkDelay,
 	liveTurnView,
 	openAsk,
@@ -203,13 +203,29 @@ describe("hygiene cards", () => {
 });
 
 describe("approval cards", () => {
-	const row = (side: "start" | "end", approval?: { action: string; draft: string }) => ({ side, approval });
-	test("the newest unanswered draft is open; an owner reply after it closes it", () => {
-		const draft = row("start", { action: "email to Sam", draft: "Hi Sam" });
-		expect(openApproval([row("end"), draft])).toBe(draft);
-		expect(openApproval([row("end"), draft, row("start")])).toBe(draft);
-		expect(openApproval([draft, row("end")])).toBeNull();
-		expect(openApproval([row("start"), row("end")])).toBeNull();
+	let n = 0;
+	const row = (side: "start" | "end", text = "hi", approval?: { action: string; draft: string }) => ({ id: `r${++n}`, side, text, approval });
+	const card = (action: string) => row("start", `**Approve: ${action}**`, { action, draft: "d" });
+	test("new owner and bot messages after a card leave it open", () => {
+		const a = card("email to Sam");
+		const s = approvalStates([a, row("end", "also check the logs"), row("end", "[from @infra] host up"), row("start", "ok")]);
+		expect(s.get(a.id)).toBe("pending");
+	});
+	test("answering one card closes only that card", () => {
+		const a = card("email to Sam");
+		const b = card("merge PR #36");
+		const s = approvalStates([a, b, row("end", approvalReply("send", "merge PR #36"))]);
+		expect(s.get(b.id)).toBe("approved");
+		expect(s.get(a.id)).toBe("pending");
+		const t = approvalStates([a, b, row("end", approvalReply("cancel", "email to Sam")), row("end", "Change the draft for merge PR #36:\nd2")]);
+		expect([t.get(a.id), t.get(b.id)]).toEqual(["cancelled", "edited"]);
+	});
+	test("state comes from the saved thread, so a reload gives the same buttons", () => {
+		const a = card("email to Sam");
+		const saved = JSON.parse(JSON.stringify([a, row("end", "unrelated")]));
+		expect(approvalStates(saved).get(a.id)).toBe("pending");
+		const answered = JSON.parse(JSON.stringify([a, row("end", approvalReply("send", "email to Sam"))]));
+		expect(approvalStates(answered).get(a.id)).toBe("approved");
 	});
 	test("send and cancel replies name the action and say what to do", () => {
 		expect(approvalReply("send", "merge PR #36")).toBe("Approved: merge PR #36. Go ahead exactly as drafted.");
