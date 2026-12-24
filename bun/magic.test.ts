@@ -31,10 +31,14 @@ const pi = new Proxy({ on: (e, f) => (handlers[e] ??= []).push(f), registerTool:
 	sendMessage: (m, o) => sent.push({ kind: "notice", text: m.content, as: o?.deliverAs, hidden: m.display === false }) },
 	{ get: (t, k) => (k in t ? t[k] : stub) });
 await ext(pi);
-const entries = process.env.SEEN ? [{ type: "message", message: { role: "user", content: process.env.SEEN } }] : [];
-ctx = { cwd: process.cwd(), agent: { kind: "main" }, isIdle: () => true, hasPendingMessages: () => false,
+const stamp = (at) => ({ type: "message", timestamp: at, message: { role: "user", content: process.env.SEEN } });
+// SEEN arrived after the send (it counts); SEEN_OLD: the same words, sent long before (they do not).
+const entries = process.env.SEEN ? [stamp(process.env.SEEN_OLD ? "2026-01-01T00:00:00.000Z" : new Date().toISOString())] : [];
+ctx = { cwd: process.cwd(), agent: { kind: process.env.SUB ? "sub" : "main" }, isIdle: () => true, hasPendingMessages: () => false,
 	sessionManager: { getSessionId: () => process.env.SID, getSessionFile: () => undefined, getEntries: () => entries } };
 await fire("session_start", {}, ctx);
+await Bun.sleep(mode === "restart" ? 400 : 50);
+if (process.env.SUB) await fire("agent_end", {}, ctx);
 await Bun.sleep(50);
 const { sendBotIpc } = await import(process.env.IPC);
 const replies = [];
@@ -62,12 +66,12 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
-function run(mode: string, seen = "") {
+function run(mode: string, seen = "", extra: Record<string, string> = {}) {
 	const tb = join(home, "ternbot");
 	const res = Bun.spawnSync(["bun", join(home, "host.ts")], {
 		cwd: home,
 		env: { ...process.env, HOME: home, TERNBOT_DIR: tb, TERNBOT_ROLE: "primary", TERNBOT_BOT_ID: "", TERN_PANE: "",
-			TERNBOT_IDLE_SLEEP_MS: "60000", TERNBOT_STEER_CONFIRM_MS: "300", EXT, IPC, SID, MODE: mode, SEEN: seen },
+			TERNBOT_IDLE_SLEEP_MS: "60000", TERNBOT_STEER_CONFIRM_MS: "300", TERNBOT_REPLAY_DELAY_MS: "100", EXT, IPC, SID, MODE: mode, SEEN: seen, ...extra },
 		timeout: 20000,
 	});
 	return JSON.parse(res.stdout.toString().trim().split("\n").at(-1) || "{}");
@@ -85,10 +89,10 @@ test("keyword messages from the owner and a bot to a busy bot go in at once, in 
 		{ kind: "user", text: expect.stringContaining("ultrathink about the cache"), as: "steer", by: "agent" },
 		{ kind: "user", text: "[from @hub] plain note", as: "steer", by: "user" },
 	]);
-	const notices = out.sent.filter((s: { kind: string }) => s.kind === "notice");
-	expect(notices).toHaveLength(2);
-	expect(notices[0]).toMatchObject({ as: "steer", hidden: true, text: expect.stringContaining("orchestrate") });
-	expect(notices[1].text).toContain("ultrathink");
+	// Each notice follows its own message, never the other way round.
+	const kinds = out.sent.map((s: { kind: string; text: string }) => (s.kind === "notice" ? `note:${/orchestrate|ultrathink/.exec(s.text)?.[0]}` : s.text.slice(0, 22)));
+	expect(kinds).toEqual(["[from @hub] orchestrat", "note:orchestrate", expect.stringContaining("ultrathink"), "note:ultrathink", "[from @hub] plain note"]);
+	expect(out.sent.find((s: { kind: string }) => s.kind === "notice")).toMatchObject({ as: "steer", hidden: true });
 	expect(out.replies.slice(0, 3).map((r: { delivered: boolean }) => r.delivered)).toEqual([true, true, true]);
 	expect(inbox()).toEqual([]);
 	expect(out.replies[3]).toMatchObject({ ok: true, state: "sleeping" });
@@ -113,8 +117,21 @@ test("a restart replays every held message in order, skips one the session alrea
 		["[from @hub] orchestrate: fix the three bugs", "prompt"],
 		[expect.stringContaining("ultrathink about the cache"), "followUp"],
 	]);
-	expect(out.sent.find((s: { kind: string }) => s.kind === "notice")?.as).toBe("followUp");
+	// Replayed, not yet in the session: still on disk, and sent once only (start-up, not again at agent_end).
 	expect(inbox().map((e: { text: string }) => e.text)).toEqual(["orchestrate: fix the three bugs", "ultrathink about the cache"]);
+});
+
+test("a held message with the same words as an older session message is still replayed", () => {
+	run("stall");
+	const out = run("restart", "[from @hub] plain note", { SEEN_OLD: "1" });
+	expect(users(out.sent).map((s: { text: string }) => s.text.slice(0, 22))).toEqual(["[from @hub] orchestrat", expect.stringContaining("ultrathink"), "[from @hub] plain note"]);
+});
+
+test("a subagent never replays its parent's inbox", () => {
+	run("stall");
+	const out = run("restart", "", { SUB: "1" });
+	expect(users(out.sent)).toEqual([]);
+	expect(inbox()).toHaveLength(3);
 });
 
 test("primary must delegate execution; specialists do not get that rule", async () => {

@@ -61,7 +61,7 @@ function run(scenario: string): any {
 		cwd: home,
 		env: {
 			...process.env, HOME: home, TERNBOT_DIR: tb, TERNBOT_ROLE: "bot", TERNBOT_BOT_ID: "pusher",
-			EXT, IPC, BOT_SESSION, TERN_PANE: "",
+			EXT, IPC, BOT_SESSION, TERN_PANE: "", TERNBOT_STEER_CONFIRM_MS: "200",
 		},
 		timeout: 15000,
 	});

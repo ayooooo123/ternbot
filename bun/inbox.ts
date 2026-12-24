@@ -1,7 +1,7 @@
 // Durable inbox: a message sent to a busy bot waits here, in order, until its text
 // shows up in the bot's session. A restart replays what never arrived, so nothing is lost.
 // Lives in inbox/, never runtime/: the runtime sweep deletes files it cannot parse as records.
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteJson, TERNBOT_DIR } from "./registry.ts";
 import type { TernBotAttachment } from "./types.ts";
@@ -31,9 +31,19 @@ export function loadInbox(botKey: string): InboxEntry[] {
 		const v = JSON.parse(readFileSync(p, "utf8"));
 		return Array.isArray(v) ? (v as InboxEntry[]) : [];
 	} catch {
-		// Never drop a file we cannot read: keep it for a human, start a fresh list beside it.
+		// Never drop a file we cannot read: move it aside for a human, start a fresh list.
+		try {
+			renameSync(p, `${p}.unreadable-${Date.now()}`);
+		} catch {
+			// Another reader moved it first.
+		}
 		return [];
 	}
+}
+
+/** The text an entry is matched on changed (an attachment was gone on replay). */
+export function rematchInbox(botKey: string, id: string, match: string): void {
+	save(botKey, loadInbox(botKey).map((e) => (e.id === id ? { ...e, match } : e)));
 }
 
 function save(botKey: string, list: InboxEntry[]): void {

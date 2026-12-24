@@ -76,6 +76,7 @@ function run(text: string, log = false, second = ""): { sent: string[]; sys: str
 			TERNBOT_ROLE: "primary",
 			TERNBOT_BOT_ID: "",
 			TERNBOT_IDLE_SLEEP_MS: "60000",
+			TERNBOT_STEER_CONFIRM_MS: "200",
 			EXT,
 			IPC,
 			SID,
