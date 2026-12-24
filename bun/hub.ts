@@ -11,7 +11,14 @@ import {
 	saveAttachmentBuffer,
 	type RecentAttachableItem,
 } from "./attachments.ts";
-import { type Catchup, type CatchupItem, computeCatchup, loadCatchupInput } from "./catchup.ts";
+import {
+	CATCHUP_ROW_CAP,
+	type Catchup,
+	type CatchupItem,
+	catchupRows,
+	computeCatchup,
+	loadCatchupInput,
+} from "./catchup.ts";
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
 import {
@@ -341,6 +348,7 @@ interface HubState {
 	catchupOpen: boolean;
 	catchupData: Catchup | null;
 	catchupByButton: boolean;
+	catchupShowAll: boolean;
 }
 
 interface CatchupSaved {
@@ -837,6 +845,7 @@ class TernBotHubApp {
 			catchupOpen: false,
 			catchupData: null,
 			catchupByButton: false,
+			catchupShowAll: false,
 		};
 
 		this.tsp = new TspSession({
@@ -1331,19 +1340,37 @@ class TernBotHubApp {
 
 	private catchupCard(): TspTreeNode | null {
 		const d = this.s.catchupData;
-		const sections: Array<[string, CatchupItem[]]> = d
-			? [
-					["Needs you", d.needs],
-					["Dropped", d.dropped],
-					["Moving", d.moving],
-					["Done since you last looked", d.done],
-				]
-			: [];
+		const view = d ? catchupRows(d, this.s.catchupShowAll) : null;
+		const quiet = (text: string, key: string, act: string, aria: string, icon?: string): TspTreeNode =>
+			uiButton(text, { key, icon, variant: "quiet", shrink: 0, title: aria, aria, actions: { click: act } });
+		if (view && view.rows.length > 0 && view.collapsed && !this.s.catchupByButton) {
+			return uiRow(
+				[
+					uiText([span(view.summary, "muted")], { key: "cu-sum", grow: 1, shrink: 1 }),
+					quiet("Open", "cu-expand", "cu:expand", "Open catch-up"),
+				],
+				{ key: "cu-card", gap: "xs" },
+			);
+		}
+		const titles: Record<CatchupItem["kind"], string> = {
+			needs: "Needs you",
+			dropped: "Dropped",
+			moving: "Moving",
+			done: "Done since you last looked",
+		};
 		const body: TspTreeNode[] = [];
-		for (const [title, items] of sections) {
-			if (items.length === 0) continue;
-			body.push(uiText([span(title, "muted")], { key: `cu-h-${title}` }));
-			for (const item of items) body.push(this.catchupRow(item));
+		let last: CatchupItem["kind"] | null = null;
+		for (const item of view?.rows ?? []) {
+			if (item.kind !== last) {
+				last = item.kind;
+				body.push(uiText([span(titles[item.kind], "muted")], { key: `cu-h-${item.kind}` }));
+			}
+			body.push(this.catchupRow(item));
+		}
+		const canLess = this.s.catchupShowAll && (view?.rows.length ?? 0) > CATCHUP_ROW_CAP;
+		if (view && (view.hidden > 0 || canLess)) {
+			const label = canLess ? "Show less" : `Show all (${view.hidden} more)`;
+			body.push(uiRow([quiet(label, "cu-all", "cu:all", label)], { key: "cu-all-row" }));
 		}
 		if (body.length === 0) {
 			if (!this.s.catchupByButton) return null;
@@ -1371,21 +1398,19 @@ class TernBotHubApp {
 		const k = `cu-${item.key}`;
 		const small = (text: string, act: string, aria: string, icon?: string): TspTreeNode =>
 			uiButton(text, { key: `${k}-${act}`, icon, variant: "quiet", shrink: 0, title: aria, aria, actions: { click: act } });
-		const lead =
-			item.kind === "moving" && item.stage
-				? `${"●".repeat(Math.max(0, item.stage.done))}${"○".repeat(Math.max(0, item.stage.total - item.stage.done))} `
-				: "";
-		const line = uiEl(
-			"button",
-			{ key: `${k}-sel`, grow: 1, basis: 0, aria: item.text, actions: { click: `select:${item.botId}` } },
-			[uiText([span(`${lead}${item.kind === "needs" && item.question ? item.question : item.text}`)])],
-		);
-		const rowKids: TspTreeNode[] = [line];
-		if (item.kind === "done" && item.url) rowKids.push(uiText([span(item.url, "muted")], { key: `${k}-url`, shrink: 1 }));
-		rowKids.push(
-			small("", `cu:snooze:${item.key}`, "Snooze until tomorrow", "clock"),
-			small("", `cu:dismiss:${item.key}`, "Dismiss", "x"),
-		);
+		const lead = item.stage
+			? `${"●".repeat(Math.max(0, item.stage.done))}${"○".repeat(Math.max(0, item.stage.total - item.stage.done))} `
+			: "";
+		const rowKids: TspTreeNode[] = [
+			uiText([span(`${lead}${item.text}`)], { key: `${k}-text`, grow: 1, shrink: 1, basis: 0 }),
+			small("Open", `select:${item.botId}`, `Open ${item.project}`),
+		];
+		if (item.kind !== "moving") {
+			rowKids.push(
+				small("", `cu:snooze:${item.key}`, "Snooze until tomorrow", "clock"),
+				small("", `cu:dismiss:${item.key}`, "Dismiss", "x"),
+			);
+		}
 		const kids: TspTreeNode[] = [uiRow(rowKids, { key: `${k}-row`, gap: "xs" })];
 		if (item.kind === "needs") {
 			if (item.defaultText) kids.push(uiText([span(`Default: ${item.defaultText}`, "muted")], { key: `${k}-def` }));
@@ -2089,8 +2114,20 @@ class TernBotHubApp {
 		if (act === "cu:close") {
 			this.s.catchupOpen = false;
 			this.s.catchupByButton = false;
+			this.s.catchupShowAll = false;
 			this.s.catchup.lastLooked = new Date().toISOString();
 			saveState(this.s);
+			this.render();
+			return;
+		}
+		if (act === "cu:expand") {
+			this.s.catchupOpen = true;
+			this.s.catchupByButton = true;
+			this.render();
+			return;
+		}
+		if (act === "cu:all") {
+			this.s.catchupShowAll = !this.s.catchupShowAll;
 			this.render();
 			return;
 		}
@@ -2098,6 +2135,7 @@ class TernBotHubApp {
 			if (this.s.catchupOpen && this.catchupCard()) {
 				this.s.catchupOpen = false;
 				this.s.catchupByButton = false;
+				this.s.catchupShowAll = false;
 				this.s.catchup.lastLooked = new Date().toISOString();
 				saveState(this.s);
 			} else {
@@ -2348,6 +2386,8 @@ class TernBotHubApp {
 		pane?: string,
 	): TspTreeNode {
 		const cols = this.tsp.cols;
+		// Header buttons go icon-only together below this width (phone-sized panes).
+		const compact = cols < 60;
 		const connected = this.s.lastSnapshotRaw !== "";
 		const switcher = connected;
 		const activity = this.activityOf(this.s.selected, state);
@@ -2370,6 +2410,7 @@ class TernBotHubApp {
 					key: "identity",
 					class: "tb-identity",
 					grow: 1,
+					shrink: 1,
 					basis: 0,
 					title: `${name} · @${this.s.selected}`,
 					aria: switcher ? `Switch bot · ${name}` : name,
@@ -2388,7 +2429,7 @@ class TernBotHubApp {
 			if (act) {
 				const hint = asleep ? `Wake ${name}` : "Open the full chat in OMP";
 				items.push(
-					uiButton(asleep ? "Wake" : cols < 45 ? "" : "Full chat", {
+					uiButton(asleep ? (compact ? "" : "Wake") : compact ? "" : "Full chat", {
 						key: "full",
 						icon: asleep ? "power" : "open",
 						variant: "quiet",
@@ -2401,7 +2442,7 @@ class TernBotHubApp {
 				);
 			}
 			items.push(
-				uiButton(cols < 45 ? "" : "Catch-up", {
+				uiButton(compact ? "" : "Catch-up", {
 					key: "catchup",
 					icon: "sparkle",
 					variant: "quiet",
@@ -2412,7 +2453,7 @@ class TernBotHubApp {
 				}),
 			);
 			items.push(
-				uiButton(cols < 45 ? "" : "Hygiene", {
+				uiButton(compact ? "" : "Hygiene", {
 					key: "hygiene",
 					icon: "sparkles",
 					variant: "quiet",
