@@ -10,7 +10,6 @@ import {
 	loadThread,
 	rememberReplies,
 } from "./registry.ts";
-import { staleTernExe } from "./stale.ts";
 import { getSuggestions } from "./suggest.ts";
 import type { TernBotFeedItem, TernBotTrace } from "./types.ts";
 
@@ -182,6 +181,5 @@ export function buildSnapshot(selected: string | undefined, view: TernView | und
 		feed,
 		...(selected && liveTrace ? { live: { botId: selected, trace: liveTrace } } : {}),
 		suggestions: getSuggestions(reg),
-		staleTern: live[selected || "primary"] ? staleTernExe(live[selected || "primary"]!.pid) : null,
 	};
 }
