@@ -1,13 +1,20 @@
-// I/O for the promise ledger: explicit rows (runtime/promises.json, written by the CLI) and the
-// watcher state (runtime/ledger-state.json, written by the Hub). Loading never throws and never
+// I/O for the promise ledger: explicit rows (ledger/promises.json, written by the CLI) and the
+// watcher state (ledger/ledger-state.json, written by the Hub). Loading never throws and never
 // rewrites a missing or malformed file.
-import { readFileSync } from "node:fs";
+// Not under runtime/: every *.json there is read as a bot runtime record and deleted when it has no live pid.
+import { mkdirSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { emptyLedgerState, type LedgerRow, type LedgerState, type Proof } from "./ledger-types.ts";
-import { atomicWriteJson, RUNTIME_DIR } from "./registry.ts";
+import { atomicWriteJson, TERNBOT_DIR } from "./registry.ts";
 
-export const PROMISES_PATH = join(RUNTIME_DIR, "promises.json");
-export const LEDGER_STATE_PATH = join(RUNTIME_DIR, "ledger-state.json");
+export const LEDGER_DIR = join(TERNBOT_DIR, "ledger");
+export const PROMISES_PATH = join(LEDGER_DIR, "promises.json");
+export const LEDGER_STATE_PATH = join(LEDGER_DIR, "ledger-state.json");
+
+function writeLedgerJson(path: string, data: unknown): void {
+	mkdirSync(LEDGER_DIR, { recursive: true });
+	atomicWriteJson(path, data);
+}
 
 function readJson(path: string): unknown {
 	try {
@@ -38,7 +45,7 @@ export function loadPromises(): LedgerRow[] {
 }
 
 export function savePromises(rows: LedgerRow[]): void {
-	atomicWriteJson(PROMISES_PATH, { rows });
+	writeLedgerJson(PROMISES_PATH, { rows });
 }
 
 export function loadLedgerState(): LedgerState {
@@ -55,7 +62,7 @@ export function loadLedgerState(): LedgerState {
 }
 
 export function saveLedgerState(s: LedgerState): void {
-	atomicWriteJson(LEDGER_STATE_PATH, s);
+	writeLedgerJson(LEDGER_STATE_PATH, s);
 }
 
 const REPO = "[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+";

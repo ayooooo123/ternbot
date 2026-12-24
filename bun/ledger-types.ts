@@ -48,7 +48,7 @@ export interface LedgerRow {
 	dropped?: boolean;
 }
 
-/** runtime/promises.json: written only by the CLI (`promise add|drop`). */
+/** ledger/promises.json: written only by the CLI (`promise add|drop`). */
 export interface PromisesFile {
 	rows: LedgerRow[];
 }
@@ -86,7 +86,7 @@ export interface Wake {
 	text: string;
 }
 
-/** runtime/ledger-state.json: written only by the Hub watcher. */
+/** ledger/ledger-state.json: written only by the Hub watcher. */
 export interface LedgerState {
 	/** Wake keys already sent. */
 	sent: string[];

@@ -297,7 +297,7 @@ if (cmd === "promise") {
 	// Usage: promise add --owner <bot> --what <text> --proof <spec> --check <30m|2h|1d|ISO> [--ref <feedId>]
 	//        promise list
 	//        promise drop <id>
-	// Writes only runtime/promises.json; the Hub watcher reads it.
+	// Writes only ledger/promises.json; the Hub watcher reads it.
 	const [sub, ...rest] = args;
 	const flag = (name: string): string | undefined => {
 		const i = rest.indexOf(name);
