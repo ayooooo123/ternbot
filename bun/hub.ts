@@ -20,6 +20,7 @@ import {
 	hygieneKindLabel,
 	hygieneQueue,
 	linkDecision,
+	messageSender,
 	liveTurnView,
 	openApproval,
 	openAsk,
@@ -2239,15 +2240,22 @@ class TernBotHubApp {
 			});
 			views.set(out.clientId, out.phase);
 		}
-		for (const item of shown) {
-			const author = item.side === "end" ? "You" : item.author;
+		for (const shownItem of shown) {
+			// A message another bot sent sits on the bot side under that bot's badge, not as "You".
+			const sender = shownItem.side === "end" ? messageSender(shownItem.author, shownItem.text) : null;
+			const item = sender ? { ...shownItem, side: "start" as const, text: sender.body } : shownItem;
+			const senderInfo = sender ? (sender.from === "primary" ? this.s.primary : findBot(this.s.bots, sender.from)) : undefined;
+			const author = sender
+				? `${(senderInfo as BotInfo | undefined)?.icon ? `${(senderInfo as BotInfo).icon} ` : ""}@${sender.from} · bot`
+				: item.side === "end" ? "You" : item.author;
 			const view = views.get(item.id);
 			const msgChildren: TspTreeNode[] = [];
 			const avatarId = item.side === "start" && previous !== author ? `av-${item.id}` : undefined;
 			if (avatarId) {
-				const info = item.botId === "primary" ? this.s.primary : findBot(this.s.bots, item.botId);
-				const preset = item.botId === "primary" ? "primary" : (info as BotInfo | undefined)?.preset ?? "custom";
-				msgChildren.push(this.portrait(preset, info?.state ?? "sleeping", item.botId, "sm", avatarId));
+				const who = sender?.from ?? item.botId;
+				const info = who === "primary" ? this.s.primary : findBot(this.s.bots, who);
+				const preset = who === "primary" ? "primary" : (info as BotInfo | undefined)?.preset ?? "custom";
+				msgChildren.push(this.portrait(preset, info?.state ?? "sleeping", who, "sm", avatarId));
 			}
 			if (item.attachments && item.attachments.length > 0) {
 				const attNodes = item.attachments.map((att, idx) =>

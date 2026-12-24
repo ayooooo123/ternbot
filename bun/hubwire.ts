@@ -8,6 +8,26 @@ import type { TernBotFeedItem, TernBotTrace } from "./types.ts";
 export const LINK_MIN_MS = 250;
 export const LINK_MAX_MS = 5000;
 
+// `[from @hub]`, `[from @x]`, `[Forwarded from @x (hop=1)]` and a leading `From @x:` / `From @x —`.
+const SENDER_PREFIX = /^\s*(?:\[from @([\w-]+)\]|\[Forwarded from @([\w-]+)(?: \(hop=\d+\))?\]|From @([\w-]+)\s*(?::|—|-)\s)\s*/;
+
+/**
+ * Who really sent an owner-side ("end") thread row: the bot named by the author
+ * (`@x → @y`) or by the outermost non-hub `[from @x]` prefix, else the owner (null).
+ * `body` drops every leading sender prefix; stored text stays unchanged.
+ */
+export function messageSender(author: string, text: string): { from: string; body: string } | null {
+	let from = /^@([\w-]+) →/.exec(author)?.[1] ?? null;
+	let body = text;
+	for (let m = SENDER_PREFIX.exec(body); m; m = SENDER_PREFIX.exec(body)) {
+		const id = m[1] ?? m[2] ?? m[3]!;
+		if (!from && id !== "hub") from = id;
+		body = body.slice(m[0].length);
+	}
+	if (!from || from === "hub") return null;
+	return { from, body };
+}
+
 /** Delay before reconnect attempt `attempt` (0-based): 250 ms doubling to 5 s. */
 /** The prompt a tap on an approval card sends back to the bot that drafted it. */
 export function approvalReply(decision: "send" | "cancel", action: string): string {
