@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { existsSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import {
@@ -13,6 +14,8 @@ import { liveSessionFile, matchesBotSession } from "./feed.ts";
 import { checkForward, forwardText, resolveTarget } from "./forward.ts";
 import { applyHygieneRetire, renderHygieneReport, scanHygiene } from "./hygiene.ts";
 import { sendBotIpc } from "./ipc.ts";
+import type { LedgerRow } from "./ledger-types.ts";
+import { loadLedgerState, loadPromises, parseCheck, parseProofSpec, savePromises } from "./promises.ts";
 import {
 	appendFeedItem,
 	createOrUpdateBot,
@@ -28,6 +31,7 @@ import {
 	saveRegistry,
 	socketPathFor,
 } from "./registry.ts";
+import { computeScore, loadScoreInput } from "./score.ts";
 import { buildSnapshot, inspectTern, savedChat, TERN_BIN } from "./snapshot.ts";
 import { getSuggestions } from "./suggest.ts";
 import type { TernBotAttachment, TernBotPresetName } from "./types.ts";
@@ -286,6 +290,87 @@ if (cmd === "hygiene") {
 	if (outPath) writeFileSync(outPath, `${JSON.stringify(plan, null, 2)}\n`);
 	if (args.includes("--json")) printJson({ ok: true, ...plan });
 	else writeStdoutSync(`${renderHygieneReport(plan)}\n`);
+	process.exit(0);
+}
+
+if (cmd === "promise") {
+	// Usage: promise add --owner <bot> --what <text> --proof <spec> --check <30m|2h|1d|ISO> [--ref <feedId>]
+	//        promise list
+	//        promise drop <id>
+	// Writes only ledger/promises.json; the Hub watcher reads it.
+	const [sub, ...rest] = args;
+	const flag = (name: string): string | undefined => {
+		const i = rest.indexOf(name);
+		return i >= 0 ? rest[i + 1] : undefined;
+	};
+	if (sub === "add") {
+		const ownerRaw = (flag("--owner") || "").trim().replace(/^@/, "");
+		const what = (flag("--what") || "").trim();
+		const proofSpec = flag("--proof");
+		const checkSpec = flag("--check");
+		if (!ownerRaw || !what || !proofSpec || !checkSpec) {
+			printJson({ ok: false, error: "usage: promise add --owner <bot> --what <text> --proof <spec> --check <30m|2h|1d|ISO> [--ref <feedId>]" });
+			process.exit(2);
+		}
+		const owner = ownerRaw.toLowerCase() === "primary" ? "primary" : resolveBotByToken(ownerRaw, loadRegistry())?.id;
+		if (!owner) {
+			printJson({ ok: false, error: `Unknown bot: ${ownerRaw}` });
+			process.exit(1);
+		}
+		const now = new Date();
+		let row: LedgerRow;
+		try {
+			row = {
+				id: `p-${randomBytes(4).toString("hex")}`,
+				what: what.replace(/\s+/g, " "),
+				owner,
+				proof: parseProofSpec(proofSpec),
+				checkAt: parseCheck(checkSpec, now),
+				createdAt: now.toISOString(),
+				source: "explicit",
+			};
+		} catch (err) {
+			printJson({ ok: false, error: err instanceof Error ? err.message : String(err) });
+			process.exit(2);
+		}
+		const ref = flag("--ref");
+		if (ref) row.sourceRef = ref;
+		savePromises([...loadPromises(), row]);
+		printJson({ ok: true, row });
+		process.exit(0);
+	}
+	if (sub === "list") {
+		const states = loadLedgerState().states;
+		printJson({ ok: true, rows: loadPromises().map((r) => ({ ...r, state: r.dropped ? "dropped" : (states[r.id]?.state ?? "open") })) });
+		process.exit(0);
+	}
+	if (sub === "drop") {
+		const id = (rest[0] || "").trim();
+		const rows = loadPromises();
+		const row = rows.find((r) => r.id === id);
+		if (!row) {
+			printJson({ ok: false, error: `Unknown promise: ${id}` });
+			process.exit(1);
+		}
+		row.dropped = true;
+		savePromises(rows);
+		printJson({ ok: true, row });
+		process.exit(0);
+	}
+	printJson({ ok: false, error: "usage: promise add|list|drop" });
+	process.exit(2);
+}
+
+if (cmd === "score") {
+	// Usage: score [--days 7]
+	const i = args.indexOf("--days");
+	const days = i >= 0 ? Number(args[i + 1]) : 7;
+	if (!(days > 0)) {
+		printJson({ ok: false, error: "--days expects a positive number" });
+		process.exit(2);
+	}
+	const now = new Date();
+	printJson(computeScore(loadScoreInput(now, days)));
 	process.exit(0);
 }
 
