@@ -12,5 +12,7 @@ if [ -z "$BUN_BIN" ]; then
   fi
 fi
 
+# The Hub is the owner's surface: never carry the id of a bot that opened the tab.
+unset TERNBOT_BOT_ID
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 exec "$BUN_BIN" "$SCRIPT_DIR/hub.ts" "$@"

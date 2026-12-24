@@ -204,7 +204,7 @@ describe("hygiene cards", () => {
 
 describe("approval cards", () => {
 	let n = 0;
-	const row = (side: "start" | "end", text = "hi", approval?: { action: string; draft: string }) => ({ id: `r${++n}`, side, text, approval });
+	const row = (side: "start" | "end", text = "hi", approval?: { action: string; draft: string }, author = side === "end" ? "You → @x" : "@x") => ({ id: `r${++n}`, side, text, approval, author });
 	const card = (action: string) => row("start", `**Approve: ${action}**`, { action, draft: "d" });
 	test("new owner and bot messages after a card leave it open", () => {
 		const a = card("email to Sam");
@@ -214,21 +214,29 @@ describe("approval cards", () => {
 	test("answering one card closes only that card", () => {
 		const a = card("email to Sam");
 		const b = card("merge PR #36");
-		const s = approvalStates([a, b, row("end", approvalReply("send", "merge PR #36"))]);
+		const s = approvalStates([a, b, row("end", approvalReply("send", "merge PR #36", b.id))]);
 		expect(s.get(b.id)).toBe("approved");
 		expect(s.get(a.id)).toBe("pending");
-		const t = approvalStates([a, b, row("end", approvalReply("cancel", "email to Sam")), row("end", "Change the draft for merge PR #36:\nd2")]);
+		const t = approvalStates([a, b, row("end", approvalReply("cancel", "email to Sam", a.id)), row("end", "Change the draft for merge PR #36:\nd2")]);
 		expect([t.get(a.id), t.get(b.id)]).toEqual(["cancelled", "edited"]);
 	});
 	test("state comes from the saved thread, so a reload gives the same buttons", () => {
 		const a = card("email to Sam");
 		const saved = JSON.parse(JSON.stringify([a, row("end", "unrelated")]));
 		expect(approvalStates(saved).get(a.id)).toBe("pending");
-		const answered = JSON.parse(JSON.stringify([a, row("end", approvalReply("send", "email to Sam"))]));
+		const answered = JSON.parse(JSON.stringify([a, row("end", approvalReply("send", "email to Sam", a.id))]));
 		expect(approvalStates(answered).get(a.id)).toBe("approved");
 	});
-	test("send and cancel replies name the action and say what to do", () => {
-		expect(approvalReply("send", "merge PR #36")).toBe("Approved: merge PR #36. Go ahead exactly as drafted.");
-		expect(approvalReply("cancel", "merge PR #36")).toBe("Cancelled: merge PR #36. Do not do it.");
+	test("send and cancel replies name the action, the card, and say what to do", () => {
+		expect(approvalReply("send", "merge PR #36", "c1")).toBe("Approved: merge PR #36. Go ahead exactly as drafted. (card c1)");
+		expect(approvalReply("cancel", "merge PR #36", "c1")).toBe("Cancelled: merge PR #36. Do not do it. (card c1)");
+	});
+	test("only the owner's reply for this card closes it", () => {
+		const a = card("merge PR #36");
+		const b = card("merge PR #36");
+		const byBot = row("end", approvalReply("send", "merge PR #36", a.id), undefined, "@infra → @x");
+		expect(approvalStates([a, byBot]).get(a.id)).toBe("pending");
+		const s = approvalStates([a, b, row("end", approvalReply("send", "merge PR #36", b.id))]);
+		expect([s.get(a.id), s.get(b.id)]).toEqual(["pending", "approved"]);
 	});
 });

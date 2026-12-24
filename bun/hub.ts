@@ -747,7 +747,10 @@ interface CliResult {
 
 async function execCli(args: string[], timeoutMs = 15000): Promise<CliResult> {
 	const bunBin = process.execPath || "bun";
+	// The Hub speaks as the owner; a bot id inherited from whoever opened the tab must not relabel it.
+	const { TERNBOT_BOT_ID: _bot, ...env } = process.env;
 	const proc = Bun.spawn([bunBin, CLI_PATH, ...args], {
+		env,
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -1964,7 +1967,7 @@ class TernBotHubApp {
 				this.render();
 				return;
 			}
-			this.sendText(approvalReply(approve[1] as "send" | "cancel", item.approval.action));
+			this.sendText(approvalReply(approve[1] as "send" | "cancel", item.approval.action, item.id));
 			return;
 		}
 		if (act.startsWith("retry:")) {
