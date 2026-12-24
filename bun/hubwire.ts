@@ -30,37 +30,41 @@ export function messageSender(author: string, text: string): { from: string; bod
 
 /** Delay before reconnect attempt `attempt` (0-based): 250 ms doubling to 5 s. */
 /** The prompt a tap on an approval card sends back to the bot that drafted it. */
-export function approvalReply(decision: "send" | "cancel", action: string): string {
+export function approvalReply(decision: "send" | "cancel", action: string, cardId: string): string {
 	return decision === "send"
-		? `Approved: ${action}. Go ahead exactly as drafted.`
-		: `Cancelled: ${action}. Do not do it.`;
+		? `Approved: ${action}. Go ahead exactly as drafted. (card ${cardId})`
+		: `Cancelled: ${action}. Do not do it. (card ${cardId})`;
 }
 
 export type ApprovalState = "pending" | "approved" | "edited" | "cancelled";
 
-/** What an owner message does to a draft with this action, if anything. */
-function answerFor(text: string, action: string): ApprovalState | null {
-	if (text === approvalReply("send", action)) return "approved";
-	if (text === approvalReply("cancel", action)) return "cancelled";
+/** What an owner message does to the draft card `id`, if anything. Send and Cancel name the card. */
+function answerFor(text: string, action: string, id: string): ApprovalState | null {
+	if (text === approvalReply("send", action, id)) return "approved";
+	if (text === approvalReply("cancel", action, id)) return "cancelled";
+	// Answers saved before replies named their card, so old cards stay closed.
+	if (text === `Approved: ${action}. Go ahead exactly as drafted.`) return "approved";
+	if (text === `Cancelled: ${action}. Do not do it.`) return "cancelled";
 	if (text.startsWith(`Change the draft for ${action}:`)) return "edited";
 	return null;
 }
 
 /**
  * State of every approval card in a thread, by row id. Only the owner's own Send / Edit /
- * Cancel reply closes a card (the oldest open card with that action); other messages never do.
+ * Cancel reply (a row the Hub wrote as "You → …") closes a card; Send and Cancel close only the
+ * card they name, Edit the oldest open card with that action. Bot or forwarded rows never do.
  * Derived from the saved thread, so it survives snapshots and reloads.
  */
-export function approvalStates(items: readonly Pick<TernBotFeedItem, "id" | "side" | "text" | "approval">[]): Map<string, ApprovalState> {
+export function approvalStates(items: readonly Pick<TernBotFeedItem, "id" | "side" | "text" | "approval" | "author">[]): Map<string, ApprovalState> {
 	const states = new Map<string, ApprovalState>();
 	const open: { id: string; action: string }[] = [];
 	for (const item of items) {
 		if (item.side === "start" && item.approval) {
 			states.set(item.id, "pending");
 			open.push({ id: item.id, action: item.approval.action });
-		} else if (item.side === "end") {
+		} else if (item.side === "end" && /^You\b/.test(item.author)) {
 			for (let i = 0; i < open.length; i++) {
-				const answer = answerFor(item.text, open[i]!.action);
+				const answer = answerFor(item.text, open[i]!.action, open[i]!.id);
 				if (!answer) continue;
 				states.set(open[i]!.id, answer);
 				open.splice(i, 1);

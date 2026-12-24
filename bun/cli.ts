@@ -637,7 +637,11 @@ if (cmd === "attach-recent") {
 
 // `forward <bot> <text> --from <botId> [--attach PATH]...` is `send` with a provenance marker and a one-hop guard.
 if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
-	const forwarding = cmd === "forward";
+	// Inside a bot process the owner label is never ours to use: a bot's `send` is a forward
+	// from that bot, and its stop/sleep carry its id. Only the Hub (no TERNBOT_BOT_ID) speaks as "hub".
+	// This is a label check, not a security boundary: same-user code can unset the env or write to the socket.
+	const selfBot = (process.env.TERNBOT_BOT_ID || "").trim();
+	const forwarding = cmd === "forward" || (cmd === "send" && !!selfBot);
 	const carries = cmd === "send" || forwarding;
 	const botId = args[0] || "";
 	let fromId = "";
@@ -679,6 +683,13 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 		}
 		textParts.push(token);
 	}
+	if (selfBot && forwarding) {
+		if (fromId && fromId !== normalizeBotId(selfBot)) {
+			printJson({ ok: false, error: `a bot may only send as itself (${selfBot})` });
+			process.exit(1);
+		}
+		fromId = normalizeBotId(selfBot);
+	}
 	let text = textParts.join(" ").trim();
 	const reg = loadRegistry();
 	const target = resolveTarget(botId, reg);
@@ -700,7 +711,7 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 	}
 	const bot = target.bot;
 	const targetId = target.id;
-	const sender = forwarding ? fromId : "hub";
+	const sender = forwarding ? fromId : selfBot ? normalizeBotId(selfBot) : "hub";
 	// A forwarder passes its own paths; resolve them where it runs, not in the target's folder.
 	const targetCwd = forwarding ? process.cwd() : (bot?.cwd ?? reg.primary.cwd);
 	const rt = readRuntimeRecord(targetId);
@@ -710,7 +721,7 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 			printJson({ ok: true, note: `${targetId} is already sleeping.` });
 			process.exit(0);
 		}
-		const res = await sendBotIpc(targetId, { type: "stop", from: "hub", reason: "stop" }, 6000);
+		const res = await sendBotIpc(targetId, { type: "stop", from: sender, reason: "stop" }, 6000);
 		printJson(res);
 		process.exit(res.ok ? 0 : 1);
 	}
@@ -720,7 +731,7 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 			printJson({ ok: true, note: `${targetId} is already sleeping.` });
 			process.exit(0);
 		}
-		const res = await sendBotIpc(targetId, { type: "sleep", from: "hub" }, 4000);
+		const res = await sendBotIpc(targetId, { type: "sleep", from: sender }, 4000);
 		printJson(res);
 		process.exit(res.ok ? 0 : 1);
 	}

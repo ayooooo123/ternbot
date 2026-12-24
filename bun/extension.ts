@@ -278,7 +278,7 @@ const AUTONOMY_CONTRACT = [
 	"Autonomy contract:",
 	"- Do safe, reversible, $0 work in your lane end to end. Pick the boring, safe default; never stop to ask \"Should I proceed?\" or go idle with a menu of options.",
 	"- Work in isolated ovnfs checkouts, hand parallel sub-tasks to your own subagents, verify with evidence, open clean PRs, then chain to the next safe item in your queue.",
-	"- Report short BLUF milestones to @primary: Checked vs Not checked, plus PR or artifact links.",
+	"- Report short BLUF milestones to @primary: Checked vs Not checked, plus PR or artifact links. Use `bot_message primary` (or `cli.ts forward primary --from <your id>`); never write as the owner.",
 	"- Act on safe, reversible asks at once. Never end with \"want me to do this now or park it?\".",
 	"- Pause and escalate only for hard stops: spend or paid APIs; deploys, live service restarts or release tags; merges to main outside standing authority; destructive deletes; unauthorized physical devices; external sends.",
 	"- A fact you save to memory for the future starts with a key line: `key: <dotted.key> | as_of: <YYYY-MM-DD> | source: <owner|tool> | supersedes: <old-id>`. The same key means the same fact.",

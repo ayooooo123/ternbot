@@ -68,7 +68,7 @@ test("a 20-bot registry with long roles lists every peer", () => {
 
 function cli(...args: string[]) {
 	const res = Bun.spawnSync(["bun", join(import.meta.dir, "cli.ts"), ...args], {
-		env: { ...process.env, HOME: dir, TERNBOT_DIR: dir },
+		env: { ...process.env, HOME: dir, TERNBOT_DIR: dir, TERNBOT_BOT_ID: "" },
 		cwd: dir,
 		timeout: 15000,
 	});
