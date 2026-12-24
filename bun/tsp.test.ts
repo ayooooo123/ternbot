@@ -1,13 +1,50 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import {
+	adjacentUtf16Cursor,
 	assignTreeIds,
 	formatOsc7577Clear,
 	formatOsc7577Resume,
 	reconcileRegions,
 	TspSession,
+	type TspKeyEvent,
 	type TspNode,
+	utf16Splice,
 } from "./tsp.ts";
+
+// Error logs from these sessions go to a scratch folder, never the live runtime.
+const LOG_DIR = mkdtempSync(join(tmpdir(), "tsp-test-"));
+process.env.TERNBOT_DIR = LOG_DIR;
+
+const LONE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+function session(cb: ConstructorParameters<typeof TspSession>[0] = {}) {
+	const chunks: string[] = [];
+	const s = new TspSession(cb, (c) => chunks.push(c));
+	s.start({ app: "ternbot", ver: "0", role: "plugin.ternbot.hub", title: "Hub" });
+	const inner = s as never as { handleApc(r: string): void; parser: { feed(c: string): void } };
+	return {
+		s,
+		chunks,
+		apc: (ev: Record<string, unknown>) => inner.handleApc(`tsp;e;${JSON.stringify(ev)}`),
+		feed: (c: string) => inner.parser.feed(c),
+	};
+}
+
+function typed(...input: string[]): string[] {
+	const keys: TspKeyEvent[] = [];
+	const t = session({ onKey: (k) => keys.push(k) });
+	for (const c of input) t.feed(c);
+	t.s.close(false);
+	return keys.map((k) => k.text ?? "");
+}
+
+const regions = (label: string) => ({
+	main: { id: "main", k: "col", c: [{ id: "send", k: "button", p: { label } }] },
+}) as never;
 
 test("a message's avatar key resolves to the avatar child's full id", () => {
 	const node = assignTreeIds("main.thread", {
@@ -102,21 +139,57 @@ test("TspSession emits OSC 7577 on start and clears only on explicit user close"
 	expect(chunks2.join("")).toContain(":clear=1");
 });
 
-test("TspSession rebuilds the surface after Tern rejects a frame", () => {
-	const chunks: string[] = [];
-	const s = new TspSession({}, (c) => chunks.push(c));
-	s.start({ app: "ternbot", ver: "0", role: "plugin.ternbot.hub", title: "Hub" });
-	const apc = (raw: string) => (s as never as { handleApc(r: string): void }).handleApc(raw);
-	const regions = (label: string) => ({
-		main: { id: "main", k: "col", c: [{ id: "send", k: "button", p: { label } }] },
-	}) as never;
-	s.render(regions("Send"));
-	apc(`tsp;e;${JSON.stringify({ ev: "ack", s: 1 })}`);
-	s.render(regions("Send now"));
-	chunks.length = 0;
-	apc(`tsp;e;${JSON.stringify({ ev: "error", msg: "malformed f body: unexpected end of hex escape" })}`);
-	const out = chunks.join("");
+test("a typed emoji reaches the key handler as one whole character", () => {
+	expect(typed("\u{1F440} hi")).toEqual(["\u{1F440}", " ", "h", "i"]);
+});
+
+test("an emoji split over two stdin chunks still arrives whole", () => {
+	expect(typed("a\uD83D", "\uDC40b")).toEqual(["a", "\u{1F440}", "b"]);
+});
+
+test("family and skin-tone emoji arrive as whole code points that rebuild the text", () => {
+	const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+	const wave = "\u{1F44B}\u{1F3FD}";
+	const keys = typed(family.slice(0, 3), family.slice(3), wave);
+	expect(keys.join("")).toBe(family + wave);
+	for (const k of keys) expect(LONE.test(k)).toBe(false);
+});
+
+test("a native edit or Backspace beside an emoji never leaves half of it", () => {
+	const text = "a\u{1F440}b";
+	// An edit range that ends inside the pair removes the whole emoji.
+	expect(utf16Splice(text, 1, 2, "").text).toBe("ab");
+	// An insert at the middle of the pair goes before it.
+	expect(utf16Splice(text, 2, 2, "x").text).toBe("ax\u{1F440}b");
+	const back = adjacentUtf16Cursor(text, 3, false);
+	expect(utf16Splice(text, back, 3, "").text).toBe("ab");
+});
+
+test("a frame never carries a lone surrogate", () => {
+	const t = session();
+	t.s.render(regions("\uD83D draft"));
+	const out = t.chunks.join("");
+	expect(out).not.toContain("\\ud83d");
+	expect(LONE.test(out)).toBe(false);
+	t.s.close(false);
+});
+
+test("a rejected frame triggers one rebuild; a rejected rebuild stops and reports", () => {
+	let lost = 0;
+	const t = session({ onSyncLost: () => lost++ });
+	t.s.render(regions("Send"));
+	t.apc({ ev: "ack", s: 1 });
+	t.s.render(regions("Send now"));
+	t.chunks.length = 0;
+	t.apc({ ev: "error", msg: "malformed f body: unexpected end of hex escape" });
+	const out = t.chunks.join("");
 	expect(out).toContain('["del","main"]');
 	expect(out).toContain('["add","main"');
-	s.close(false);
+	t.chunks.length = 0;
+	t.apc({ ev: "error", msg: "malformed f body: again" });
+	expect(t.chunks.join("")).not.toContain('"f"');
+	expect(t.chunks.join("")).not.toContain("tsp;f;");
+	expect(lost).toBe(1);
+	expect(readFileSync(join(LOG_DIR, "runtime", "hub-tsp.log"), "utf8")).toContain("again");
+	t.s.close(false);
 });
