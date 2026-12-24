@@ -13,7 +13,6 @@ import {
 } from "./attachments.ts";
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
-import { STALE_TERN_NOTE } from "./stale.ts";
 import {
 	approvalReply,
 	canRetireHygiene,
@@ -317,8 +316,6 @@ interface HubState {
 	suggestions: Suggestion[];
 	lastSnapshotRaw: string;
 	snapshotError: string | null;
-	/** Kept-update Tern path above the selected bot (`cli.ts snapshot`), or null. */
-	staleTern: string | null;
 	targetSession: string;
 	selected: string;
 	selectionVersion: number;
@@ -759,7 +756,6 @@ class TernBotHubApp {
 			suggestions: [],
 			lastSnapshotRaw: "",
 			snapshotError: null,
-			staleTern: null,
 			targetSession: saved.targetSession || "TernBot",
 			selected,
 			selectionVersion: 0,
@@ -1169,7 +1165,6 @@ class TernBotHubApp {
 			}
 		}
 		this.s.suggestions = Array.isArray(p.suggestions) ? (p.suggestions as Suggestion[]) : [];
-		this.s.staleTern = typeof p.staleTern === "string" ? p.staleTern : null;
 		if (!this.s.sessions.includes(this.s.targetSession)) {
 			this.s.targetSession = this.s.sessions[0] ?? "TernBot";
 		}
@@ -2475,8 +2470,6 @@ class TernBotHubApp {
 			);
 		} else if (this.s.lastError) {
 			dock.push(uiText([span(this.s.lastError, "error")], { key: "err-note" }));
-		} else if (this.s.staleTern) {
-			dock.push(uiText([span(STALE_TERN_NOTE, "error")], { key: "stale-tern" }));
 		} else if (state === "native") {
 			const waiting = this.reconnectPending.has(this.s.selected);
 			dock.push(
