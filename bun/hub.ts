@@ -43,6 +43,7 @@ import {
 	emptyHubLive,
 	type HubLive,
 	markDelivered,
+	markQueued,
 	markFailed,
 	queueSend,
 	removeSend,
@@ -50,16 +51,17 @@ import {
 } from "./live.ts";
 import { isPidAlive, listLiveRuntimes, readRuntimeRecord, RUNTIME_DIR, TERNBOT_DIR } from "./registry.ts";
 import { buildSnapshot, inspectTernAsync, type TernView } from "./snapshot.ts";
+import { connect, type Key, Node, type Session, type ViewInput } from "@stencil-hq/tern";
 import {
 	adjacentUtf16Cursor,
-	assignTreeIds,
-	TspSession,
-	type SurfaceRegions,
-	type TspKeyEvent,
-	type TspPastePayload,
-	type TspTreeNode,
+	formatOsc7577Clear,
+	formatOsc7577Resume,
+	HubScreen,
+	PasteReader,
+	type PastePayload,
+	paneRows,
 	utf16Splice,
-} from "./tsp.ts";
+} from "./tern-extras.ts";
 import type { TernBotAttachment, TernBotFeedItem, TernBotReceipt, TernBotTrace } from "./types.ts";
 
 const HOME = homedir();
@@ -206,9 +208,9 @@ interface FeedItem {
 const TOOL_ICONS: Record<string, string> = { bash: "terminal", web_search: "globe" };
 
 /** A reply's thinking and tool calls as a Tern `trace`: folded on replies, an open rail while working. */
-function traceNode(key: string, trace: TernBotTrace, live: boolean): TspTreeNode | null {
+function traceNode(key: string, trace: TernBotTrace, live: boolean): HubNode | null {
 	const lines: Record<string, unknown>[] = [];
-	const children: TspTreeNode[] = [];
+	const children: HubNode[] = [];
 	if (trace.thinking) {
 		const id = `${key}-think`;
 		lines.push({ id, icon: "clock", title: live ? "Thinking" : "Thought", status: "done" });
@@ -253,7 +255,7 @@ interface Outgoing {
 	text: string;
 	attachments: TernBotAttachment[];
 	createdAt: string;
-	phase: "sending" | "delivered" | "failed";
+	phase: "sending" | "queued" | "delivered" | "failed";
 	error?: string;
 	/** Delivery attempts made while the bot was busy reconnecting. */
 	tries?: number;
@@ -272,6 +274,8 @@ function receiptProps(view: ReceiptView, clientId: string): Record<string, unkno
 				reactions: [{ text: "⚠️", count: 0 }],
 				actions: [{ act: `retry:${clientId}`, icon: "refresh", title: "Retry" }],
 			};
+		case "queued":
+			return { pending: true, status: "Queued", reactions: [{ text: "🕓", count: 0 }] };
 		case "sent":
 		case "delivered":
 			return { status: "Delivered", reactions: [{ text: "👀", count: 0 }] };
@@ -435,11 +439,80 @@ const HUB_EXTRA_CSS = `
 
 // ── Node builder helpers matching tern.ui JSON shapes ─────────────────────
 
+/** The Hub's tree before ids: `key` names a node among its siblings. */
+export interface HubNode {
+	key?: string;
+	k: string;
+	p?: Record<string, unknown>;
+	c?: HubNode[];
+}
+
+function sanitizeKey(raw: string): string {
+	return raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "n";
+}
+
+/** A lone surrogate makes Tern reject the whole frame; `v` itself when it has none. */
+function wellFormed(v: unknown): unknown {
+	if (typeof v === "string") return v.isWellFormed() ? v : v.toWellFormed();
+	if (Array.isArray(v)) {
+		let out: unknown[] | undefined;
+		for (let i = 0; i < v.length; i++) {
+			const x = wellFormed(v[i]);
+			if (x !== v[i]) (out ??= v.slice())[i] = x;
+		}
+		return out ?? v;
+	}
+	if (v && typeof v === "object") {
+		let out: Record<string, unknown> | undefined;
+		for (const k in v) {
+			const x = (v as Record<string, unknown>)[k];
+			const y = wellFormed(x);
+			if (y !== x) (out ??= { ...(v as Record<string, unknown>) })[k] = y;
+		}
+		return out ?? v;
+	}
+	return v;
+}
+
+/** SDK nodes already built for a Hub node, so an unchanged message is not converted again. */
+const built = new WeakMap<HubNode, { key: string | undefined; node: Node }>();
+
+/**
+ * The SDK node of a Hub tree. A child's id is its `key` (sanitized; a repeat gets `-1`,
+ * `-2`…) or, without one, its index, so the event routing and focus ids below stay
+ * stable; a message's `avatar` names its child by key and goes out as the SDK's `avatar` slot.
+ */
+export function toNode(tree: HubNode, key?: string): Node {
+	const hit = built.get(tree);
+	if (hit && hit.key === key) return hit.node;
+	const props = { ...(tree.p ? (wellFormed(tree.p) as Record<string, unknown>) : {}) };
+	// A trace's content keeps its own `key` prop: Tern pairs it with the line of that id.
+	if (key !== undefined && props.key === undefined) props.key = key;
+	const avatar = typeof props.avatar === "string" ? (props.avatar as string) : undefined;
+	const used = new Map<string, number>();
+	let slotted = false;
+	const children = (tree.c ?? []).map((child) => {
+		if (avatar !== undefined && child.key === avatar && !slotted) {
+			slotted = true;
+			return toNode(child, "avatar");
+		}
+		if (!child.key) return toNode(child);
+		const base = sanitizeKey(child.key);
+		const seen = used.get(base) ?? 0;
+		used.set(base, seen + 1);
+		return toNode(child, seen === 0 ? base : `${base}-${seen}`);
+	});
+	if (slotted) delete props.avatar;
+	const node = new Node(tree.k, props as Record<string, never>, children, undefined, slotted ? ["avatar"] : []);
+	built.set(tree, { key, node });
+	return node;
+}
+
 function span(t: string, s = ""): { t: string; s?: string } {
 	return s ? { t, s } : { t };
 }
 
-function uiNode(k: string, p?: Record<string, unknown>, c?: TspTreeNode[]): TspTreeNode {
+function uiNode(k: string, p?: Record<string, unknown>, c?: HubNode[]): HubNode {
 	const key = typeof p?.key === "string" ? p.key : undefined;
 	const props: Record<string, unknown> = {};
 	if (p) {
@@ -457,32 +530,32 @@ function uiNode(k: string, p?: Record<string, unknown>, c?: TspTreeNode[]): TspT
 	};
 }
 
-function uiCol(c: TspTreeNode[], p?: Record<string, unknown>): TspTreeNode {
+function uiCol(c: HubNode[], p?: Record<string, unknown>): HubNode {
 	return uiNode("col", { gap: "sm", ...p }, c);
 }
 
-function uiRow(c: TspTreeNode[], p?: Record<string, unknown>): TspTreeNode {
+function uiRow(c: HubNode[], p?: Record<string, unknown>): HubNode {
 	return uiNode("row", { gap: "sm", ...p }, c);
 }
 
-function uiEl(tag: string, p?: Record<string, unknown>, c?: TspTreeNode[]): TspTreeNode {
+function uiEl(tag: string, p?: Record<string, unknown>, c?: HubNode[]): HubNode {
 	return uiNode("el", { tag, ...p }, c);
 }
 
-function uiButton(text: string, p?: Record<string, unknown>): TspTreeNode {
+function uiButton(text: string, p?: Record<string, unknown>): HubNode {
 	return uiNode("button", { text, ...p });
 }
 
-function uiText(spans: Array<{ t: string; s?: string }> | string, p?: Record<string, unknown>): TspTreeNode {
+function uiText(spans: Array<{ t: string; s?: string }> | string, p?: Record<string, unknown>): HubNode {
 	const list = typeof spans === "string" ? [span(spans)] : spans;
 	return uiNode("text", { spans: list, ...p });
 }
 
-function uiMd(text: string): TspTreeNode {
+function uiMd(text: string): HubNode {
 	return uiNode("md", { text, run: false });
 }
 
-function uiKv(items: Array<[string, string]>): TspTreeNode {
+function uiKv(items: Array<[string, string]>): HubNode {
 	return uiNode("kv", {
 		items: items.map(([k, v]) => ({ k: [span(k)], v: [span(v)] })),
 	});
@@ -812,9 +885,13 @@ async function execCli(args: string[], timeoutMs = 15000): Promise<CliResult> {
 
 // ── Hub controller ────────────────────────────────────────────────────────
 
-class TernBotHubApp {
+export class TernBotHubApp {
 	private readonly s: HubState;
-	private readonly tsp: TspSession;
+	private screen!: HubScreen;
+	private readonly paste = new PasteReader();
+	private resumeToken = "";
+	/** The last nodes of each message in the thread, with the values they were built from. */
+	private messageMemo = new Map<string, { sig: unknown[]; nodes: HubNode[] }>();
 	private pollTimer: NodeJS.Timeout | undefined = undefined;
 	private snapInFlight = false;
 	private outbox: Outgoing[] = [];
@@ -870,34 +947,35 @@ class TernBotHubApp {
 			catchupByButton: false,
 			catchupShowAll: false,
 		};
+	}
 
-		this.tsp = new TspSession({
-			onHello: () => this.render(),
-			onEvent: (ev) => this.handleSurfaceEvent(ev),
-			onPaste: (paste) => this.handlePaste(paste),
-			onKey: (key) => this.handleKey(key),
-			onResize: () => this.render(),
-			onClose: () => this.shutdown(0),
+	/** Connects through the SDK; `session` is a test seam. */
+	async start(session?: Session): Promise<void> {
+		const hubLaunch = process.env.TERNBOT_HUB_LAUNCH || join(import.meta.dir, "hub-launch.sh");
+		const resumeArgv = existsSync(hubLaunch) ? [hubLaunch] : [process.execPath, join(import.meta.dir, "hub.ts")];
+		this.resumeToken = process.env.OSC7577_TOKEN ?? "";
+		const resume = formatOsc7577Resume(resumeArgv, this.resumeToken);
+		if (resume && !session) process.stdout.write(resume);
+		const s =
+			session ??
+			(await connect({ app: "ternbot", version: "0.6.1", features: ["edit", "undo", "send"], exitHooks: false }));
+		if (!s) {
+			process.stderr.write("TernBot Hub needs a Tern pane (TSP)\n");
+			process.exit(1);
+		}
+		this.screen = new HubScreen(s, {
+			title: "✨ TernBot Hub",
+			role: "plugin.ternbot.hub",
+			font: "sans",
+			stylesheet: HUB_EXTRA_CSS,
+			...(session ? { write: () => {} } : {}),
 			onSyncLost: () => {
 				this.syncLost = true;
 				this.render();
 			},
 		});
-	}
-
-	start(): void {
-		const hubLaunch = process.env.TERNBOT_HUB_LAUNCH || join(import.meta.dir, "hub-launch.sh");
-		const resumeArgv = existsSync(hubLaunch) ? [hubLaunch] : [process.execPath, join(import.meta.dir, "hub.ts")];
-		this.tsp.start({
-			app: "ternbot",
-			ver: "0.6.1",
-			role: "plugin.ternbot.hub",
-			title: "✨ TernBot Hub",
-			font: "sans",
-			features: ["edit", "undo", "send"],
-			stylesheet: HUB_EXTRA_CSS,
-			resumeArgv,
-		});
+		void this.readInput(s);
+		if (session) return this.render();
 		const today = localDay();
 		if (this.s.catchup.day !== today) {
 			this.s.catchupOpen = true;
@@ -916,6 +994,26 @@ class TernBotHubApp {
 		process.on("SIGHUP", () => this.shutdown(0, false));
 	}
 
+	/** Keys, pastes and the events no node handler took, in order. */
+	private async readInput(s: Session): Promise<void> {
+		for await (const input of s) {
+			if (this.unmounted) return;
+			if (input.type === "key") {
+				if (input.key.name === "paste") this.handlePaste({ text: input.key.text ?? "", mimes: ["text/plain"] });
+				else this.handleKey(input.key);
+			} else if (input.type === "clipboard") {
+				const got = this.paste.feed(input.bytes);
+				if (got.write) this.screen.write(got.write);
+				if (got.paste) this.handlePaste(got.paste);
+			} else {
+				const ev = input.event.raw as Record<string, unknown>;
+				if (ev.ev === "resize") this.render();
+				else if (this.screen.take(ev, () => this.shutdown(0))) this.handleSurfaceEvent(ev);
+			}
+		}
+		if (!this.unmounted) this.shutdown(0);
+	}
+
 	private shutdown(code: number, clearResume = false): void {
 		if (this.draftSaveTimer) {
 			clearTimeout(this.draftSaveTimer);
@@ -931,8 +1029,8 @@ class TernBotHubApp {
 			link.sub?.close();
 		}
 		this.links.clear();
-		this.tsp.close(clearResume);
-		process.exit(code);
+		const clear = clearResume ? formatOsc7577Clear(this.resumeToken) : null;
+		void this.screen.close(clear).finally(() => process.exit(code));
 	}
 
 	/** Slow poll: Tern's tabs are only seen by inspect, so it runs while some bot has no link. */
@@ -1001,7 +1099,7 @@ class TernBotHubApp {
 				const prev = this.hub.bots[id];
 				this.hub = applyBotEvent(this.hub, id, ev);
 				const accepted = ev.type === "accepted" ? this.outbox.find((o) => o.clientId === ev.clientId) : undefined;
-				if (accepted && accepted.phase === "sending") accepted.phase = "delivered";
+				if (accepted && (accepted.phase === "sending" || accepted.phase === "queued")) accepted.phase = "delivered";
 				// State changes and finished replies change the thread file and roster.
 				if (ev.type === "reply_done" || (ev.type === "state" && ev.state !== prev?.state)) this.scheduleSnapshot();
 				this.scheduleRender();
@@ -1214,7 +1312,7 @@ class TernBotHubApp {
 		try {
 			const bytes = readFileSync(att.path);
 			if (bytes.length === 0 || bytes.length > MAX_PREVIEW_BYTES) return undefined;
-			const id = this.tsp.ensureBlob(bytes, att.mimeType || "image/png");
+			const id = this.screen.blob(bytes, att.mimeType || "image/png");
 			this.s.blobCache.set(key, id);
 			if (this.s.blobCache.size > 128) {
 				const firstKey = this.s.blobCache.keys().next().value;
@@ -1265,7 +1363,8 @@ class TernBotHubApp {
 		this.s.live = p.live && typeof p.live === "object" ? (p.live as HubState["live"]) : null;
 		this.s.feedFor = requestedFor;
 		this.outbox = this.outbox.filter(
-			(o) => o.phase !== "delivered" || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
+			// A queued send already has its feed row (the bot writes it on receipt); the receipt is its status.
+			(o) => (o.phase !== "delivered" && o.phase !== "queued") || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
 		);
 		// Linked sends get no CLI-written receipt; the live item stays the status until one lands.
 		for (const item of this.hub.bots[requestedFor]?.outbox ?? []) {
@@ -1361,10 +1460,10 @@ class TernBotHubApp {
 		this.recomputeCatchup();
 	}
 
-	private catchupCard(): TspTreeNode | null {
+	private catchupCard(): HubNode | null {
 		const d = this.s.catchupData;
 		const view = d ? catchupRows(d, this.s.catchupShowAll) : null;
-		const quiet = (text: string, key: string, act: string, aria: string, icon?: string): TspTreeNode =>
+		const quiet = (text: string, key: string, act: string, aria: string, icon?: string): HubNode =>
 			uiButton(text, { key, icon, variant: "quiet", shrink: 0, title: aria, aria, actions: { click: act } });
 		if (view && view.rows.length > 0 && view.collapsed && !this.s.catchupByButton) {
 			return uiRow(
@@ -1381,7 +1480,7 @@ class TernBotHubApp {
 			moving: "Moving",
 			done: "Done since you last looked",
 		};
-		const body: TspTreeNode[] = [];
+		const body: HubNode[] = [];
 		let last: CatchupItem["kind"] | null = null;
 		for (const item of view?.rows ?? []) {
 			if (item.kind !== last) {
@@ -1417,14 +1516,14 @@ class TernBotHubApp {
 		return uiCol([head, ...body], { key: "cu-card", gap: "xs" });
 	}
 
-	private catchupRow(item: CatchupItem): TspTreeNode {
+	private catchupRow(item: CatchupItem): HubNode {
 		const k = `cu-${item.key}`;
-		const small = (text: string, act: string, aria: string, icon?: string): TspTreeNode =>
+		const small = (text: string, act: string, aria: string, icon?: string): HubNode =>
 			uiButton(text, { key: `${k}-${act}`, icon, variant: "quiet", shrink: 0, title: aria, aria, actions: { click: act } });
 		const lead = item.stage
 			? `${"●".repeat(Math.max(0, item.stage.done))}${"○".repeat(Math.max(0, item.stage.total - item.stage.done))} `
 			: "";
-		const rowKids: TspTreeNode[] = [
+		const rowKids: HubNode[] = [
 			uiText([span(`${lead}${item.text}`)], { key: `${k}-text`, grow: 1, shrink: 1, basis: 0 }),
 			small("Open", `select:${item.botId}`, `Open ${item.project}`),
 		];
@@ -1434,7 +1533,7 @@ class TernBotHubApp {
 				small("", `cu:dismiss:${item.key}`, "Dismiss", "x"),
 			);
 		}
-		const kids: TspTreeNode[] = [uiRow(rowKids, { key: `${k}-row`, gap: "xs" })];
+		const kids: HubNode[] = [uiRow(rowKids, { key: `${k}-row`, gap: "xs" })];
 		if (item.kind === "needs") {
 			if (item.defaultText) kids.push(uiText([span(`Default: ${item.defaultText}`, "muted")], { key: `${k}-def` }));
 			if (item.answers?.length) {
@@ -1481,6 +1580,7 @@ class TernBotHubApp {
 		let ok = false;
 		let error: string | undefined;
 		let waiting = false;
+		let held = false;
 		let viaCli = !this.linked(out.botId);
 		if (!viaCli) {
 			const res = await sendBotIpc(
@@ -1490,6 +1590,7 @@ class TernBotHubApp {
 			);
 			ok = res.ok;
 			error = res.error;
+			held = res.held === true;
 			// The socket went away (install, restart): the CLI reconnects the bot and delivers.
 			viaCli = !ok && /^Socket not found/.test(error ?? "");
 		}
@@ -1501,6 +1602,7 @@ class TernBotHubApp {
 			ok = res.ok && !!res.parsed;
 			error = res.error;
 			waiting = res.parsed?.waiting === true;
+			held = res.parsed?.held === true;
 		}
 		if (this.unmounted) return;
 		// Busy bot without a socket: keep the bubble sending and try again; give up after ~10 min.
@@ -1521,9 +1623,10 @@ class TernBotHubApp {
 			this.render();
 			return;
 		}
-		out.phase = "delivered";
+		// Held in the bot's inbox: Queued until its `accepted` event says the text is in the session.
+		if (out.phase !== "delivered") out.phase = held ? "queued" : "delivered";
 		if (out.botId === this.s.selected) this.s.lastError = null;
-		this.hub = markDelivered(this.hub, out.botId, out.clientId);
+		this.hub = held ? markQueued(this.hub, out.botId, out.clientId) : markDelivered(this.hub, out.botId, out.clientId);
 		this.render();
 		this.ensureLink(out.botId);
 		await this.refreshSnapshot(true);
@@ -1633,7 +1736,7 @@ class TernBotHubApp {
 
 	// ── OSC 5522 / bracketed paste handler (iOS, Android, Web, Mac) ────────
 
-	private handlePaste(paste: TspPastePayload): void {
+	private handlePaste(paste: PastePayload): void {
 		if (this.s.busy) return;
 		const canAttach = this.s.activeSheet === null || this.s.activeSheet === "attach";
 
@@ -1718,8 +1821,8 @@ class TernBotHubApp {
 
 	// ── Keyboard fallback & shortcuts ──────────────────────────────────────
 
-	private handleKey(ev: TspKeyEvent): void {
-		if (ev.key === "Escape") {
+	private handleKey(ev: Key): void {
+		if (ev.name === "escape") {
 			if (this.s.openMenu) {
 				this.s.openMenu = null;
 				this.render();
@@ -1732,7 +1835,7 @@ class TernBotHubApp {
 			}
 			return;
 		}
-		if (ev.ctrl && ev.key === "c") {
+		if (ev.ctrl && ev.name === "c") {
 			const target = this.activeFieldDraft();
 			if (target.text.length > 0) {
 				setDraft(target, "", 0);
@@ -1749,7 +1852,7 @@ class TernBotHubApp {
 		const target = this.activeFieldDraft();
 		const isDraft = this.s.activeSheet === null;
 
-		if (ev.key === "Enter") {
+		if (ev.name === "enter") {
 			if (this.s.activeSheet === "attach") {
 				this.submitAttachPath();
 				return;
@@ -1768,7 +1871,7 @@ class TernBotHubApp {
 			return;
 		}
 
-		if (ev.key === "Backspace") {
+		if (ev.name === "backspace") {
 			if (target.cursor > 0) {
 				const prev = adjacentUtf16Cursor(target.text, target.cursor, false);
 				const next = utf16Splice(target.text, prev, target.cursor, "");
@@ -1781,7 +1884,7 @@ class TernBotHubApp {
 			return;
 		}
 
-		if (ev.key === "Delete") {
+		if (ev.name === "delete") {
 			if (target.cursor < target.text.length) {
 				const after = adjacentUtf16Cursor(target.text, target.cursor, true);
 				const next = utf16Splice(target.text, target.cursor, after, "");
@@ -1791,32 +1894,32 @@ class TernBotHubApp {
 			return;
 		}
 
-		if (ev.key === "ArrowLeft") {
+		if (ev.name === "left") {
 			target.cursor = adjacentUtf16Cursor(target.text, target.cursor, false);
 			this.render();
 			return;
 		}
-		if (ev.key === "ArrowRight") {
+		if (ev.name === "right") {
 			target.cursor = adjacentUtf16Cursor(target.text, target.cursor, true);
 			this.render();
 			return;
 		}
-		if (ev.key === "Home" || (ev.ctrl && ev.key === "a")) {
+		if (ev.name === "home" || (ev.ctrl && ev.name === "a")) {
 			target.cursor = 0;
 			this.render();
 			return;
 		}
-		if (ev.key === "End" || (ev.ctrl && ev.key === "e")) {
+		if (ev.name === "end" || (ev.ctrl && ev.name === "e")) {
 			target.cursor = target.text.length;
 			this.render();
 			return;
 		}
-		if (ev.ctrl && ev.key === "u") {
+		if (ev.ctrl && ev.name === "u") {
 			setDraft(target, target.text.slice(target.cursor), 0);
 			this.render();
 			return;
 		}
-		if (ev.text && !ev.ctrl && !ev.super && !ev.alt) {
+		if (ev.text && !ev.ctrl && !ev.meta && !ev.alt) {
 			const next = utf16Splice(target.text, target.cursor, target.cursor, ev.text);
 			setDraft(target, next.text, next.cursor);
 			this.render();
@@ -2018,7 +2121,7 @@ class TernBotHubApp {
 		}
 		if (act === "tsp_reload") {
 			this.syncLost = false;
-			this.tsp.rebuild();
+			this.screen.rebuild();
 			return;
 		}
 		if (act === "retry_sync") {
@@ -2261,7 +2364,7 @@ class TernBotHubApp {
 	// ── View rendering (1:1 Hub 0.6.0 parity + native composerPart bar) ───
 
 	/** A bot's mark: a tile seeded by its id, its preset's icon, and a presence dot. */
-	private portrait(preset: string, state: string, id = this.s.selected, size = "md", nodeId?: string): TspTreeNode {
+	private portrait(preset: string, state: string, id = this.s.selected, size = "md", nodeId?: string): HubNode {
 		return uiNode("avatar", {
 			...(nodeId ? { key: nodeId } : {}),
 			variant: "square",
@@ -2293,7 +2396,7 @@ class TernBotHubApp {
 		state: string,
 		session: string,
 		pane?: string,
-	): TspTreeNode {
+	): HubNode {
 		const menu: Record<string, unknown>[] = [{ id: `select:${id}`, label: "Open chat" }];
 		const chat = this.chatAction(id, state, pane);
 		if (chat) menu.push({ id: chat, label: "Open in OMP tab" });
@@ -2329,9 +2432,9 @@ class TernBotHubApp {
 		);
 	}
 
-	private teamNav(): TspTreeNode {
+	private teamNav(): HubNode {
 		const primary = this.s.primary;
-		const nodes: TspTreeNode[] = [
+		const nodes: HubNode[] = [
 			this.member(
 				"primary",
 				"Primary",
@@ -2361,7 +2464,7 @@ class TernBotHubApp {
 		return uiCol(nodes, { key: "team-nav", gap: "none" });
 	}
 
-	private newBotButton(): TspTreeNode {
+	private newBotButton(): HubNode {
 		return uiButton("New bot", {
 			key: "new-bot",
 			icon: "plus",
@@ -2370,7 +2473,7 @@ class TernBotHubApp {
 		});
 	}
 
-	private nextReview(): TspTreeNode | null {
+	private nextReview(): HubNode | null {
 		const ids: string[] = [];
 		if (this.s.primary?.state === "blocked") ids.push("primary");
 		for (const b of this.s.bots) {
@@ -2407,15 +2510,15 @@ class TernBotHubApp {
 		state: string,
 		session: string,
 		pane?: string,
-	): TspTreeNode {
-		const cols = this.tsp.cols;
+	): HubNode {
+		const cols = this.screen.session.caps.cols;
 		// Header buttons go icon-only together below this width (phone-sized panes).
 		const compact = cols < 60;
 		const connected = this.s.lastSnapshotRaw !== "";
 		const switcher = connected;
 		const activity = this.activityOf(this.s.selected, state);
 		const status = activity ?? STATUS[state] ?? state;
-		const identity: TspTreeNode[] = [
+		const identity: HubNode[] = [
 			this.portrait(preset, state),
 			uiEl("div", { class: "tb-label" }, [
 				uiEl("span", { class: "tb-name", text: name }),
@@ -2426,7 +2529,7 @@ class TernBotHubApp {
 			]),
 		];
 		if (switcher) identity.push(uiNode("icon", { name: "chev" }));
-		const items: TspTreeNode[] = [
+		const items: HubNode[] = [
 			uiEl(
 				switcher ? "button" : "div",
 				{
@@ -2502,7 +2605,7 @@ class TernBotHubApp {
 		return uiRow(items, { key: "head", role: "tb-heading", gap: "xs" });
 	}
 
-	private attachmentNode(att: TernBotAttachment, key: string, inComposer: boolean): TspTreeNode {
+	private attachmentNode(att: TernBotAttachment, key: string, inComposer: boolean): HubNode {
 		const blob = this.imageBlob(att);
 		const variant = inComposer ? (blob ? "chip" : "pill") : blob ? "tile" : "chip";
 		return uiNode("attachment", {
@@ -2517,15 +2620,17 @@ class TernBotHubApp {
 		});
 	}
 
-	private thread(recipientKey: string, name: string, state: string): TspTreeNode {
-		const messages: TspTreeNode[] = [];
+	private thread(recipientKey: string, name: string, state: string): HubNode {
+		const messages: HubNode[] = [];
 		let previous: string | null = null;
 		const shown = this.s.feed.filter((item) => item.botId === this.s.selected);
 		const views = new Map<string, ReceiptView>();
 		for (const item of shown) if (item.side === "end" && item.receipt) views.set(item.id, item.receipt);
 		for (const out of this.outbox) {
 			if (out.botId !== this.s.selected) continue;
-			if (out.phase === "delivered" && shown.some((f) => f.id === out.clientId)) continue;
+			// The bot writes the feed row before it confirms, so any send already in the feed shows once.
+			// A failed send stays: its bubble carries Retry.
+			if (out.phase !== "failed" && shown.some((f) => f.id === out.clientId)) continue;
 			shown.push({
 				id: out.clientId,
 				botId: out.botId,
@@ -2538,6 +2643,7 @@ class TernBotHubApp {
 			views.set(out.clientId, out.phase);
 		}
 		const approvals = approvalStates(shown);
+		const memoNext = new Map<string, { sig: unknown[]; nodes: HubNode[] }>();
 		for (const shownItem of shown) {
 			// A message another bot sent sits on the bot side under that bot's badge, not as "You".
 			const sender = shownItem.side === "end" ? messageSender(shownItem.author, shownItem.text) : null;
@@ -2547,12 +2653,25 @@ class TernBotHubApp {
 				? `${(senderInfo as BotInfo | undefined)?.icon ? `${(senderInfo as BotInfo).icon} ` : ""}@${sender.from} · bot`
 				: item.side === "end" ? "You" : item.author;
 			const view = views.get(item.id);
-			const msgChildren: TspTreeNode[] = [];
 			const avatarId = item.side === "start" && previous !== author ? `av-${item.id}` : undefined;
+			const who = sender?.from ?? item.botId;
+			const info = avatarId ? (who === "primary" ? this.s.primary : findBot(this.s.bots, who)) : undefined;
+			const preset = who === "primary" ? "primary" : (info as BotInfo | undefined)?.preset ?? "custom";
+			const pending = item.side === "end" ? this.hub.bots[item.botId]?.outbox.find((o) => o.clientId === item.id) : undefined;
+			const approvalState = item.approval ? approvals.get(item.id) : undefined;
+			// Everything below reads only these: the same values give the same nodes, which the
+			// Hub then hands to the SDK without building them again. Attachments wait on blobs.
+			const sig = [shownItem, author, previous, view, avatarId && preset, avatarId && (info?.state ?? "sleeping"), pending && JSON.stringify(pending), approvalState];
+			const memo = item.attachments?.length ? undefined : this.messageMemo.get(item.id);
+			if (memo && memo.sig.every((v, i) => v === sig[i])) {
+				messages.push(...memo.nodes);
+				memoNext.set(item.id, memo);
+				previous = author;
+				continue;
+			}
+			const first = messages.length;
+			const msgChildren: HubNode[] = [];
 			if (avatarId) {
-				const who = sender?.from ?? item.botId;
-				const info = who === "primary" ? this.s.primary : findBot(this.s.bots, who);
-				const preset = who === "primary" ? "primary" : (info as BotInfo | undefined)?.preset ?? "custom";
 				msgChildren.push(this.portrait(preset, info?.state ?? "sleeping", who, "sm", avatarId));
 			}
 			if (item.attachments && item.attachments.length > 0) {
@@ -2581,7 +2700,6 @@ class TernBotHubApp {
 			if (msgChildren.length === (avatarId ? 1 : 0)) {
 				msgChildren.push(uiMd("(empty message)"));
 			}
-			const pending = item.side === "end" ? this.hub.bots[item.botId]?.outbox.find((o) => o.clientId === item.id) : undefined;
 			messages.push(
 				uiNode(
 					"message",
@@ -2612,7 +2730,6 @@ class TernBotHubApp {
 				);
 			}
 			// Each approval card keeps its own buttons until the owner answers that card.
-			const approvalState = item.approval ? approvals.get(item.id) : undefined;
 			if (approvalState === "pending") {
 				messages.push(
 					uiRow(
@@ -2628,11 +2745,13 @@ class TernBotHubApp {
 				const label = approvalState === "approved" ? "Approved" : approvalState === "edited" ? "Edited" : "Cancelled";
 				messages.push(uiRow([uiText([span(label, "muted")])], { key: `approval-done-${item.id}`, role: "tb-approval", gap: "xs", align: "center" }));
 			}
+			memoNext.set(item.id, { sig, nodes: messages.slice(first) });
 			previous = author;
 		}
+		this.messageMemo = memoNext;
 		const pushTurn = this.linked(this.s.selected) ? liveTurnView(this.hub.bots[this.s.selected], shown) : null;
 		if (pushTurn) {
-			const kids: TspTreeNode[] = [];
+			const kids: HubNode[] = [];
 			const trace = traceNode(`trace-${pushTurn.key}`, pushTurn.trace, pushTurn.streaming);
 			if (trace) kids.push(trace);
 			if (pushTurn.text) kids.push(uiNode("md", { text: pushTurn.text, run: false, stream: pushTurn.streaming }));
@@ -2678,7 +2797,7 @@ class TernBotHubApp {
 				title = "Work in progress";
 				text = "Open the full chat for live output.";
 			}
-			const empty: TspTreeNode[] = [
+			const empty: HubNode[] = [
 				uiNode("icon", { name: "message" }),
 				uiEl("div", { class: "tb-title", text: title }),
 				uiEl("div", { class: "tb-copy", text }),
@@ -2721,21 +2840,21 @@ class TernBotHubApp {
 		name: string,
 		state: string,
 		preset: string,
-	): TspTreeNode {
+	): HubNode {
 		const draft = this.currentDraft();
 		const hasAttachments = draft.attachments.length > 0;
 		const hasContent = draft.text.trim().length > 0 || hasAttachments;
 		const idle = draft.text === "" && !hasAttachments;
 		const connected = this.s.lastSnapshotRaw !== "";
 		const available = connected && state !== "native" && !this.s.busy && this.s.activeSheet === null;
-		const dock: TspTreeNode[] = [];
+		const dock: HubNode[] = [];
 
 		const working = workingText(this.hub.bots[this.s.selected]);
 		const ask = openAsk(this.hub.bots[this.s.selected]);
 		if (ask) {
 			const pane =
 				this.s.selected === "primary" ? this.s.primary?.ternPane : findBot(this.s.bots, this.s.selected)?.ternPane;
-			const kids: TspTreeNode[] = [uiNode("md", { key: "ask-text", text: ask.text, run: false })];
+			const kids: HubNode[] = [uiNode("md", { key: "ask-text", text: ask.text, run: false })];
 			if (ask.kind === "approval" && pane) {
 				kids.push(
 					uiButton("Open chat", {
@@ -2790,7 +2909,7 @@ class TernBotHubApp {
 					})]),
 				]),
 			);
-		} else if (idle && this.tsp.rows >= 22 && connected) {
+		} else if (idle && paneRows() >= 22 && connected) {
 			const group = STARTERS[state] ? state : STARTERS[preset] ? preset : "custom";
 			dock.push(
 				uiNode("suggestions", {
@@ -2841,7 +2960,7 @@ class TernBotHubApp {
 			uiNode("editor", {
 				key: `${recipientKey}quick-reply`,
 				role: "tb-entry",
-				maxLines: this.tsp.rows < 22 ? 2 : 5,
+				maxLines: paneRows() < 22 ? 2 : 5,
 				text: draft.text,
 				cursor: draft.cursor,
 				placeholder,
@@ -2910,9 +3029,9 @@ class TernBotHubApp {
 		return uiCol([body]);
 	}
 
-	private attachSheet(): TspTreeNode {
+	private attachSheet(): HubNode {
 		const draft = this.currentDraft();
-		const body: TspTreeNode[] = [];
+		const body: HubNode[] = [];
 		if (process.platform === "darwin") {
 			body.push(
 				uiRow(
@@ -3026,13 +3145,13 @@ class TernBotHubApp {
 		]);
 	}
 
-	private spawnSheet(): TspTreeNode {
+	private spawnSheet(): HubNode {
 		const problem = this.createProblem();
 		const formInput = (
 			field: "name" | "task" | "role",
 			label: string,
 			placeholder: string,
-		): TspTreeNode => {
+		): HubNode => {
 			const d = this.s.form[field];
 			return uiNode("field", { key: field, label }, [
 				uiNode("input", {
@@ -3051,7 +3170,7 @@ class TernBotHubApp {
 			label: string,
 			value: string,
 			options: Array<string | { value: string; label: string; detail?: string }>,
-		): TspTreeNode =>
+		): HubNode =>
 			uiNode("field", { key, label }, [
 				uiNode("select", {
 					key: "choice",
@@ -3063,7 +3182,7 @@ class TernBotHubApp {
 				}),
 			]);
 
-		const body: TspTreeNode[] = [
+		const body: HubNode[] = [
 			formInput("task", "First task", "Optional. What should the bot do first?"),
 			menu("preset", "Preset", this.s.newPreset, PRESET_OPTIONS),
 			formInput("name", "Name", "Name your bot"),
@@ -3123,8 +3242,8 @@ class TernBotHubApp {
 		selectedPreset: string,
 		selectedState: string,
 		selectedSession: string,
-	): TspTreeNode {
-		const sheetBody: TspTreeNode[] = [
+	): HubNode {
+		const sheetBody: HubNode[] = [
 			uiEl("div", { class: "tb-profile" }, [
 				this.portrait(selectedPreset, selectedState),
 				uiEl("div", { class: "tb-label" }, [
@@ -3139,7 +3258,7 @@ class TernBotHubApp {
 			]),
 		];
 		if (selectedBot) {
-			const manageBtns: TspTreeNode[] = [
+			const manageBtns: HubNode[] = [
 				uiButton("Browser", {
 					key: "browser",
 					icon: "globe",
@@ -3254,9 +3373,9 @@ class TernBotHubApp {
 		]);
 	}
 
-	private hygieneSheet(): TspTreeNode {
+	private hygieneSheet(): HubNode {
 		const h = this.s.hygiene;
-		const body: TspTreeNode[] = [];
+		const body: HubNode[] = [];
 		if (h.loading) {
 			body.push(uiNode("shimmer", { key: "hygiene-loading", text: "Scanning memory banks (read-only)…" }));
 		}
@@ -3292,7 +3411,7 @@ class TernBotHubApp {
 						{ key: "hygiene-pos" },
 					),
 				);
-				const kids: TspTreeNode[] = [uiText([span(item.summary)], { key: "hygiene-text" })];
+				const kids: HubNode[] = [uiText([span(item.summary)], { key: "hygiene-text" })];
 				if (item.evidence) {
 					kids.push(uiText([span(item.evidence, "muted")], { key: "hygiene-evidence" }));
 				}
@@ -3315,7 +3434,7 @@ class TernBotHubApp {
 					}
 					kids.push(uiText([span(detail.join("\n"), "muted")], { key: "hygiene-detail" }));
 				}
-				const buttons: TspTreeNode[] = [];
+				const buttons: HubNode[] = [];
 				if (retire) {
 					buttons.push(
 						uiButton("Retire", {
@@ -3401,7 +3520,7 @@ class TernBotHubApp {
 			),
 		]);
 	}
-	private teamSheet(): TspTreeNode {
+	private teamSheet(): HubNode {
 		return uiCol([
 			uiNode(
 				"overlay",
@@ -3448,7 +3567,7 @@ class TernBotHubApp {
 	private render(): void {
 		if (this.unmounted) return;
 		this.scheduleDraftSave();
-		this.tsp.setTitle(this.computeTitle());
+		this.screen.setTitle(this.computeTitle());
 
 		const connected = this.s.lastSnapshotRaw !== "";
 		const selectedBot = findBot(this.s.bots, this.s.selected);
@@ -3477,7 +3596,7 @@ class TernBotHubApp {
 			: (this.s.primary?.ternSession ?? "TernBot");
 		const selectedPane = selectedBot ? selectedBot.ternPane : this.s.primary?.ternPane;
 
-		const conversation: TspTreeNode[] = [
+		const conversation: HubNode[] = [
 			this.heading(selectedName, selectedPreset, selectedState, selectedSession, selectedPane),
 		];
 		if (connected) {
@@ -3498,7 +3617,7 @@ class TernBotHubApp {
 
 		const dockTree = this.composer(recipientKey, selectedName, selectedState, selectedPreset);
 
-		let layerTree: TspTreeNode | undefined;
+		let layerTree: HubNode | undefined;
 		if (this.s.activeSheet === "spawn") {
 			layerTree = this.spawnSheet();
 		} else if (this.s.activeSheet === "attach") {
@@ -3517,16 +3636,15 @@ class TernBotHubApp {
 			layerTree = this.hygieneSheet();
 		}
 
-		const regions: SurfaceRegions = {
-			main: assignTreeIds("main", mainTree),
-			dock: assignTreeIds("dock", dockTree),
-			layer: layerTree ? assignTreeIds("layer", layerTree) : undefined,
+		const view: ViewInput = {
+			main: toNode(mainTree),
+			dock: toNode(dockTree),
+			layer: layerTree ? toNode(layerTree) : undefined,
 		};
-
-		this.tsp.render(regions, this.activeFocusId());
+		this.screen.render(view, this.activeFocusId());
 	}
 }
 
 if (import.meta.main) {
-	new TernBotHubApp().start();
+	void new TernBotHubApp().start();
 }

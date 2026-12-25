@@ -2,7 +2,7 @@
 // state per bot. Every transition is a function of (state, event), so tests need no TSP.
 import type { TernBotAttachment, TernBotEventLine, TernBotRunState, TernBotWorkPhase } from "./types.ts";
 
-export type OutboxPhase = "sending" | "waking" | "delivered" | "seen" | "failed";
+export type OutboxPhase = "sending" | "waking" | "queued" | "delivered" | "seen" | "failed";
 
 export interface Reaction {
 	text: string;
@@ -65,6 +65,7 @@ export function emptyHubLive(): HubLive {
 const STATUS: Record<OutboxPhase, string> = {
 	sending: "Sending…",
 	waking: "Waking…",
+	queued: "Queued",
 	delivered: "Delivered",
 	seen: "Seen",
 	failed: "Not delivered",
@@ -110,6 +111,13 @@ export function queueSend(
 /** The prompt request returned ok (the same transition as an `accepted` event). */
 export function markDelivered(hub: HubLive, botId: string, clientId: string): HubLive {
 	return withBot(hub, botId, (bot) => mapItems(bot, [clientId], deliver));
+}
+
+/** The bot holds the prompt in its inbox, not yet in its session; `accepted` raises it later. */
+export function markQueued(hub: HubLive, botId: string, clientId: string): HubLive {
+	return withBot(hub, botId, (bot) =>
+		mapItems(bot, [clientId], (item) => (item.phase === "sending" || item.phase === "waking" ? { ...item, phase: "queued" } : item)),
+	);
 }
 
 export function markFailed(hub: HubLive, botId: string, clientId: string): HubLive {
