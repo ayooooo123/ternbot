@@ -151,7 +151,7 @@ test("a held message is queued, never delivered, until the session takes it; the
 	expect(out.replies.slice(0, 3).map((r: { delivered: boolean; held: boolean }) => [r.delivered, r.held])).toEqual([[false, true], [false, true], [false, true]]);
 	// The bot itself never says delivered while the text is only in its inbox.
 	expect(out.before).toEqual({ c1: "sent", c2: "sent", c3: "sent" });
-	expect(JSON.parse(readFileSync(receipts, "utf8"))).toEqual({ c1: "delivered", c2: "delivered", c3: "delivered" });
+	expect(JSON.parse(readFileSync(receipts, "utf8"))).toEqual({ c1: "seen", c2: "seen", c3: "seen" });
 	expect(inbox()).toEqual([]);
 });
 

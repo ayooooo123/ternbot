@@ -124,6 +124,15 @@ test("cli forward and send to a bot that holds the message say delivered:false h
 	}
 });
 
+test("a run start or end never raises a queued receipt; only its arrival does", () => {
+	const code = `const r = await import(${JSON.stringify(join(import.meta.dir, "registry.ts"))});
+r.markReceipts("rq", ["held-001", "sent-001"], "sent"); r.markReceipts("rq", ["held-001"], "queued");
+r.markReceipts("rq", null, "seen"); r.markReceipts("rq", null, "done"); const a = r.loadReceipts("rq");
+r.markReceipts("rq", ["held-001"], "seen"); console.log(JSON.stringify([a, r.loadReceipts("rq")["held-001"]]));`;
+	const res = Bun.spawnSync(["bun", "-e", code], { env: { ...process.env, HOME: dir, TERNBOT_DIR: dir }, cwd: dir });
+	expect(JSON.parse(res.stdout.toString())).toEqual([{ "held-001": "queued", "sent-001": "done" }, "seen"]);
+});
+
 test("cli send primary never reports an unknown bot", () => {
 	writeFileSync(join(dir, "bots.json"), JSON.stringify(reg));
 	for (const t of ["primary", "@primary", "Primary"]) {

@@ -455,6 +455,8 @@ export function markReceipts(sessionId: string, ids: string[] | null, to: TernBo
 		const cur = all[id];
 		if (cur !== undefined && RECEIPT_RANK[cur] >= RECEIPT_RANK[to]) continue;
 		if (cur === undefined && ids === null) continue;
+		// A queued message is still only in the bot's inbox: only its arrival raises it.
+		if (cur === "queued" && ids === null) continue;
 		delete all[id];
 		all[id] = to;
 		changed = true;

@@ -25,7 +25,7 @@ const handlers = {}, tools = {};
 const stub = new Proxy(function () {}, { get: () => stub, apply: () => stub });
 // Like OMP: a sent prompt starts a user message in the session.
 const pi = new Proxy({ on: (e, f) => (handlers[e] ??= []).push(f), registerTool: (d) => (tools[d.name] = d), zod: stub,
-	sendUserMessage: (c) => setTimeout(() => fire("message_start", { message: { role: "user", content: c } }, ctx), 5) }, { get: (t, k) => (k in t ? t[k] : stub) });
+	sendUserMessage: (c, o) => setTimeout(async () => { if (!o?.deliverAs) await fire("before_agent_start", { reason: "prompt", systemPrompt: "" }, ctx); await fire("message_start", { message: { role: "user", content: c } }, ctx); }, 5) }, { get: (t, k) => (k in t ? t[k] : stub) });
 await ext(pi);
 const fire = async (e, ev, ctx) => { for (const f of handlers[e] ?? []) await f(ev, ctx); };
 const ctx = { cwd: process.cwd(), agent: { kind: "main" }, isIdle: () => true, hasPendingMessages: () => false,

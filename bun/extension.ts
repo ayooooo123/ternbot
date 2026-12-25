@@ -19,6 +19,7 @@ import {
 	identityForSessionFile,
 	hostRule,
 	LAUNCHER_PATH,
+	loadReceipts,
 	markReceipts,
 	listLiveRuntimes,
 	loadRegistry,
@@ -820,13 +821,19 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		if (arrivedClients.size > 200) arrivedClients.delete(arrivedClients.values().next().value!);
 		try {
 			const reg = loadRegistry(ctx?.cwd);
-			const bot = role === "bot" ? reg.bots[botId] : null;
-			markReceipts((bot ?? reg.primary).sessionId, [e.clientId], "delivered");
+			const sid = ((role === "bot" ? reg.bots[botId] : null) ?? reg.primary).sessionId;
+			// Raise only a receipt the sender made (CLI); a linked Hub send keeps its live bubble.
+			if (loadReceipts(sid)[e.clientId] !== undefined) markReceipts(sid, [e.clientId], "seen");
 		} catch {
 			// Receipts are status only.
 		}
-		if (!turn.unseen.includes(e.clientId)) turn.unseen.push(e.clientId);
 		emit({ type: "accepted", clientId: e.clientId, queued: e.queued === true });
+		// In the session means read: OMP fires before_agent_start before the prompt's message_start,
+		// so the id is marked seen here and gets this turn's done and reactions.
+		if (!seenIds.includes(e.clientId)) {
+			seenIds.push(e.clientId);
+			emit({ type: "working", since: turn.since, phase: phase ?? "thinking", seen: [e.clientId] });
+		}
 	};
 	const onArrival = (arrivedText: string, ctx: ExtensionCtx | null | undefined): void => {
 		const e = settleInbox(inboxKey(), arrivedText);
@@ -846,6 +853,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			if (rec.type === "message" && rec.message?.role === "user") arrived.push({ text: contentText(rec.message.content), at: Date.parse(rec.timestamp ?? "") });
 		}
 		let first = currentState === "idle";
+		let sentAny = false;
 		for (const e of left) {
 			if (arrived.some((a) => a.text === e.match && a.at >= Date.parse(e.at))) {
 				const gone = settleInbox(key, e.match);
@@ -861,8 +869,9 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			}
 			send(e, content, first ? undefined : "followUp");
 			first = false;
+			sentAny = true;
 		}
-		if (currentState === "idle") updateTitleAndRuntime(ctx ?? null, "working", "reading your message");
+		if (sentAny && currentState === "idle") updateTitleAndRuntime(ctx ?? null, "working", "reading your message");
 	};
 
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {

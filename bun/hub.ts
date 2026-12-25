@@ -1268,7 +1268,8 @@ class TernBotHubApp {
 		this.s.live = p.live && typeof p.live === "object" ? (p.live as HubState["live"]) : null;
 		this.s.feedFor = requestedFor;
 		this.outbox = this.outbox.filter(
-			(o) => o.phase !== "delivered" || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
+			// A queued send already has its feed row (the bot writes it on receipt); the receipt is its status.
+			(o) => (o.phase !== "delivered" && o.phase !== "queued") || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
 		);
 		// Linked sends get no CLI-written receipt; the live item stays the status until one lands.
 		for (const item of this.hub.bots[requestedFor]?.outbox ?? []) {
@@ -2532,7 +2533,7 @@ class TernBotHubApp {
 		for (const item of shown) if (item.side === "end" && item.receipt) views.set(item.id, item.receipt);
 		for (const out of this.outbox) {
 			if (out.botId !== this.s.selected) continue;
-			if (out.phase === "delivered" && shown.some((f) => f.id === out.clientId)) continue;
+			if ((out.phase === "delivered" || out.phase === "queued") && shown.some((f) => f.id === out.clientId)) continue;
 			shown.push({
 				id: out.clientId,
 				botId: out.botId,
