@@ -188,24 +188,31 @@ test("typed emoji reach the draft whole, even split over two reads", async () =>
 	expect(h.a.s.drafts[h.a.s.selected].text).toBe(`a\u{1F440}b${family}`);
 });
 
-test("Alt+B / Alt+F and Option arrows move by word; Alt+Backspace deletes the word left", async () => {
+test("Alt+B and Option+Left move one word left", async () => {
 	const h = await hub();
 	const draft = () => h.a.s.drafts[h.a.s.selected].text;
-	await h.type("one two three");
-	await h.type("\x1bb", "X");
+	await h.type("one two three", "\x1bb", "X");
 	expect(draft()).toBe("one two Xthree");
-	await h.type("\x1bb", "\x1bb", "Y");
+	await h.type("\x1b[1;3D", "\x1b[1;3D", "Y");
 	expect(draft()).toBe("one Ytwo Xthree");
-	await h.type("\x1bf", "Z");
-	expect(draft()).toBe("one YtwoZ Xthree");
-	await h.type("\x1b[1;3D", "\x1b[1;3D", "W");
-	expect(draft()).toBe("Wone YtwoZ Xthree");
-	await h.type("\x1b[1;3C", "\x1b[1;3C", "V");
-	expect(draft()).toBe("Wone YtwoZV Xthree");
-	await h.type("\x1b\x7f");
-	expect(draft()).toBe("Wone  Xthree");
+});
+
+test("Alt+F and Option+Right move one word right", async () => {
+	const h = await hub();
+	const draft = () => h.a.s.drafts[h.a.s.selected].text;
+	await h.type("one two three", "\x01", "\x1bf", "X");
+	expect(draft()).toBe("oneX two three");
+	await h.type("\x1b[1;3C", "\x1b[1;3C", "Y");
+	expect(draft()).toBe("oneX two threeY");
+});
+
+test("Alt+Backspace deletes the word left, and the spaces before it", async () => {
+	const h = await hub();
+	const draft = () => h.a.s.drafts[h.a.s.selected].text;
+	await h.type("one two three", "\x1b\x7f");
+	expect(draft()).toBe("one two ");
 	await h.type("\x1b\x7f", "!");
-	expect(draft()).toBe("! Xthree");
+	expect(draft()).toBe("one !");
 });
 
 test("a frame never carries a lone surrogate", async () => {
