@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
@@ -7,7 +7,8 @@ import { Session } from "@stencil-hq/tern";
 
 // The Hub reads and writes only a scratch state folder here; registry.ts reads TERNBOT_DIR
 // as it loads, so hub.ts is imported only after it is set.
-process.env.TERNBOT_DIR = mkdtempSync(join(tmpdir(), "hub-sdk-test-"));
+const stateDir = mkdtempSync(join(tmpdir(), "hub-sdk-test-"));
+process.env.TERNBOT_DIR = stateDir;
 const { TernBotHubApp } = await import("./hub.ts");
 
 type WireNode = { id: string; k: string; p?: Record<string, unknown>; c?: WireNode[] };
@@ -30,7 +31,11 @@ const HELLO = {
 };
 
 /** A Hub on a real SDK session over fake tty streams: `ev` sends a Tern event in, `frames` are the frames out. */
+let lastHub: { draftSaveTimer?: NodeJS.Timeout } | undefined;
 async function hub() {
+	// Each test starts from no saved drafts: drop the last Hub's pending draft save and any file it wrote.
+	clearTimeout(lastHub?.draftSaveTimer);
+	rmSync(join(stateDir, "runtime", "hub-state.json"), { force: true });
 	const input = Object.assign(new EventEmitter(), { isTTY: true, isRaw: false, setRawMode() {}, resume() {}, pause() {} });
 	let out = "";
 	const output = { isTTY: true, columns: 120, write: (d: Uint8Array | string) => void (out += typeof d === "string" ? d : Buffer.from(d).toString()) };
@@ -39,6 +44,7 @@ async function hub() {
 	input.emit("data", `\x1b_tsp;r;${JSON.stringify(HELLO)}\x1b\\`);
 	expect(await ready).toBe(true);
 	const app = new TernBotHubApp();
+	lastHub = app as never;
 	await app.start(session);
 	const a = app as never as {
 		s: {
@@ -180,6 +186,26 @@ test("typed emoji reach the draft whole, even split over two reads", async () =>
 	const bytes = Buffer.from(`a\u{1F440}b${family}`);
 	await h.type(bytes.subarray(0, 3), bytes.subarray(3, 9), bytes.subarray(9));
 	expect(h.a.s.drafts[h.a.s.selected].text).toBe(`a\u{1F440}b${family}`);
+});
+
+test("Alt+B / Alt+F and Option arrows move by word; Alt+Backspace deletes the word left", async () => {
+	const h = await hub();
+	const draft = () => h.a.s.drafts[h.a.s.selected].text;
+	await h.type("one two three");
+	await h.type("\x1bb", "X");
+	expect(draft()).toBe("one two Xthree");
+	await h.type("\x1bb", "\x1bb", "Y");
+	expect(draft()).toBe("one Ytwo Xthree");
+	await h.type("\x1bf", "Z");
+	expect(draft()).toBe("one YtwoZ Xthree");
+	await h.type("\x1b[1;3D", "\x1b[1;3D", "W");
+	expect(draft()).toBe("Wone YtwoZ Xthree");
+	await h.type("\x1b[1;3C", "\x1b[1;3C", "V");
+	expect(draft()).toBe("Wone YtwoZV Xthree");
+	await h.type("\x1b\x7f");
+	expect(draft()).toBe("Wone  Xthree");
+	await h.type("\x1b\x7f", "!");
+	expect(draft()).toBe("! Xthree");
 });
 
 test("a frame never carries a lone surrogate", async () => {
