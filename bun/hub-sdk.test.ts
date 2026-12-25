@@ -158,6 +158,17 @@ test("a rejected frame triggers one rebuild; a rejected rebuild stops and report
 	expect(h.a.screen.surface.id).toBe(rebuilt);
 });
 
+test("once Tern acks the redraw, a later rejection without a frame number rebuilds again", async () => {
+	const h = await hub();
+	await h.ev({ ev: "error", s: 1, msg: "malformed f body: x" });
+	const rebuilt = h.a.screen.surface.id;
+	const last = h.frames().findLast((f) => f.sf === rebuilt)!.s;
+	await h.ev({ ev: "ack", s: last });
+	await h.ev({ ev: "error", msg: "malformed f body: unexpected end of hex escape" });
+	expect(h.a.screen.surface.id).not.toBe(rebuilt);
+	expect(h.a.syncLost).toBe(false);
+});
+
 test("typed emoji reach the draft whole, even split over two reads", async () => {
 	const h = await hub();
 	const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
