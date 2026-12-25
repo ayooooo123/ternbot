@@ -27,9 +27,12 @@ const ext = (await import(process.env.EXT)).default;
 const handlers = {}, tools = {};
 const stub = new Proxy(function () {}, { get: () => stub, apply: () => stub });
 const sent = [];
-const pi = new Proxy({ on: (e, f) => (handlers[e] ??= []).push(f), registerTool: (d) => (tools[d.name] = d), zod: stub, sendUserMessage: (c) => sent.push(c) }, { get: (t, k) => (k in t ? t[k] : stub) });
+const pi = new Proxy({ on: (e, f) => (handlers[e] ??= []).push(f), registerTool: (d) => (tools[d.name] = d), zod: stub, sendUserMessage: (c, o) => { sent.push(c); setTimeout(async () => { if (!o?.deliverAs) startSys.push(await built()); await fire("message_start", { message: { role: "user", content: c } }, ctx); }, 5); } }, { get: (t, k) => (k in t ? t[k] : stub) });
 await ext(pi);
 const fire = async (e, ev, ctx) => { for (const f of handlers[e] ?? []) await f(ev, ctx); };
+// The system prompt a turn starts with, from the same before_agent_start OMP fires.
+const startSys = [];
+const built = async () => (await Promise.all((handlers.before_agent_start ?? []).map((f) => f({ reason: "prompt", systemPrompt: "" }, ctx)))).map((r) => r && r.systemPrompt ? r.systemPrompt.join("\\n") : "").join("\\n");
 const ctx = { cwd: process.cwd(), agent: { kind: "main" }, isIdle: () => true, hasPendingMessages: () => false,
 	sessionManager: { getSessionId: () => process.env.SID, getSessionFile: () => undefined } };
 await fire("session_start", {}, ctx);
@@ -39,8 +42,8 @@ subscribeBot("primary", (ev) => pushed.push(ev), () => {});
 await Bun.sleep(100);
 await sendBotIpc("primary", { type: "prompt", from: "hub", clientId: "c1", text: process.env.TEXT });
 await fire("agent_start", {}, ctx);
-// before_agent_start runs once per handler list; re-fire only to read the built prompt.
-const sys = (await Promise.all((handlers.before_agent_start ?? []).map((f) => f({ reason: "prompt", systemPrompt: "" }, ctx)))).map((r) => r && r.systemPrompt ? r.systemPrompt.join("\\n") : "").join("\\n");
+await Bun.sleep(50);
+const sys = startSys[0] ?? "";
 	if (process.env.LOG === "1") {
 		await tools.sweep_log.execute("s1", { action: "invalidate", summary: "Replaced 1 old note about build host order", key: "build.host.order", old_id: "mem-old-001", replacement_id: "mem-new-002", old_preview: "host-a first" });
 		await tools.sweep_log.execute("s2", { action: "propose-rule", summary: "1 rule change proposed" });
@@ -76,6 +79,7 @@ function run(text: string, log = false, second = ""): { sent: string[]; sys: str
 			TERNBOT_ROLE: "primary",
 			TERNBOT_BOT_ID: "",
 			TERNBOT_IDLE_SLEEP_MS: "60000",
+			TERNBOT_STEER_CONFIRM_MS: "200",
 			EXT,
 			IPC,
 			SID,

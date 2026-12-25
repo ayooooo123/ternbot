@@ -25,7 +25,12 @@ const base = {
 	on: (e, f) => (handlers[e] ??= []).push(f),
 	registerCommand: (name, opts) => (commands[name] = opts),
 	sendMessage: (m) => cards.push(m.content),
-	sendUserMessage: () => {},
+	// Like OMP: a prompt starts a turn (before_agent_start, then its message_start); a steer only lands.
+	sendUserMessage: (c, o) =>
+		setTimeout(async () => {
+			if (!o?.deliverAs) await fire("before_agent_start", { reason: "prompt" });
+			await fire("message_start", { message: { role: "user", content: c } });
+		}, 5),
 	registerTool: undefined,
 	zod: undefined,
 };
@@ -61,7 +66,7 @@ function run(scenario: string): any {
 		cwd: home,
 		env: {
 			...process.env, HOME: home, TERNBOT_DIR: tb, TERNBOT_ROLE: "bot", TERNBOT_BOT_ID: "pusher",
-			EXT, IPC, BOT_SESSION, TERN_PANE: "",
+			EXT, IPC, BOT_SESSION, TERN_PANE: "", TERNBOT_STEER_CONFIRM_MS: "200",
 		},
 		timeout: 15000,
 	});
@@ -110,8 +115,8 @@ test("a prompt with a clientId is accepted, shown working, and saved once", () =
 		const req = { type: "prompt", from: "hub", clientId: "cid-1", text: "hello bot" };
 		const res = await sendBotIpc("pusher", req);
 		await sendBotIpc("pusher", req);
+		// OMP already fired before_agent_start, then message_start, for the prompt (host stub).
 		await Bun.sleep(100);
-		await fire("before_agent_start", { reason: "prompt" });
 		await fire("agent_start");
 		await fire("agent_end");
 		await Bun.sleep(100);
@@ -120,8 +125,10 @@ test("a prompt with a clientId is accepted, shown working, and saved once", () =
 	expect(out.res.accepted).toEqual({ clientId: "cid-1", queued: false });
 	const ev = out.events as Array<Record<string, unknown>>;
 	const accepted = ev.findIndex((e) => e.type === "accepted");
+	// Working at once; accepted (Delivered) only after the text is in the session, and only once.
 	expect(ev[accepted]).toMatchObject({ clientId: "cid-1", queued: false });
-	expect(ev[accepted + 1]).toMatchObject({ type: "working", phase: "queued" });
+	expect(ev.findIndex((e) => e.type === "working" && e.phase === "queued")).toBeLessThan(accepted);
+	expect(ev.filter((e) => e.type === "accepted")).toHaveLength(1);
 	expect(ev.find((e) => e.type === "working" && Array.isArray(e.seen))?.seen).toEqual(["cid-1"]);
 	expect(ev.some((e) => e.type === "reaction" && e.clientId === "cid-1" && e.emoji === "✅" && e.on)).toBe(true);
 	const thread = JSON.parse(readFileSync(join(tb, `feed-${BOT_SESSION}-end.json`), "utf8"));
