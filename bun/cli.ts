@@ -773,6 +773,7 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 					type: "prompt",
 					from: sender,
 					text,
+					...(clientId ? { clientId } : {}),
 					...(attachments.length > 0 ? { attachments } : {}),
 					deliverAs: "steer",
 				},

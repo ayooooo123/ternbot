@@ -792,13 +792,24 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	/** clientIds whose text is in the session, so a retry of the same send is not sent again. */
 	const arrivedClients = new Set<string>();
 	const STEER_CONFIRM_MS = Number(process.env.TERNBOT_STEER_CONFIRM_MS) || 3000;
-	// OMP adds keyword notices only to a prompt that starts a turn. A queued keyword message gets
-	// a short hidden note just before it, in the same queue: both drain in one poll, so the note
-	// never interrupts a tool batch on its own or forces an extra turn.
+	// OMP adds keyword notices only to a prompt that starts a turn. A queued keyword message carries
+	// the note at the end of its own text. A separate hidden message would land on its own, cut into
+	// a running tool and get a reply of its own (seen live in a real omp session).
 	const send = (entry: InboxEntry, content: ReturnType<typeof buildOmpUserMessageContent>, deliverAs?: "steer" | "followUp"): void => {
 		const note = deliverAs ? keywordNotice(entry.text) : undefined;
-		if (note) pi.sendMessage?.({ customType: "ternbot-keyword-notice", content: note, display: false, attribution: "user" }, { deliverAs });
-		pi.sendUserMessage?.(content, { ...(deliverAs ? { deliverAs } : {}), attribution: entry.attribution });
+		let out = content;
+		if (note) {
+			const tail = `\n\n(TernBot note: ${note})`;
+			if (typeof content === "string") out = content + tail;
+			else {
+				const i = content.findIndex((p) => p.type === "text");
+				out = content.map((p, n) => (n === i && p.type === "text" ? { ...p, text: p.text + tail } : p));
+			}
+		}
+		// The session holds what was sent, so the inbox must match that text.
+		const match = contentText(out);
+		if (match !== entry.match) rematchInbox(inboxKey(), entry.id, match);
+		pi.sendUserMessage?.(out, { ...(deliverAs ? { deliverAs } : {}), attribution: entry.attribution });
 	};
 	// The text is in the session: raise the sender's receipt from queued to delivered.
 	const arrivedEntry = (e: InboxEntry, ctx: ExtensionCtx | null | undefined): void => {
@@ -848,9 +859,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				// An attachment is gone: send the text alone rather than block every later entry.
 				content = buildOmpUserMessageContent(e.from, e.text);
 			}
-			const match = contentText(content);
-			if (match !== e.match) rematchInbox(key, e.id, match);
-			send({ ...e, match }, content, first ? undefined : "followUp");
+			send(e, content, first ? undefined : "followUp");
 			first = false;
 		}
 		if (currentState === "idle") updateTitleAndRuntime(ctx ?? null, "working", "reading your message");

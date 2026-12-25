@@ -90,7 +90,7 @@ const KEYWORD_NOTES: Record<string, string> = {
 
 /**
  * OMP adds its keyword notices only to a prompt that starts a turn. A steer misses them,
- * so the bot queues this short hidden note just before the message, in the same queue.
+ * so the bot adds this short note to the end of the message itself.
  */
 export function keywordNotice(text: string): string | undefined {
 	const prose = text.replace(/(```|~~~)[\s\S]*?\1/g, " ").replace(/`[^`\n]*`/g, " ");
@@ -98,7 +98,7 @@ export function keywordNotice(text: string): string | undefined {
 		new RegExp(`(?<![\\w/\\\\.:-])${k}(?![\\w/\\\\-]|\\.\\w|\\(|::)`).test(prose),
 	);
 	if (found.length === 0) return undefined;
-	return `The next message arrived mid-turn and uses the ${found.join(", ")} keyword${found.length > 1 ? "s" : ""}: ${found
+	return `this message arrived mid-turn and uses the ${found.join(", ")} keyword${found.length > 1 ? "s" : ""}: ${found
 		.map((k) => KEYWORD_NOTES[k])
 		.join("; ")}.`;
 }
