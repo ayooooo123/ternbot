@@ -13,6 +13,8 @@ const real = (p: string) => {
 		return resolve(p);
 	}
 };
-if (real(dir) === real(join(homedir(), ".omp", "agent", "ternbot"))) {
+const live = real(join(homedir(), ".omp", "agent", "ternbot"));
+const target = real(dir);
+if (target === live || target.startsWith(`${live}/`)) {
 	throw new Error("TERNBOT_DIR is the live TernBot folder: tests must use a temp folder. Run `bun run test`.");
 }
