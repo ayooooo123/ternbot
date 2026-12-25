@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -19,6 +20,7 @@ import {
 	identityForSessionFile,
 	hostRule,
 	LAUNCHER_PATH,
+	loadReceipts,
 	markReceipts,
 	listLiveRuntimes,
 	loadRegistry,
@@ -30,6 +32,7 @@ import {
 	TERNBOT_DIR,
 	writeRuntimeRecord,
 } from "./registry.ts";
+import { contentText, type InboxEntry, keywordNotice, loadInbox, pushInbox, rematchInbox, settleInbox } from "./inbox.ts";
 import type {
 	TernBotAttachment,
 	TernBotEvent,
@@ -47,6 +50,101 @@ import { MISROUTE_RULE, peerRoster, resolveTarget } from "./forward.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = join(TERNBOT_DIR, "cli.ts");
+/** The code version install.sh wrote beside this file, read once: what this process runs. */
+const CODE_VERSION = (() => {
+	try {
+		return readFileSync(join(import.meta.dir, "VERSION"), "utf8").trim() || undefined;
+	} catch {
+		return undefined;
+	}
+})();
+
+/** Live in-process subagents (task tool). They are not child processes, and each one loads its
+ * own extension instance in this process, so the count lives on the process. */
+const subagentCounter: { live: number } = ((globalThis as Record<symbol, unknown>)[Symbol.for("ternbot.subagents")] ??= { live: 0 }) as {
+	live: number;
+};
+
+/** Full command lines of this process's direct children. */
+function childProcessArgs(): string[] {
+	const res = Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid=,args="], { stdout: "pipe", stderr: "ignore" });
+	if (res.exitCode !== 0) return [];
+	const me = String(process.pid);
+	const out: string[] = [];
+	for (const line of res.stdout.toString().split("\n")) {
+		const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+		// `ps` itself is a child while it runs.
+		if (m && m[2] === me && m[1] !== String(res.pid)) out.push(m[3]);
+	}
+	return out;
+}
+
+/** ssh options that take an argument (OpenSSH `ssh(1)` synopsis). */
+const SSH_ARG_OPTIONS = "BbcDEeFIiJLlmOoPpQRSWw";
+
+/** True for an ssh ControlMaster that runs no remote command: master mode (`-M` or
+ * `-o ControlMaster=yes|auto|autoask`) and `-N`, read from ssh's own options before the host. */
+function isSshMaster(argv: string[]): boolean {
+	let master = false;
+	let noCommand = false;
+	let i = 1;
+	for (; i < argv.length; i++) {
+		const a = argv[i];
+		if (a === "--") {
+			i++;
+			break;
+		}
+		if (!a.startsWith("-") || a === "-") break;
+		for (let j = 1; j < a.length; j++) {
+			const f = a[j];
+			if (!SSH_ARG_OPTIONS.includes(f)) {
+				if (f === "M") master = true;
+				if (f === "N") noCommand = true;
+				continue;
+			}
+			const value = j + 1 < a.length ? a.slice(j + 1) : argv[++i] ?? "";
+			if (f === "o" && /^ControlMaster\s*=?\s*(yes|auto|autoask)$/i.test(value)) master = true;
+			break;
+		}
+	}
+	// argv[i] is the host; anything after it is a remote command.
+	return master && noCommand && i === argv.length - 1;
+}
+
+/** Children an idle session keeps for good and that do no work: OMP eval kernels (exact
+ * markers), ssh ControlMasters and OMP's capture/cursor helpers. Anything else counts as work.
+ * Only the fallback when OMP gives no async job snapshot. */
+export function isIdleHelperProcess(args: string): boolean {
+	const line = args.trim();
+	// Markers at the end of the whole line: OMP's own path may hold spaces (Application Support).
+	if (/(^|\/)(omp-capture-helper|omp-agent-cursor)(\s+--?\S+(\s+\S+)?)*$/.test(line)) return true;
+	if (/^\S*python3?(\.\d+)?\s.*\/omp-python-runner-[^/]+\/runner-[^/\s]+\.py$/.test(line)) return true;
+	if (/\s__omp_worker_js_eval_process$/.test(line)) return true;
+	const argv = line.split(/\s+/);
+	const program = argv[0]?.split("/").pop() ?? "";
+	// A master that forked to the background renames itself `ssh: <control path> [mux]`.
+	if (program === "ssh:" && argv.at(-1) === "[mux]") return true;
+	return program === "ssh" && isSshMaster(argv);
+}
+
+/** OMP's worker daemon records named services (`bash` with `name`) here, owner = session id. */
+const OMP_DAEMON_DB = join(homedir(), ".omp", "run", "daemon", "daemon.db");
+
+/** Labels of running named services this session holds a lease on: the daemon stops them once
+ * their owner exits, so a reload would cut them off. The schema is OMP's internal one: a missing
+ * file means no services; an unreadable one throws, and the caller waits. */
+function leasedServices(sessionId: string): string[] {
+	if (!existsSync(OMP_DAEMON_DB)) return [];
+	const db = new Database(OMP_DAEMON_DB, { readonly: true });
+	try {
+		const rows = db
+			.query("SELECT label FROM units WHERE owner = ? AND pid IS NOT NULL AND json_extract(policy, '$.hold') = 'leases'")
+			.all(sessionId) as Array<{ label: string }>;
+		return rows.map((r) => r.label);
+	} finally {
+		db.close();
+	}
+}
 
 /** Voice used when a bot has no soul/<id>.md of its own. */
 const DEFAULT_SOUL = [
@@ -153,6 +251,8 @@ interface ExtensionCtx {
 	abort?(): void;
 	isIdle?(): boolean;
 	hasPendingMessages?(): boolean;
+	/** OMP 19.8+: this session's background jobs (bash jobs, backgrounded eval cells, task jobs). */
+	getAsyncJobSnapshot?(): { running: unknown[] } | null;
 }
 
 interface ZodLike {
@@ -295,8 +395,7 @@ export const PARALLEL_RULES = [
 
 /** True when the text holds an OMP magic keyword as standalone lowercase prose (code spans and fences ignored). */
 export function hasMagicKeyword(text: string): boolean {
-	const prose = text.replace(/(```|~~~)[\s\S]*?\1/g, " ").replace(/`[^`\n]*`/g, " ");
-	return /(?<![\w/\\.:-])(ultrathink|chillax|orchestrate|workflowz|jevify)(?![\w/\\-]|\.\w|\(|::)/.test(prose);
+	return keywordNotice(text) !== undefined;
 }
 
 // Texting voice for the coordinator, after Poke (research doc 16): short, one voice, quiet by default.
@@ -503,7 +602,7 @@ async function dispatchToBot(
 			? {
 				ok: true,
 				woke: false,
-				note: `Sent to ${bot.icon} **${bot.name}** (\`@${bot.id}\`): "${trimmed.slice(0, 120)}"${attachNote}`,
+				note: `${res.held ? "Queued (in its inbox, not yet read) for" : "Sent to"} ${bot.icon} **${bot.name}** (\`@${bot.id}\`): "${trimmed.slice(0, 120)}"${attachNote}`,
 			}
 			: { ok: false, woke: false, note: `Delivery failed to ${bot.icon} ${bot.name}: ${res.error}` };
 	}
@@ -556,6 +655,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	let currentState: TernBotRunState = "idle";
 	let activeCtx: ExtensionCtx | null = null;
 	let isMainSession = false;
+	/** This instance belongs to a subagent counted in subagentCounter. */
+	let countedSubagent = false;
 	let threadMemo: { file: string; registered: string; ok: boolean } | null = null;
 	/** Set by stay_quiet; the rest of the run posts nothing to the Hub. */
 	let quietTurn = false;
@@ -719,6 +820,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				state,
 				...(state === "working" && activity ? { activity } : {}),
 				...(state === "working" || state === "blocked" ? { trace: trace.pending() } : {}),
+				...(CODE_VERSION ? { version: CODE_VERSION } : {}),
 				updatedAt: new Date().toISOString(),
 			});
 		}
@@ -741,10 +843,6 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	// message and no child process (bash jobs, eval kernels), it sleeps. Primary never does.
 	const IDLE_SLEEP_MS = Number(process.env.TERNBOT_IDLE_SLEEP_MS) || 30 * 60_000;
 	let idleSleepTimer: ReturnType<typeof setTimeout> | undefined;
-	const hasChildProcesses = (): boolean => {
-		const res = Bun.spawnSync(["pgrep", "-P", String(process.pid)], { stdout: "pipe", stderr: "ignore" });
-		return res.exitCode === 0 && res.stdout.toString().trim() !== "";
-	};
 	const armIdleSleep = (state: TernBotRunState): void => {
 		clearTimeout(idleSleepTimer);
 		idleSleepTimer = undefined;
@@ -752,7 +850,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		idleSleepTimer = setTimeout(() => {
 			if (currentState !== "idle") return;
 			const ctx = activeCtx;
-			const busy = ctx?.isIdle?.() === false || ctx?.hasPendingMessages?.() === true || hasChildProcesses();
+			const busy =
+				ctx?.isIdle?.() === false ||
+				ctx?.hasPendingMessages?.() === true ||
+				backgroundWork(ctx) ||
+				childProcessArgs().length > 0;
 			if (busy) {
 				armIdleSleep("idle");
 				return;
@@ -762,46 +864,157 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		idleSleepTimer.unref?.();
 	};
 
+	/** Background work OMP tracks for this session: running bash jobs, backgrounded eval cells and
+	 * task (subagent) jobs; a finished subagent waiting to be parked is not work. With no snapshot
+	 * (older OMP, or no job manager yet) a live subagent session or a child that is not an idle
+	 * helper counts instead. */
+	const backgroundWork = (ctx: ExtensionCtx | null): boolean => {
+		const snapshot = ctx?.getAsyncJobSnapshot?.();
+		if (snapshot) return snapshot.running.length > 0;
+		return subagentCounter.live > 0 || childProcessArgs().some((a) => !isIdleHelperProcess(a));
+	};
+
 	// A reload restarts this bot on the same session so it loads new code. It waits until the
-	// bot is idle with no queued message and no child process, then hands off to `cli.ts relaunch`.
+	// bot does no real work: no turn, no queued or held message, no background job (or, on older
+	// OMP, no live subagent and no child besides idle helpers), no leased service. Then it hands
+	// off to `cli.ts relaunch`.
+	// Named services run under OMP's worker daemon, not this process: a running one this
+	// session leases also holds the reload.
 	let reloadTimer: ReturnType<typeof setInterval> | undefined;
-	/** Returns true when the reload started now; false when it waits for quiet. */
-	const reloadWhenQuiet = (): boolean => {
-		if (reloadTimer) return false;
-		const tryReload = (): boolean => {
-			const ctx = activeCtx;
-			if (currentState !== "idle" || ctx?.isIdle?.() === false || ctx?.hasPendingMessages?.() === true || hasChildProcesses()) return false;
+	/** What the bot still does, or null when it may restart now. */
+	const workInProgress = (): string | null => {
+		const ctx = activeCtx;
+		if (currentState !== "idle" || ctx?.isIdle?.() === false) return "a turn is running";
+		if (ctx?.hasPendingMessages?.() === true || loadInbox(inboxKey()).length > 0) return "a message is waiting";
+		if (backgroundWork(ctx)) return "a background job or subagent is running";
+		const sessionId = ctx?.sessionManager?.getSessionId?.();
+		if (sessionId) {
+			try {
+				const services = leasedServices(sessionId);
+				if (services.length > 0) return `service ${services.join(", ")} is running`;
+			} catch (err) {
+				return `could not read OMP's service list (${err instanceof Error ? err.message : String(err)})`;
+			}
+		}
+		return null;
+	};
+	/** Starts the reload now (returns null) or once quiet (returns what it waits for). */
+	const reloadWhenQuiet = (): string | null => {
+		const tryReload = (): string | null => {
+			const waiting = workInProgress();
+			if (waiting) return waiting;
 			clearInterval(reloadTimer);
 			reloadTimer = undefined;
 			spawn("bun", [CLI_PATH, "relaunch", botId, String(process.pid)], { detached: true, stdio: "ignore" }).unref();
 			goToSleep();
-			return true;
+			return null;
 		};
-		if (tryReload()) return true;
-		reloadTimer = setInterval(tryReload, 5000);
+		if (reloadTimer) return workInProgress() ?? "restarting";
+		const waiting = tryReload();
+		if (waiting === null) return null;
+		reloadTimer = setInterval(tryReload, Number(process.env.TERNBOT_RELOAD_POLL_MS) || 5000);
 		reloadTimer.unref?.();
-		return false;
+		return waiting;
 	};
 
-	// Messages with a magic keyword that arrived mid-turn; each starts its own turn once idle.
-	const heldPrompts: { content: ReturnType<typeof buildOmpUserMessageContent>; attribution: "user" | "agent" }[] = [];
-	const releaseHeld = (): void => {
-		if (heldPrompts.length === 0) return;
-		if (currentState !== "idle" || activeCtx?.isIdle?.() === false) {
-			setTimeout(releaseHeld, 250).unref?.();
-			return;
+	// Every message is written to the durable inbox first, then sent at once: a prompt when
+	// idle, a steer when busy. It counts as delivered only once its text starts a user message
+	// in the session (message_start); a restart or a dropped steer sends it again.
+	// Read at use: role and botId are known only after session_start.
+	const inboxKey = (): string => (role === "primary" ? "primary" : botId);
+	const arrivals = new Map<string, () => void>();
+	/** clientIds whose text is in the session, so a retry of the same send is not sent again. */
+	const arrivedClients = new Set<string>();
+	const STEER_CONFIRM_MS = Number(process.env.TERNBOT_STEER_CONFIRM_MS) || 3000;
+	// OMP adds keyword notices only to a prompt that starts a turn. A queued keyword message carries
+	// the note at the end of its own text. A separate hidden message would land on its own, cut into
+	// a running tool and get a reply of its own (seen live in a real omp session).
+	const send = (entry: InboxEntry, content: ReturnType<typeof buildOmpUserMessageContent>, deliverAs?: "steer" | "followUp"): void => {
+		const note = deliverAs ? keywordNotice(entry.text) : undefined;
+		let out = content;
+		if (note) {
+			const tail = `\n\n(TernBot note: ${note})`;
+			if (typeof content === "string") out = content + tail;
+			else {
+				const i = content.findIndex((p) => p.type === "text");
+				out = content.map((p, n) => (n === i && p.type === "text" ? { ...p, text: p.text + tail } : p));
+			}
 		}
-		const held = heldPrompts.shift()!;
-		pi.sendUserMessage?.(held.content, { attribution: held.attribution });
+		// The session holds what was sent, so the inbox must match that text.
+		const match = contentText(out);
+		if (match !== entry.match) rematchInbox(inboxKey(), entry.id, match);
+		pi.sendUserMessage?.(out, { ...(deliverAs ? { deliverAs } : {}), attribution: entry.attribution });
+	};
+	// The text is in the session: raise the sender's receipt from queued to seen.
+	const arrivedEntry = (e: InboxEntry, ctx: ExtensionCtx | null | undefined): void => {
+		arrivals.get(e.id)?.();
+		arrivals.delete(e.id);
+		if (!e.clientId) return;
+		arrivedClients.add(e.clientId);
+		if (arrivedClients.size > 200) arrivedClients.delete(arrivedClients.values().next().value!);
+		try {
+			const reg = loadRegistry(ctx?.cwd);
+			const sid = ((role === "bot" ? reg.bots[botId] : null) ?? reg.primary).sessionId;
+			// Raise only a receipt the sender made (CLI); a linked Hub send keeps its live bubble.
+			if (loadReceipts(sid)[e.clientId] !== undefined) markReceipts(sid, [e.clientId], "seen");
+		} catch {
+			// Receipts are status only.
+		}
+		emit({ type: "accepted", clientId: e.clientId, queued: e.queued === true });
+		// In the session means read: OMP fires before_agent_start before the prompt's message_start,
+		// so the id is marked seen here and gets this turn's done and reactions.
+		// An idle bot (start-up replay only settling an entry) has no turn to mark it in.
+		if (currentState !== "idle" && !seenIds.includes(e.clientId)) {
+			seenIds.push(e.clientId);
+			emit({ type: "working", since: turn.since, phase: phase ?? "thinking", seen: [e.clientId] });
+		}
+	};
+	const onArrival = (arrivedText: string, ctx: ExtensionCtx | null | undefined): void => {
+		const e = settleInbox(inboxKey(), arrivedText);
+		if (e) arrivedEntry(e, ctx);
+	};
+	// Sends again, in order, every inbox entry the session does not hold. Main session only:
+	// subagents share the env and would read the parent's inbox.
+	const replayInbox = (ctx: ExtensionCtx | null | undefined): void => {
+		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		const key = inboxKey();
+		const left = loadInbox(key);
+		if (left.length === 0) return;
+		// Only a user message written at or after the entry counts: older messages with the same words do not.
+		const arrived: { text: string; at: number }[] = [];
+		for (const e of ctx?.sessionManager?.getEntries?.() ?? []) {
+			const rec = e as { type?: string; timestamp?: string; message?: { role?: string; content?: unknown } };
+			if (rec.type === "message" && rec.message?.role === "user") arrived.push({ text: contentText(rec.message.content), at: Date.parse(rec.timestamp ?? "") });
+		}
+		let first = currentState === "idle";
+		let sentAny = false;
+		for (const e of left) {
+			if (arrived.some((a) => a.text === e.match && a.at >= Date.parse(e.at))) {
+				const gone = settleInbox(key, e.match);
+				if (gone) arrivedEntry(gone, ctx);
+				continue;
+			}
+			let content: ReturnType<typeof buildOmpUserMessageContent>;
+			try {
+				content = buildOmpUserMessageContent(e.from, e.text, e.attachments);
+			} catch {
+				// An attachment is gone: send the text alone rather than block every later entry.
+				content = buildOmpUserMessageContent(e.from, e.text);
+			}
+			send(e, content, first ? undefined : "followUp");
+			first = false;
+			sentAny = true;
+		}
+		if (sentAny && currentState === "idle") updateTitleAndRuntime(ctx ?? null, "working", "reading your message");
 	};
 
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {
 		if (req.type === "reload") {
-			const ran = reloadWhenQuiet();
-			return { ok: true, botId, state: currentState, deferred: !ran };
+			const waiting = reloadWhenQuiet();
+			return { ok: true, botId, state: currentState, deferred: waiting !== null, ...(waiting ? { waiting } : {}) };
 		}
 		if (req.type === "ping") {
-			return { ok: true, botId, state: currentState };
+			return { ok: true, botId, state: currentState, ...(CODE_VERSION ? { version: CODE_VERSION } : {}) };
 		}
 		if (req.type === "status") {
 			const tools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
@@ -811,10 +1024,19 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				state: currentState,
 				autoresearchActive: tools.includes("init_experiment"),
 				activeTools: tools,
+				...(CODE_VERSION ? { version: CODE_VERSION } : {}),
 			};
 		}
 		if (req.type === "prompt") {
 			try {
+				// A retry of a send the bot already has (same clientId) is never sent twice.
+				if (req.clientId) {
+					const dup = arrivedClients.has(req.clientId) || loadInbox(inboxKey()).some((e) => e.clientId === req.clientId);
+					if (dup) {
+						const delivered = arrivedClients.has(req.clientId);
+						return { ok: true, botId, state: currentState, delivered, ...(delivered ? {} : { held: true }), accepted: { clientId: req.clientId, queued: currentState === "working" } };
+					}
+				}
 				const rawText = req.text ?? "";
 				const correct = req.from === "hub" ? /^\/correct\s+([\s\S]+)$/.exec(rawText.trim()) : null;
 				if (correct) {
@@ -828,20 +1050,34 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				// An idle bot needs a plain prompt: a queued agent-attributed steer starts a turn
 				// without firing before_agent_start, so the persona, soul and hive never reach the model.
 				const queued = currentState === "working";
-				// OMP adds magic-keyword notices only to a prompt that starts a turn; a queued
-				// steer or follow-up never gets them. Hold such a message until this turn ends.
 				// The owner types Hub messages; other bots relay agent text.
 				const attribution = req.from === "hub" ? "user" : "agent";
-				if (currentState !== "idle" && hasMagicKeyword(rawText)) heldPrompts.push({ content, attribution });
-				else
-					pi.sendUserMessage?.(content, {
-						deliverAs: currentState === "idle" ? undefined : req.deliverAs ?? "steer",
-						attribution,
+				const entry: InboxEntry = {
+					id: crypto.randomUUID(),
+					from: req.from,
+					text: correct ? correctionPrompt(correct[1]!) : rawText,
+					...(req.attachments && req.attachments.length > 0 ? { attachments: req.attachments } : {}),
+					attribution,
+					...(req.clientId ? { clientId: req.clientId } : {}),
+					...(queued ? { queued } : {}),
+					match: contentText(content),
+					at: new Date().toISOString(),
+				};
+				pushInbox(inboxKey(), entry);
+				const arrived = new Promise<boolean>((resolve) => {
+					const timer = setTimeout(() => {
+						arrivals.delete(entry.id);
+						resolve(false);
+					}, STEER_CONFIRM_MS);
+					arrivals.set(entry.id, () => {
+						clearTimeout(timer);
+						resolve(true);
 					});
+				});
+				send(entry, content, currentState === "idle" ? undefined : req.deliverAs === "followUp" ? "followUp" : "steer");
 				const clientId = req.clientId;
 				if (clientId) {
-					emit({ type: "accepted", clientId, queued });
-					if (!turn.unseen.includes(clientId)) turn.unseen.push(clientId);
+					// "accepted" (Delivered in the Hub) follows only once the text is in the session.
 					emit({ type: "working", since: queued ? turn.since : Date.now(), phase: "queued" });
 					// The bot saves the sent message itself, so the Hub never writes the thread file.
 					const reg = loadRegistry(activeCtx?.cwd);
@@ -859,11 +1095,13 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				}
 				// Working from the moment the message is accepted, not when the model starts.
 				if (currentState !== "blocked") updateTitleAndRuntime(activeCtx, "working", "reading your message");
+				const delivered = await arrived;
 				return {
 					ok: true,
 					botId,
 					state: currentState,
-					delivered: true,
+					delivered,
+					...(delivered ? {} : { held: true }),
 					...(clientId ? { accepted: { clientId, queued } } : {}),
 				};
 			} catch (err) {
@@ -902,8 +1140,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			}
 		}
 		if (req.type === "sleep") {
-			// Sleeping exits the process; a held keyword message would be lost.
-			if (heldPrompts.length > 0) return { ok: false, error: "held messages pending" };
+			// Sleeping exits the process; a message not yet in the session waits for it.
+			if (loadInbox(inboxKey()).length > 0) return { ok: false, error: "held messages pending" };
 			try {
 				activeCtx?.abort?.();
 				goToSleep();
@@ -916,6 +1154,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
+		if (ctx?.agent?.kind === "sub" && !countedSubagent) {
+			countedSubagent = true;
+			subagentCounter.live++;
+			return;
+		}
 		activeCtx = ctx;
 		isMainSession = ctx?.agent?.kind === "main" || ctx?.agent === undefined;
 		if (isMainSession && !socketHandle) {
@@ -942,6 +1185,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		const myId = role === "primary" ? "primary" : botId;
 		socketHandle = startBotSocketServer(myId, handleIpc, onSubscribe);
 		updateTitleAndRuntime(ctx, "idle");
+		// Not now: a wake --prompt starts its turn right after start-up and would collide with a
+		// replayed prompt. Wait until start-up is over; a busy session replays at agent_end.
+		setTimeout(() => {
+			if (currentState === "idle" && ctx?.isIdle?.() !== false && ctx?.hasPendingMessages?.() !== true) replayInbox(ctx);
+		}, Number(process.env.TERNBOT_REPLAY_DELAY_MS) || 3000).unref?.();
 
 		if (role === "bot") {
 			const bot = reg.bots[botId];
@@ -1053,6 +1301,10 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("message_start", (event, ctx) => {
 		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		if (event?.message?.role === "user") {
+			onArrival(contentText(event.message.content), ctx);
+			return;
+		}
 		if (event?.message?.role !== "assistant") return;
 		flushDelta();
 		turn.msgId = crypto.randomUUID().slice(0, 8);
@@ -1145,7 +1397,17 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	pi.on("agent_end", async (_event, ctx) => {
 		updateTitleAndRuntime(ctx, "idle");
-		setTimeout(releaseHeld, 0);
+		// A steer the harness dropped (abort, error) is still in the inbox with nothing queued: send it
+		// again, but only once the session is idle, or the "prompt" would go in as a steer without the persona.
+		const replayWhenIdle = (tries: number): void => {
+			if (currentState !== "idle" || ctx?.hasPendingMessages?.() === true) return;
+			if (ctx?.isIdle?.() === false) {
+				if (tries < 40) setTimeout(() => replayWhenIdle(tries + 1), 250).unref?.();
+				return;
+			}
+			replayInbox(ctx);
+		};
+		setTimeout(() => replayWhenIdle(0), 0);
 		raiseReceipts(ctx, "done");
 		for (const clientId of seenIds) {
 			emit({ type: "reaction", clientId, emoji: "👀", on: false, by: "harness" });
@@ -1287,6 +1549,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		if (countedSubagent) {
+			countedSubagent = false;
+			subagentCounter.live = Math.max(0, subagentCounter.live - 1);
+			return;
+		}
 		if (!role || !isMainSession) return;
 		announceSleep();
 		socketHandle?.close();

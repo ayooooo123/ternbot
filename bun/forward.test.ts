@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkForward, forwardHop, forwardText, peerRoster, resolveTarget, ROSTER_CAP } from "./forward.ts";
@@ -81,6 +82,56 @@ test("cli forward refuses loops and unknown targets before any delivery", () => 
 	expect(cli("forward", "media", "--from", "speech", "[Forwarded from @primary (hop=1)]", "x").out.error).toBe("already_forwarded");
 	expect(cli("forward", "ghost", "--from", "speech", "x").out.error).toBe("unknown_target");
 	expect(cli("forward", "media", "x").out.error).toBe("forward needs --from <botId>");
+});
+
+test("cli forward and send to a bot that holds the message say delivered:false held:true, receipt queued", async () => {
+	writeFileSync(join(dir, "bots.json"), JSON.stringify(reg));
+	mkdirSync(join(dir, "sock"), { recursive: true });
+	mkdirSync(join(dir, "runtime"), { recursive: true });
+	const socketPath = join(dir, "sock", "media.sock");
+	// A live bot whose session has not taken the text yet: it answers held.
+	const server = createServer((c) => {
+		let buf = "";
+		c.on("data", (d) => {
+			buf += d.toString();
+			const nl = buf.indexOf("\n");
+			if (nl < 0) return;
+			const req = JSON.parse(buf.slice(0, nl));
+			const res = req.type === "prompt" ? { ok: true, botId: "media", state: "working", delivered: false, held: true } : { ok: true, botId: "media", state: "working" };
+			c.end(`${JSON.stringify(res)}\n`);
+		});
+	});
+	await new Promise<void>((r) => server.listen(socketPath, r));
+	writeFileSync(
+		join(dir, "runtime", "media.json"),
+		JSON.stringify({ botId: "media", role: "bot", pid: process.pid, sessionId: "s-media", cwd: dir, socketPath, state: "working", updatedAt: new Date().toISOString() }),
+	);
+	const cliAsync = async (...args: string[]) => {
+		const p = Bun.spawn(["bun", join(import.meta.dir, "cli.ts"), ...args], {
+			env: { ...process.env, HOME: dir, TERNBOT_DIR: dir, TERNBOT_BOT_ID: "" }, cwd: dir, stdout: "pipe", stderr: "ignore",
+		});
+		const out = await new Response(p.stdout).text();
+		await p.exited;
+		return JSON.parse(out.trim().split("\n").at(-1) || "{}");
+	};
+	try {
+		expect(await cliAsync("forward", "media", "--from", "speech", "orchestrate: x")).toMatchObject({ ok: true, delivered: false, held: true });
+		expect(await cliAsync("send", "media", "--client-id", "cid-held-1", "--", "plain")).toMatchObject({ ok: true, delivered: false, held: true });
+		expect(JSON.parse(readFileSync(join(dir, "receipts-s-media.json"), "utf8"))["cid-held-1"]).toBe("queued");
+	} finally {
+		server.close();
+		rmSync(join(dir, "runtime", "media.json"), { force: true });
+	}
+});
+
+test("a run start or end never raises a queued receipt; only its arrival does", () => {
+	const code = `const r = await import(${JSON.stringify(join(import.meta.dir, "registry.ts"))});
+r.markReceipts("rq", ["held-001", "sent-001"], "sent"); r.markReceipts("rq", ["held-001"], "queued");
+r.markReceipts("rq", null, "seen"); r.markReceipts("rq", ["late-001"], "sent"); r.markReceipts("rq", null, "done"); const a = r.loadReceipts("rq");
+r.markReceipts("rq", ["held-001"], "seen"); console.log(JSON.stringify([a, r.loadReceipts("rq")["held-001"]]));`;
+	const res = Bun.spawnSync(["bun", "-e", code], { env: { ...process.env, HOME: dir, TERNBOT_DIR: dir }, cwd: dir });
+	// late-001 was sent after the run started and is not answered yet: an aborted run's end leaves it open.
+	expect(JSON.parse(res.stdout.toString())).toEqual([{ "held-001": "queued", "sent-001": "done", "late-001": "sent" }, "seen"]);
 });
 
 test("cli send primary never reports an unknown bot", () => {

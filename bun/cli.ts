@@ -16,8 +16,10 @@ import { sendBotIpc } from "./ipc.ts";
 import {
 	appendFeedItem,
 	createOrUpdateBot,
+	installedVersion,
 	isClientId,
 	LAUNCHER_PATH,
+	listLiveRuntimes,
 	markReceipts,
 	loadRegistry,
 	normalizeBotId,
@@ -154,45 +156,61 @@ if (cmd === "reconnect") {
 	process.exit(res.ok ? 0 : 1);
 }
 
-// After an install, restart every quiet bot so it loads the new extension: idle bots
-// with IPC sleep and wake, quiet tabs without IPC reconnect. Busy bots and the caller stay.
+// `reload [botId]`: after an install, restart quiet bots so they load the new extension.
+// With a bot id (or `primary`) only that bot; without, primary and every bot. A live bot gets
+// the `reload` IPC and restarts itself once it does no real work (its own gate decides);
+// quiet tabs without IPC reconnect. The caller stays.
 if (cmd === "reload") {
 	const reg = loadRegistry();
 	const self = process.env.TERNBOT_BOT_ID || "";
+	const token = (args[0] || "").trim().replace(/^@/, "");
+	const only = !token ? null : token.toLowerCase() === "primary" ? "primary" : (resolveBotByToken(token, reg)?.id ?? "");
+	if (only === "") {
+		printJson({ ok: false, error: `Unknown bot: ${args[0]}. Usage: reload [botId|primary]` });
+		process.exit(1);
+	}
 	const reloaded: string[] = [];
 	const skipped: string[] = [];
 	const deferred: string[] = [];
 	// Primary is never slept by the CLI: it restarts itself on its own session once quiet,
 	// so this is safe even when primary runs the reload (it waits for this command to end).
-	if (await liveRuntime("primary")) {
+	if ((only === null || only === "primary") && (await liveRuntime("primary"))) {
 		const res = await sendBotIpc("primary", { type: "reload", from: "hub" }, 4000);
 		(res.ok ? deferred : skipped).push(res.ok ? "primary" : `primary(${res.error})`);
 	}
 	for (const bot of Object.values(reg.bots)) {
+		if (only !== null && bot.id !== only) continue;
 		if (bot.id === self) {
 			skipped.push(`${bot.id}(self)`);
 			continue;
 		}
 		const rec = await liveRuntime(bot.id);
 		if (rec) {
-			if (rec.state !== "idle") {
-				// The bot restarts itself after this turn; no work is cut off.
-				const res = await sendBotIpc(bot.id, { type: "reload", from: "hub" }, 4000);
-				(res.ok ? deferred : skipped).push(res.ok ? bot.id : `${bot.id}(${rec.state})`);
-				continue;
-			}
-			await sendBotIpc(bot.id, { type: "sleep", from: "hub" }, 4000);
-			const closed = await waitFor(async () => !(await liveRuntime(bot.id)) && !savedChat(inspectTern().panes, bot.id, bot.sessionId), 10_000);
-			if (!closed) {
-				skipped.push(`${bot.id}(did not sleep)`);
-				continue;
-			}
+			// Never slept from here: only the bot sees its jobs and subagents, so it decides.
+			const res = await sendBotIpc(bot.id, { type: "reload", from: "hub" }, 4000);
+			if (!res.ok) skipped.push(`${bot.id}(${res.error})`);
+			else (res.deferred ? deferred : reloaded).push(bot.id);
+			continue;
 		}
-		const res = await reconnectBot(bot.id, bot.sessionId, rec !== null);
+		const res = await reconnectBot(bot.id, bot.sessionId, false);
 		if (res.ok && res.reconnected) reloaded.push(bot.id);
 		else if (!res.ok) skipped.push(`${bot.id}(${res.waiting ? "busy" : res.error})`);
 	}
 	printJson({ ok: true, reloaded, deferred, skipped });
+	process.exit(0);
+}
+
+// `versions`: the code version each live bot loaded next to the installed VERSION.
+// A bot whose version differs still runs old code; `reload <botId>` restarts it.
+if (cmd === "versions") {
+	const installed = installedVersion();
+	const bots: Record<string, { version: string | null; current: boolean }> = {};
+	for (const [id, rt] of Object.entries(listLiveRuntimes())) {
+		const version = rt.version ?? null;
+		// Same installed bytes count as current even under a newer commit.
+		bots[id] = { version, current: installed !== null && version?.split("-").at(-1) === installed.split("-").at(-1) };
+	}
+	printJson({ ok: true, installed, bots });
 	process.exit(0);
 }
 
@@ -773,6 +791,7 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 					type: "prompt",
 					from: sender,
 					text,
+					...(clientId ? { clientId } : {}),
 					...(attachments.length > 0 ? { attachments } : {}),
 					deliverAs: "steer",
 				},
@@ -808,7 +827,8 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 		}
 	}
 
-	if (clientId) markReceipts(receiptSession, [clientId], "delivered");
+	// A held message is queued in the bot's inbox; the bot raises it to seen when it arrives.
+	if (clientId) markReceipts(receiptSession, [clientId], result?.held === true ? "queued" : "delivered");
 	appendFeedItem(receiptSession, {
 		...(clientId ? { id: clientId } : {}),
 		botId: targetId,

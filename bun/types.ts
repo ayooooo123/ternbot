@@ -66,6 +66,8 @@ export interface TernBotRuntimeRecord {
 	recordsReplies?: boolean;
 	/** The registered session whose Hub thread the harness writes replies to: the bot's own, or the one its live session continues after compaction. */
 	threadSessionId?: string;
+	/** Code version the running extension loaded (install.sh's VERSION). */
+	version?: string;
 	updatedAt: string;
 }
 
@@ -97,7 +99,7 @@ export type TernBotIpcRequest =
 	| { type: "reload"; from: string };
 
 /** Harness-set delivery receipt for a message the user sent. The model never sets it. */
-export type TernBotReceipt = "sent" | "delivered" | "seen" | "done";
+export type TernBotReceipt = "sent" | "queued" | "delivered" | "seen" | "done";
 
 export interface TernBotFeedItem {
 	id: string;
@@ -143,10 +145,16 @@ export interface TernBotIpcResponse {
 	botId?: string;
 	state?: TernBotRunState;
 	delivered?: boolean;
+	/** `prompt` only: the message is in the bot's durable inbox, not yet in its session. */
+	held?: boolean;
 	/** `reload` only: the bot restarts after its current turn instead of now. */
 	deferred?: boolean;
+	/** `reload` only, when deferred: what the bot waits for. */
+	waiting?: string;
 	autoresearchActive?: boolean;
 	activeTools?: string[];
+	/** `ping`/`status`: code version the bot loaded. */
+	version?: string;
 	accepted?: { clientId: string; queued: boolean };
 }
 
