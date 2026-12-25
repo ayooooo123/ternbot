@@ -7,9 +7,10 @@ import { Session } from "@stencil-hq/tern";
 
 // The Hub reads and writes only a scratch state folder here; registry.ts reads TERNBOT_DIR
 // as it loads, so hub.ts is imported only after it is set.
-const stateDir = mkdtempSync(join(tmpdir(), "hub-sdk-test-"));
-process.env.TERNBOT_DIR = stateDir;
+process.env.TERNBOT_DIR = mkdtempSync(join(tmpdir(), "hub-sdk-test-"));
 const { TernBotHubApp } = await import("./hub.ts");
+// The folder the Hub actually writes: registry.ts may have loaded first in a full run.
+const { TERNBOT_DIR: stateDir } = await import("./registry.ts");
 
 type WireNode = { id: string; k: string; p?: Record<string, unknown>; c?: WireNode[] };
 type Op = [string, ...unknown[]];
