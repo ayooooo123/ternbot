@@ -457,6 +457,8 @@ export function markReceipts(sessionId: string, ids: string[] | null, to: TernBo
 		if (cur === undefined && ids === null) continue;
 		// A queued message is still only in the bot's inbox: only its arrival raises it.
 		if (cur === "queued" && ids === null) continue;
+		// A run's end closes only what that run saw: a send the bot has not answered yet stays open.
+		if (ids === null && to === "done" && cur !== "seen") continue;
 		delete all[id];
 		all[id] = to;
 		changed = true;

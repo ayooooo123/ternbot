@@ -2533,7 +2533,9 @@ class TernBotHubApp {
 		for (const item of shown) if (item.side === "end" && item.receipt) views.set(item.id, item.receipt);
 		for (const out of this.outbox) {
 			if (out.botId !== this.s.selected) continue;
-			if ((out.phase === "delivered" || out.phase === "queued") && shown.some((f) => f.id === out.clientId)) continue;
+			// The bot writes the feed row before it confirms, so any send already in the feed shows once.
+			// A failed send stays: its bubble carries Retry.
+			if (out.phase !== "failed" && shown.some((f) => f.id === out.clientId)) continue;
 			shown.push({
 				id: out.clientId,
 				botId: out.botId,

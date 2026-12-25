@@ -144,7 +144,7 @@ test("a held message with the same words as an older session message is still re
 	expect(users(out.sent).map((s: { text: string }) => s.text.slice(0, 22))).toEqual(["[from @hub] orchestrat", expect.stringContaining("ultrathink"), "[from @hub] plain note"]);
 });
 
-test("a held message is queued, never delivered, until the session takes it; then its receipt is delivered", () => {
+test("a held message is queued, never delivered, until the session takes it; then its receipt is seen", () => {
 	const receipts = join(home, "ternbot", `receipts-${SID}.json`);
 	writeFileSync(receipts, JSON.stringify({ c1: "sent", c2: "sent", c3: "sent" }));
 	const out = run("late", "", { CLIENT: "1", RECEIPTS: receipts });

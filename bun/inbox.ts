@@ -15,7 +15,7 @@ export interface InboxEntry {
 	text: string;
 	attachments?: TernBotAttachment[];
 	attribution: "user" | "agent";
-	/** Hub or CLI receipt id: raised to delivered when the text arrives. */
+	/** Hub or CLI receipt id: raised to seen when the text arrives. */
 	clientId?: string;
 	/** The bot was busy at send time, so this went in as a steer. */
 	queued?: boolean;

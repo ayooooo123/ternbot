@@ -812,7 +812,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		if (match !== entry.match) rematchInbox(inboxKey(), entry.id, match);
 		pi.sendUserMessage?.(out, { ...(deliverAs ? { deliverAs } : {}), attribution: entry.attribution });
 	};
-	// The text is in the session: raise the sender's receipt from queued to delivered.
+	// The text is in the session: raise the sender's receipt from queued to seen.
 	const arrivedEntry = (e: InboxEntry, ctx: ExtensionCtx | null | undefined): void => {
 		arrivals.get(e.id)?.();
 		arrivals.delete(e.id);
@@ -830,7 +830,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		emit({ type: "accepted", clientId: e.clientId, queued: e.queued === true });
 		// In the session means read: OMP fires before_agent_start before the prompt's message_start,
 		// so the id is marked seen here and gets this turn's done and reactions.
-		if (!seenIds.includes(e.clientId)) {
+		// An idle bot (start-up replay only settling an entry) has no turn to mark it in.
+		if (currentState !== "idle" && !seenIds.includes(e.clientId)) {
 			seenIds.push(e.clientId);
 			emit({ type: "working", since: turn.since, phase: phase ?? "thinking", seen: [e.clientId] });
 		}
