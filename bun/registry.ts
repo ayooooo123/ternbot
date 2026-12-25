@@ -427,7 +427,7 @@ export function loadThread(sessionId: string, side: TernBotFeedItem["side"]): Te
 // Receipts: the CLI writes "sent" before delivery and "delivered" on the
 // socket ack; the bot's extension moves them to "seen" when a run starts and
 // "done" when it ends. Ranks only rise, so the two writers cannot undo each other.
-const RECEIPT_RANK: Record<TernBotReceipt, number> = { sent: 0, delivered: 1, seen: 2, done: 3 };
+const RECEIPT_RANK: Record<TernBotReceipt, number> = { sent: 0, queued: 1, delivered: 2, seen: 3, done: 4 };
 
 export function isClientId(id: unknown): id is string {
 	return typeof id === "string" && /^[a-zA-Z0-9-]{6,40}$/.test(id);
@@ -455,6 +455,8 @@ export function markReceipts(sessionId: string, ids: string[] | null, to: TernBo
 		const cur = all[id];
 		if (cur !== undefined && RECEIPT_RANK[cur] >= RECEIPT_RANK[to]) continue;
 		if (cur === undefined && ids === null) continue;
+		// A queued message is still only in the bot's inbox: only its arrival raises it.
+		if (cur === "queued" && ids === null) continue;
 		delete all[id];
 		all[id] = to;
 		changed = true;

@@ -43,6 +43,7 @@ import {
 	emptyHubLive,
 	type HubLive,
 	markDelivered,
+	markQueued,
 	markFailed,
 	queueSend,
 	removeSend,
@@ -253,7 +254,7 @@ interface Outgoing {
 	text: string;
 	attachments: TernBotAttachment[];
 	createdAt: string;
-	phase: "sending" | "delivered" | "failed";
+	phase: "sending" | "queued" | "delivered" | "failed";
 	error?: string;
 	/** Delivery attempts made while the bot was busy reconnecting. */
 	tries?: number;
@@ -272,6 +273,8 @@ function receiptProps(view: ReceiptView, clientId: string): Record<string, unkno
 				reactions: [{ text: "⚠️", count: 0 }],
 				actions: [{ act: `retry:${clientId}`, icon: "refresh", title: "Retry" }],
 			};
+		case "queued":
+			return { pending: true, status: "Queued", reactions: [{ text: "🕓", count: 0 }] };
 		case "sent":
 		case "delivered":
 			return { status: "Delivered", reactions: [{ text: "👀", count: 0 }] };
@@ -1001,7 +1004,7 @@ class TernBotHubApp {
 				const prev = this.hub.bots[id];
 				this.hub = applyBotEvent(this.hub, id, ev);
 				const accepted = ev.type === "accepted" ? this.outbox.find((o) => o.clientId === ev.clientId) : undefined;
-				if (accepted && accepted.phase === "sending") accepted.phase = "delivered";
+				if (accepted && (accepted.phase === "sending" || accepted.phase === "queued")) accepted.phase = "delivered";
 				// State changes and finished replies change the thread file and roster.
 				if (ev.type === "reply_done" || (ev.type === "state" && ev.state !== prev?.state)) this.scheduleSnapshot();
 				this.scheduleRender();
@@ -1265,7 +1268,8 @@ class TernBotHubApp {
 		this.s.live = p.live && typeof p.live === "object" ? (p.live as HubState["live"]) : null;
 		this.s.feedFor = requestedFor;
 		this.outbox = this.outbox.filter(
-			(o) => o.phase !== "delivered" || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
+			// A queued send already has its feed row (the bot writes it on receipt); the receipt is its status.
+			(o) => (o.phase !== "delivered" && o.phase !== "queued") || o.botId !== requestedFor || !this.s.feed.some((f) => f.id === o.clientId),
 		);
 		// Linked sends get no CLI-written receipt; the live item stays the status until one lands.
 		for (const item of this.hub.bots[requestedFor]?.outbox ?? []) {
@@ -1481,6 +1485,7 @@ class TernBotHubApp {
 		let ok = false;
 		let error: string | undefined;
 		let waiting = false;
+		let held = false;
 		let viaCli = !this.linked(out.botId);
 		if (!viaCli) {
 			const res = await sendBotIpc(
@@ -1490,6 +1495,7 @@ class TernBotHubApp {
 			);
 			ok = res.ok;
 			error = res.error;
+			held = res.held === true;
 			// The socket went away (install, restart): the CLI reconnects the bot and delivers.
 			viaCli = !ok && /^Socket not found/.test(error ?? "");
 		}
@@ -1501,6 +1507,7 @@ class TernBotHubApp {
 			ok = res.ok && !!res.parsed;
 			error = res.error;
 			waiting = res.parsed?.waiting === true;
+			held = res.parsed?.held === true;
 		}
 		if (this.unmounted) return;
 		// Busy bot without a socket: keep the bubble sending and try again; give up after ~10 min.
@@ -1521,9 +1528,10 @@ class TernBotHubApp {
 			this.render();
 			return;
 		}
-		out.phase = "delivered";
+		// Held in the bot's inbox: Queued until its `accepted` event says the text is in the session.
+		if (out.phase !== "delivered") out.phase = held ? "queued" : "delivered";
 		if (out.botId === this.s.selected) this.s.lastError = null;
-		this.hub = markDelivered(this.hub, out.botId, out.clientId);
+		this.hub = held ? markQueued(this.hub, out.botId, out.clientId) : markDelivered(this.hub, out.botId, out.clientId);
 		this.render();
 		this.ensureLink(out.botId);
 		await this.refreshSnapshot(true);
@@ -2525,7 +2533,7 @@ class TernBotHubApp {
 		for (const item of shown) if (item.side === "end" && item.receipt) views.set(item.id, item.receipt);
 		for (const out of this.outbox) {
 			if (out.botId !== this.s.selected) continue;
-			if (out.phase === "delivered" && shown.some((f) => f.id === out.clientId)) continue;
+			if ((out.phase === "delivered" || out.phase === "queued") && shown.some((f) => f.id === out.clientId)) continue;
 			shown.push({
 				id: out.clientId,
 				botId: out.botId,
