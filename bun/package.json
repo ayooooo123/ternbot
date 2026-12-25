@@ -2,6 +2,9 @@
 	"name": "ternbot",
 	"private": true,
 	"type": "module",
+	"scripts": {
+		"test": "TERNBOT_DIR=\"$(mktemp -d)\" bun test"
+	},
 	"dependencies": {
 		"@stencil-hq/tern": "1.0.3"
 	}
