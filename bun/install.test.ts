@@ -11,6 +11,15 @@ test("install.sh copies every runtime .ts file, so a live install never misses a
 	expect(missing).toEqual([]);
 });
 
+test("install.sh fetches the same SDK tarball that bun.lock pins", () => {
+	const script = readFileSync(join(import.meta.dir, "install.sh"), "utf8");
+	const lock = readFileSync(join(import.meta.dir, "bun.lock"), "utf8");
+	const sha = /sdk_sha512="([^"]+)"/.exec(script)?.[1];
+	const version = /sdk_version=(\S+)/.exec(script)?.[1];
+	expect(sha).toBeDefined();
+	expect(lock).toContain(`"@stencil-hq/tern@${version}", "", {}, "sha512-${sha}"`);
+});
+
 test("rollback reaches the pre-SDK install even after two installs", () => {
 	const root = mkdtempSync(join(tmpdir(), "install-test-"));
 	const dest = join(root, "live");

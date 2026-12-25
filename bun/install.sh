@@ -40,6 +40,8 @@ if [[ "${1:-}" == "--rollback" ]]; then
 fi
 
 mkdir -p "$dest"
+# A save an earlier run left half-built.
+rm -rf "$dest"/.rollback.part.*
 
 # 1. Fetch and verify the SDK first: nothing in $dest changes unless it checks out.
 if [[ "$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$sdk_dir/package.json" 2>/dev/null | head -1)" != "$sdk_version" ]]; then

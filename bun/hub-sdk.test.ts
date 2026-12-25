@@ -65,6 +65,11 @@ async function hub() {
 			input.emit("data", `\x1b_tsp;e;${JSON.stringify({ sf: a.screen.surface.id, ...ev })}\x1b\\`);
 			await settle();
 		},
+		/** Several Tern events in one read. */
+		async evs(...evs: Record<string, unknown>[]) {
+			input.emit("data", evs.map((ev) => `\x1b_tsp;e;${JSON.stringify({ sf: a.screen.surface.id, ...ev })}\x1b\\`).join(""));
+			await settle();
+		},
 		/** Raw tty bytes, as typed. */
 		async type(...chunks: (string | Uint8Array)[]) {
 			for (const c of chunks) input.emit("data", c);
@@ -156,6 +161,16 @@ test("a rejected frame triggers one rebuild; a rejected rebuild stops and report
 	// A second report of the same failed redraw still does not loop.
 	await h.ev({ ev: "error", msg: "malformed f body: again" });
 	expect(h.a.screen.surface.id).toBe(rebuilt);
+});
+
+test("a rejected redraw and its ack in one read still stop and report", async () => {
+	const h = await hub();
+	await h.ev({ ev: "error", s: 1, msg: "malformed f body: x" });
+	const rebuilt = h.a.screen.surface.id;
+	const last = h.frames().findLast((f) => f.sf === rebuilt)!.s;
+	await h.evs({ ev: "error", msg: "malformed f body: again" }, { ev: "ack", s: last });
+	expect(h.a.screen.surface.id).toBe(rebuilt);
+	expect(h.a.syncLost).toBe(true);
 });
 
 test("typed emoji reach the draft whole, even split over two reads", async () => {

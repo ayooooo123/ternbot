@@ -287,7 +287,6 @@ export class HubScreen {
 	}
 
 	render(view: ViewInput, focus: string | null): void {
-		this.view = view;
 		this.wanted = focus;
 		try {
 			this.surface.render(view);
@@ -297,6 +296,8 @@ export class HubScreen {
 			logLine({ view: err.message });
 			return;
 		}
+		// Only a view Tern got: a rebuild redraws it and never meets a bad one.
+		this.view = view;
 		// A null focus ends typing (a touch keyboard goes down), so only real targets go out.
 		if (focus && focus !== this.focusSent) {
 			this.focusSent = focus;
