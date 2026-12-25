@@ -50,10 +50,11 @@ async function hub() {
 			drafts: Record<string, { text: string }>;
 		};
 		outbox: Record<string, unknown>[];
+		syncLost: boolean;
 		screen: { surface: { id: string }; rebuild(): void };
 		render(): void;
 	};
-	const frames = (): { sf: string; ops: Op[] }[] =>
+	const frames = (): { sf: string; s: number; ops: Op[] }[] =>
 		[...out.matchAll(/\x1b_tsp;f;(.*?)\x1b\\/gs)].map((m) => JSON.parse(m[1]!));
 	// Events pass the SDK's promise chain, then the Hub's read loop: one macrotask turn.
 	const settle = () => new Promise((r) => setImmediate(r));
@@ -64,6 +65,12 @@ async function hub() {
 			input.emit("data", `\x1b_tsp;e;${JSON.stringify({ sf: a.screen.surface.id, ...ev })}\x1b\\`);
 			await settle();
 		},
+		/** Raw tty bytes, as typed. */
+		async type(...chunks: (string | Uint8Array)[]) {
+			for (const c of chunks) input.emit("data", c);
+			await new Promise((r) => setTimeout(r, 60));
+		},
+		out: () => out,
 		/** Every node Tern holds now: the full tree, sent again by a redraw. */
 		tree(): Map<string, WireNode> {
 			a.screen.rebuild();
@@ -121,7 +128,8 @@ test("typed text survives a background redraw and a rebuild after a rejected fra
 	await h.ev({ ev: "edit", id: editor.id, from: 0, to: 0, text: "half a thought" });
 	h.a.render();
 	const before = h.a.screen.surface.id;
-	await h.ev({ ev: "error", s: 1, op: 0, msg: "unknown id x" });
+	const last = h.frames().findLast((f) => f.sf === before)!.s;
+	await h.ev({ ev: "error", s: last, msg: "malformed f body: unexpected end of hex escape" });
 	// The rejected frame itself reopens the surface and resends the draft; `tree()` rebuilds too.
 	expect(h.a.screen.surface.id).not.toBe(before);
 	const resent = JSON.stringify(h.frames().filter((f) => f.sf === h.a.screen.surface.id));
@@ -130,6 +138,41 @@ test("typed text survives a background redraw and a rebuild after a rejected fra
 	expect(after.id).toBe(editor.id);
 	expect(after.p?.text).toBe("half a thought");
 	expect(h.a.s.drafts[h.a.s.selected].text).toBe("half a thought");
+});
+
+test("a rejected frame triggers one rebuild; a rejected rebuild stops and reports", async () => {
+	const h = await hub();
+	const first = h.a.screen.surface.id;
+	await h.ev({ ev: "error", s: 1, msg: "malformed f body: x" });
+	const rebuilt = h.a.screen.surface.id;
+	expect(rebuilt).not.toBe(first);
+	// The redraw's own frame (the one that adds `main`), not the focus frame after it.
+	const redraw = h.frames().find((f) => f.sf === rebuilt && f.ops.some((op) => op[0] === "add"))!;
+	expect(typeof redraw.s).toBe("number");
+	h.a.render(); // a background redraw in between must not forget the rebuild
+	await h.ev({ ev: "error", s: redraw.s, msg: "malformed f body: again" });
+	expect(h.a.screen.surface.id).toBe(rebuilt);
+	expect(h.a.syncLost).toBe(true);
+	// A second report of the same failed redraw still does not loop.
+	await h.ev({ ev: "error", msg: "malformed f body: again" });
+	expect(h.a.screen.surface.id).toBe(rebuilt);
+});
+
+test("typed emoji reach the draft whole, even split over two reads", async () => {
+	const h = await hub();
+	const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}";
+	// A tty hands over bytes; a read can end inside a character's UTF-8 sequence.
+	const bytes = Buffer.from(`a\u{1F440}b${family}`);
+	await h.type(bytes.subarray(0, 3), bytes.subarray(3, 9), bytes.subarray(9));
+	expect(h.a.s.drafts[h.a.s.selected].text).toBe(`a\u{1F440}b${family}`);
+});
+
+test("a frame never carries a lone surrogate", async () => {
+	const h = await hub();
+	h.a.s.drafts[h.a.s.selected].text = "\uD83D draft";
+	h.a.render();
+	expect(h.out()).not.toContain("\\ud83d");
+	expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(h.out())).toBe(false);
 });
 
 test("queued and delivered sends show once each, with their status", async () => {

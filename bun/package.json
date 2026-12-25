@@ -1,0 +1,8 @@
+{
+	"name": "ternbot",
+	"private": true,
+	"type": "module",
+	"dependencies": {
+		"@stencil-hq/tern": "1.0.3"
+	}
+}

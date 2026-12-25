@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { Session, Surface, ViewInput } from "@stencil-hq/tern";
+import { type Session, type Surface, ViewError, type ViewInput } from "@stencil-hq/tern";
 
 // ── OSC 7577: Tern relaunches the Hub after a daemon restart ─────────────
 
@@ -104,7 +104,7 @@ const TEXT_MIMES = ["text/uri-list", "text/plain", "text/plain;charset=utf-8"] a
 
 const b64 = (input: string | Uint8Array): string => Buffer.from(input).toString("base64");
 
-export function formatOsc5522Read(id: string, password: string, mimes: string[], appName = "TernBot Hub"): string {
+function formatOsc5522Read(id: string, password: string, mimes: string[], appName = "TernBot Hub"): string {
 	return `\x1b]5522;type=read:id=${id}:pw=${b64(password)}:name=${b64(appName)};${b64(mimes.join(" "))}\x1b\\`;
 }
 
@@ -117,7 +117,7 @@ interface Osc5522Meta {
 }
 
 /** Parses a packet as the SDK hands it over: the bytes after `5522;`. */
-export function parseOsc5522Packet(raw: string): { meta: Osc5522Meta; payload: string } | null {
+function parseOsc5522Packet(raw: string): { meta: Osc5522Meta; payload: string } | null {
 	const semi = raw.indexOf(";");
 	const metaStr = semi === -1 ? raw : raw.slice(0, semi);
 	const payload = semi === -1 ? "" : raw.slice(semi + 1);
@@ -133,7 +133,7 @@ export function parseOsc5522Packet(raw: string): { meta: Osc5522Meta; payload: s
 	return meta.type ? { meta, payload } : null;
 }
 
-export function selectPasteReadMimes(offered: string[]): string[] {
+function selectPasteReadMimes(offered: string[]): string[] {
 	const offeredSet = new Set(offered.map((m) => m.trim()).filter(Boolean));
 	const wanted: string[] = TEXT_MIMES.filter((m) => offeredSet.has(m));
 	const image = PREFERRED_IMAGE_MIMES.find((m) => offeredSet.has(m));
@@ -212,10 +212,14 @@ export function paneRows(): number {
 }
 
 function logTspError(ev: Record<string, unknown>): void {
+	logLine({ s: ev.s, op: ev.op, sheet: ev.sheet, msg: ev.msg });
+}
+
+function logLine(fields: Record<string, unknown>): void {
 	try {
 		const dir = join(process.env.TERNBOT_DIR || join(homedir(), ".omp", "agent", "ternbot"), "runtime");
 		if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-		const line = JSON.stringify({ ts: new Date().toISOString(), s: ev.s, op: ev.op, sheet: ev.sheet, msg: ev.msg });
+		const line = JSON.stringify({ ts: new Date().toISOString(), ...fields });
 		appendFileSync(join(dir, "hub-tsp.log"), `${line}\n`, { mode: 0o600 });
 	} catch {
 		// Diagnostics only.
@@ -244,8 +248,13 @@ export class HubScreen {
 	private focusSent: string | null | undefined = undefined;
 	private wanted: string | null = null;
 	private title = "";
-	/** Frame number of the redraw in flight; its own rejection stops the loop. */
+	/**
+	 * The last frame of the latest rebuild's redraw (0: no rebuild on this surface). A
+	 * rejection of that frame or an earlier one is the redraw itself failing: report it
+	 * instead of rebuilding again, until a new rebuild (Reload) starts over.
+	 */
 	private redrawSeq = 0;
+	/** Blob ids sent, oldest first; capped like the Hub's own blob cache. */
 	private readonly sentBlobs = new Set<string>();
 	readonly write: (s: string) => void;
 
@@ -280,8 +289,14 @@ export class HubScreen {
 	render(view: ViewInput, focus: string | null): void {
 		this.view = view;
 		this.wanted = focus;
-		this.redrawSeq = 0;
-		this.surface.render(view);
+		try {
+			this.surface.render(view);
+		} catch (err) {
+			// Two siblings with one id: keep the last good screen rather than crash the Hub.
+			if (!(err instanceof ViewError)) throw err;
+			logLine({ view: err.message });
+			return;
+		}
 		// A null focus ends typing (a touch keyboard goes down), so only real targets go out.
 		if (focus && focus !== this.focusSent) {
 			this.focusSent = focus;
@@ -295,9 +310,10 @@ export class HubScreen {
 		void this.surface.close({ keep: false });
 		this.surface = this.open();
 		this.surface.render(this.view);
+		// Before the focus frame: Tern rejects the redraw's own frame, not the focus after it.
+		this.redrawSeq = this.surface.seq;
 		this.focusSent = this.wanted;
 		if (this.wanted) this.surface.focus(this.wanted);
-		this.redrawSeq = this.surface.seq;
 	}
 
 	/**
@@ -316,12 +332,10 @@ export class HubScreen {
 		}
 		if (ev.ev !== "error") return true;
 		logTspError(ev);
-		const frame = ev.op !== undefined || (typeof ev.msg === "string" && ev.msg.includes(" f body"));
-		if (!frame) return false;
-		if (this.redrawSeq && (ev.s === undefined || ev.s === this.redrawSeq)) {
-			this.redrawSeq = 0;
-			this.opts.onSyncLost?.();
-		} else this.rebuild();
+		// Only a whole rejected frame leaves Tern's tree behind ours; a bad op is logged.
+		if (!(typeof ev.msg === "string" && ev.msg.includes(" f body"))) return false;
+		if (this.redrawSeq && (typeof ev.s !== "number" || ev.s <= this.redrawSeq)) this.opts.onSyncLost?.();
+		else this.rebuild();
 		return false;
 	}
 
@@ -330,6 +344,7 @@ export class HubScreen {
 		const id = createHash("sha256").update(bytes).digest("hex");
 		if (this.sentBlobs.has(id)) return id;
 		this.sentBlobs.add(id);
+		if (this.sentBlobs.size > 128) this.sentBlobs.delete(this.sentBlobs.values().next().value!);
 		void this.deliverBlob(id, bytes, mime);
 		return id;
 	}

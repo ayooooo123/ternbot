@@ -8,8 +8,11 @@
 # (any mismatch stops the install before anything changes) and unpacked into
 # $dest/node_modules/@stencil-hq/tern. No package manager and no package.json are involved.
 #
-# Before replacing anything the previous install is kept in $dest/.rollback/.
+# The first install keeps what it replaced (the last pre-SDK version) in $dest/.rollback/;
+# later installs never overwrite that save, so rollback always reaches it.
 # Undo, one command:  bun/install.sh --rollback
+#
+# Tests in a checkout use the same pin from package.json + bun.lock:  cd bun && bun install --frozen-lockfile
 set -euo pipefail
 src="$(cd "$(dirname "$0")" && pwd)"
 dest="${TERNBOT_DIR:-$HOME/.omp/agent/ternbot}"
@@ -24,14 +27,14 @@ back="$dest/.rollback"
 
 if [[ "${1:-}" == "--rollback" ]]; then
 	[[ -f "$back/files.txt" ]] || { echo "no rollback saved in $back" >&2; exit 1; }
+	# Saved names plus this version's, so files added since the save go too.
 	while IFS= read -r f; do
 		if [[ -e "$back/src/$f" ]]; then cp "$back/src/$f" "$dest/.$f.install" && mv -f "$dest/.$f.install" "$dest/$f"; else rm -f "$dest/$f"; fi
-	done <"$back/files.txt"
-	if [[ -d "$back/node_modules" ]]; then
-		rm -rf "$dest/node_modules" && cp -R "$back/node_modules" "$dest/node_modules"
-	else
-		rm -rf "$dest/node_modules"
-	fi
+	done < <(sort -u "$back/files.txt" <(printf '%s\n' "${files[@]}" "${retired[@]}"))
+	rm -rf "$dest/.node_modules.rollback"
+	if [[ -d "$back/node_modules" ]]; then cp -R "$back/node_modules" "$dest/.node_modules.rollback"; fi
+	rm -rf "$dest/node_modules"
+	if [[ -d "$dest/.node_modules.rollback" ]]; then mv "$dest/.node_modules.rollback" "$dest/node_modules"; fi
 	echo "rolled back $dest to the install saved in $back"
 	exit 0
 fi
@@ -54,17 +57,17 @@ else
 	sdk_new=""
 fi
 
-# 2. Save what this install replaces; a reinstall of the same files keeps the older save.
-same=$([[ -z "$sdk_new" ]] && echo 1 || echo 0)
-for f in "${files[@]}"; do cmp -s "$src/$f" "$dest/$f" || same=0; done
-for f in "${retired[@]}"; do [[ -e "$dest/$f" ]] && same=0; done
-if [[ "$same" == 0 ]]; then
-	rm -rf "$back" && mkdir -p "$back/src"
-	printf '%s\n' "${files[@]}" "${retired[@]}" >"$back/files.txt"
+# 2. Save what the first install replaces. The save is built in a temp folder and renamed
+#    into place, so a half-written save never exists; an existing save is never replaced.
+if [[ ! -f "$back/files.txt" ]]; then
+	part="$dest/.rollback.part.$$"
+	rm -rf "$part" && mkdir -p "$part/src"
 	for f in "${files[@]}" "${retired[@]}"; do
-		if [[ -e "$dest/$f" ]]; then cp "$dest/$f" "$back/src/$f"; fi
+		if [[ -e "$dest/$f" ]]; then cp "$dest/$f" "$part/src/$f"; fi
 	done
-	if [[ -d "$dest/node_modules" ]]; then cp -R "$dest/node_modules" "$back/node_modules"; fi
+	if [[ -d "$dest/node_modules" ]]; then cp -R "$dest/node_modules" "$part/node_modules"; fi
+	printf '%s\n' "${files[@]}" "${retired[@]}" >"$part/files.txt"
+	rm -rf "$back" && mv "$part" "$back"
 fi
 
 # 3. Install.
