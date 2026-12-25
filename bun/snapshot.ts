@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { liveSessionFile, matchesBotSession, sessionActivity } from "./feed.ts";
 import {
+	installedVersion,
 	listLiveRuntimes,
 	loadFeed,
 	loadReceipts,
@@ -79,7 +80,7 @@ export function buildSnapshot(selected: string | undefined, view: TernView | und
 	const live = listLiveRuntimes();
 	function connection(id: string, sessionId: string) {
 		const rt = live[id];
-		if (rt) return { state: rt.state, ternPane: rt.ternPane ?? null, activity: rt.activity ?? null };
+		if (rt) return { state: rt.state, ternPane: rt.ternPane ?? null, activity: rt.activity ?? null, version: rt.version ?? null };
 		return (view && savedChat(view.panes, id, sessionId)) ?? { state: "sleeping", ternPane: null };
 	}
 	const bots = Object.values(reg.bots).map((b) => {
@@ -107,7 +108,8 @@ export function buildSnapshot(selected: string | undefined, view: TernView | und
 		...connection("primary", reg.primary.sessionId),
 		ternSession: reg.primary.ternSession,
 	};
-	if (!view) return { ok: true, primary, bots };
+	const installed = installedVersion();
+	if (!view) return { ok: true, installedVersion: installed, primary, bots };
 
 	const runtime = selected ? live[selected] : undefined;
 	const bot = selected === "primary" || !selected ? null : reg.bots[selected];
@@ -175,6 +177,7 @@ export function buildSnapshot(selected: string | undefined, view: TernView | und
 	if (!selected) feed.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 	return {
 		ok: true,
+		installedVersion: installed,
 		sessions: view.sessions,
 		primary: { ...reg.primary, ...primary },
 		bots,

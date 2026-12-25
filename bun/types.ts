@@ -66,6 +66,8 @@ export interface TernBotRuntimeRecord {
 	recordsReplies?: boolean;
 	/** The registered session whose Hub thread the harness writes replies to: the bot's own, or the one its live session continues after compaction. */
 	threadSessionId?: string;
+	/** Code version the running extension loaded (install.sh's VERSION). */
+	version?: string;
 	updatedAt: string;
 }
 
@@ -147,8 +149,12 @@ export interface TernBotIpcResponse {
 	held?: boolean;
 	/** `reload` only: the bot restarts after its current turn instead of now. */
 	deferred?: boolean;
+	/** `reload` only, when deferred: what the bot waits for. */
+	waiting?: string;
 	autoresearchActive?: boolean;
 	activeTools?: string[];
+	/** `ping`/`status`: code version the bot loaded. */
+	version?: string;
 	accepted?: { clientId: string; queued: boolean };
 }
 
