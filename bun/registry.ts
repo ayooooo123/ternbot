@@ -447,7 +447,10 @@ export function loadReceipts(sessionId: string): Record<string, TernBotReceipt> 
 	}
 }
 
-/** Raises `ids` (or, when `ids` is null, every receipt below `to`) to `to`. */
+/**
+ * Raises `ids` to `to`. With `ids` null (a run's start or end), raises every receipt below `to`
+ * except a queued one (only its arrival raises it); a `done` sweep closes only receipts already seen.
+ */
 export function markReceipts(sessionId: string, ids: string[] | null, to: TernBotReceipt): void {
 	const all = loadReceipts(sessionId);
 	let changed = false;
