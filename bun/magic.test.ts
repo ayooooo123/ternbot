@@ -101,18 +101,15 @@ const inbox = () => {
 	return existsSync(p) ? JSON.parse(readFileSync(p, "utf8")) : [];
 };
 
-test("keyword messages from the owner and a bot to a busy bot go in at once, in order, with a hidden notice", () => {
+test("keyword messages from the owner and a bot to a busy bot go in at once, in order, each carrying its keyword note", () => {
 	const out = run("consume");
 	expect(users(out.sent)).toEqual([
-		{ kind: "user", text: "[from @hub] orchestrate: fix the three bugs", as: "steer", by: "user" },
-		{ kind: "user", text: expect.stringContaining("ultrathink about the cache"), as: "steer", by: "agent" },
+		{ kind: "user", text: expect.stringMatching(/^\[from @hub\] orchestrate: fix the three bugs\n\n\(TernBot note: .*orchestrate keyword/), as: "steer", by: "user" },
+		{ kind: "user", text: expect.stringMatching(/ultrathink about the cache[\s\S]*\(TernBot note: .*ultrathink keyword/), as: "steer", by: "agent" },
 		{ kind: "user", text: "[from @hub] plain note", as: "steer", by: "user" },
 	]);
-	// Each notice goes just before its own message, in the same steer queue, so both drain in one
-	// poll: the notice never interrupts a tool batch or forces a turn of its own.
-	const kinds = out.sent.map((s: { kind: string; text: string }) => (s.kind === "notice" ? `note:${/orchestrate|ultrathink/.exec(s.text)?.[0]}` : s.text.slice(0, 22)));
-	expect(kinds).toEqual(["note:orchestrate", "[from @hub] orchestrat", "note:ultrathink", expect.stringContaining("ultrathink"), "[from @hub] plain note"]);
-	expect(out.sent.filter((s: { kind: string }) => s.kind === "notice").map((s: { as: string; hidden: boolean }) => [s.as, s.hidden])).toEqual([["steer", true], ["steer", true]]);
+	// No separate notice: in a real omp session it landed alone, cut into a running tool and got its own reply.
+	expect(out.sent.filter((s: { kind: string }) => s.kind === "notice")).toEqual([]);
 	expect(out.replies.slice(0, 3).map((r: { delivered: boolean }) => r.delivered)).toEqual([true, true, true]);
 	expect(inbox()).toEqual([]);
 	expect(out.replies[3]).toMatchObject({ ok: true, state: "sleeping" });
@@ -147,14 +144,14 @@ test("a held message with the same words as an older session message is still re
 	expect(users(out.sent).map((s: { text: string }) => s.text.slice(0, 22))).toEqual(["[from @hub] orchestrat", expect.stringContaining("ultrathink"), "[from @hub] plain note"]);
 });
 
-test("a held message is queued, never delivered, until the session takes it; then its receipt is delivered", () => {
+test("a held message is queued, never delivered, until the session takes it; then its receipt is seen", () => {
 	const receipts = join(home, "ternbot", `receipts-${SID}.json`);
 	writeFileSync(receipts, JSON.stringify({ c1: "sent", c2: "sent", c3: "sent" }));
 	const out = run("late", "", { CLIENT: "1", RECEIPTS: receipts });
 	expect(out.replies.slice(0, 3).map((r: { delivered: boolean; held: boolean }) => [r.delivered, r.held])).toEqual([[false, true], [false, true], [false, true]]);
 	// The bot itself never says delivered while the text is only in its inbox.
 	expect(out.before).toEqual({ c1: "sent", c2: "sent", c3: "sent" });
-	expect(JSON.parse(readFileSync(receipts, "utf8"))).toEqual({ c1: "delivered", c2: "delivered", c3: "delivered" });
+	expect(JSON.parse(readFileSync(receipts, "utf8"))).toEqual({ c1: "seen", c2: "seen", c3: "seen" });
 	expect(inbox()).toEqual([]);
 });
 

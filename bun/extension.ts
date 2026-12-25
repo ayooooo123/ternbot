@@ -19,6 +19,7 @@ import {
 	identityForSessionFile,
 	hostRule,
 	LAUNCHER_PATH,
+	loadReceipts,
 	markReceipts,
 	listLiveRuntimes,
 	loadRegistry,
@@ -792,15 +793,26 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	/** clientIds whose text is in the session, so a retry of the same send is not sent again. */
 	const arrivedClients = new Set<string>();
 	const STEER_CONFIRM_MS = Number(process.env.TERNBOT_STEER_CONFIRM_MS) || 3000;
-	// OMP adds keyword notices only to a prompt that starts a turn. A queued keyword message gets
-	// a short hidden note just before it, in the same queue: both drain in one poll, so the note
-	// never interrupts a tool batch on its own or forces an extra turn.
+	// OMP adds keyword notices only to a prompt that starts a turn. A queued keyword message carries
+	// the note at the end of its own text. A separate hidden message would land on its own, cut into
+	// a running tool and get a reply of its own (seen live in a real omp session).
 	const send = (entry: InboxEntry, content: ReturnType<typeof buildOmpUserMessageContent>, deliverAs?: "steer" | "followUp"): void => {
 		const note = deliverAs ? keywordNotice(entry.text) : undefined;
-		if (note) pi.sendMessage?.({ customType: "ternbot-keyword-notice", content: note, display: false, attribution: "user" }, { deliverAs });
-		pi.sendUserMessage?.(content, { ...(deliverAs ? { deliverAs } : {}), attribution: entry.attribution });
+		let out = content;
+		if (note) {
+			const tail = `\n\n(TernBot note: ${note})`;
+			if (typeof content === "string") out = content + tail;
+			else {
+				const i = content.findIndex((p) => p.type === "text");
+				out = content.map((p, n) => (n === i && p.type === "text" ? { ...p, text: p.text + tail } : p));
+			}
+		}
+		// The session holds what was sent, so the inbox must match that text.
+		const match = contentText(out);
+		if (match !== entry.match) rematchInbox(inboxKey(), entry.id, match);
+		pi.sendUserMessage?.(out, { ...(deliverAs ? { deliverAs } : {}), attribution: entry.attribution });
 	};
-	// The text is in the session: raise the sender's receipt from queued to delivered.
+	// The text is in the session: raise the sender's receipt from queued to seen.
 	const arrivedEntry = (e: InboxEntry, ctx: ExtensionCtx | null | undefined): void => {
 		arrivals.get(e.id)?.();
 		arrivals.delete(e.id);
@@ -809,13 +821,20 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		if (arrivedClients.size > 200) arrivedClients.delete(arrivedClients.values().next().value!);
 		try {
 			const reg = loadRegistry(ctx?.cwd);
-			const bot = role === "bot" ? reg.bots[botId] : null;
-			markReceipts((bot ?? reg.primary).sessionId, [e.clientId], "delivered");
+			const sid = ((role === "bot" ? reg.bots[botId] : null) ?? reg.primary).sessionId;
+			// Raise only a receipt the sender made (CLI); a linked Hub send keeps its live bubble.
+			if (loadReceipts(sid)[e.clientId] !== undefined) markReceipts(sid, [e.clientId], "seen");
 		} catch {
 			// Receipts are status only.
 		}
-		if (!turn.unseen.includes(e.clientId)) turn.unseen.push(e.clientId);
 		emit({ type: "accepted", clientId: e.clientId, queued: e.queued === true });
+		// In the session means read: OMP fires before_agent_start before the prompt's message_start,
+		// so the id is marked seen here and gets this turn's done and reactions.
+		// An idle bot (start-up replay only settling an entry) has no turn to mark it in.
+		if (currentState !== "idle" && !seenIds.includes(e.clientId)) {
+			seenIds.push(e.clientId);
+			emit({ type: "working", since: turn.since, phase: phase ?? "thinking", seen: [e.clientId] });
+		}
 	};
 	const onArrival = (arrivedText: string, ctx: ExtensionCtx | null | undefined): void => {
 		const e = settleInbox(inboxKey(), arrivedText);
@@ -835,6 +854,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			if (rec.type === "message" && rec.message?.role === "user") arrived.push({ text: contentText(rec.message.content), at: Date.parse(rec.timestamp ?? "") });
 		}
 		let first = currentState === "idle";
+		let sentAny = false;
 		for (const e of left) {
 			if (arrived.some((a) => a.text === e.match && a.at >= Date.parse(e.at))) {
 				const gone = settleInbox(key, e.match);
@@ -848,12 +868,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				// An attachment is gone: send the text alone rather than block every later entry.
 				content = buildOmpUserMessageContent(e.from, e.text);
 			}
-			const match = contentText(content);
-			if (match !== e.match) rematchInbox(key, e.id, match);
-			send({ ...e, match }, content, first ? undefined : "followUp");
+			send(e, content, first ? undefined : "followUp");
 			first = false;
+			sentAny = true;
 		}
-		if (currentState === "idle") updateTitleAndRuntime(ctx ?? null, "working", "reading your message");
+		if (sentAny && currentState === "idle") updateTitleAndRuntime(ctx ?? null, "working", "reading your message");
 	};
 
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {

@@ -25,8 +25,12 @@ const base = {
 	on: (e, f) => (handlers[e] ??= []).push(f),
 	registerCommand: (name, opts) => (commands[name] = opts),
 	sendMessage: (m) => cards.push(m.content),
-	// Like OMP: a sent prompt starts a user message in the session.
-	sendUserMessage: (c) => setTimeout(() => fire("message_start", { message: { role: "user", content: c } }), 5),
+	// Like OMP: a prompt starts a turn (before_agent_start, then its message_start); a steer only lands.
+	sendUserMessage: (c, o) =>
+		setTimeout(async () => {
+			if (!o?.deliverAs) await fire("before_agent_start", { reason: "prompt" });
+			await fire("message_start", { message: { role: "user", content: c } });
+		}, 5),
 	registerTool: undefined,
 	zod: undefined,
 };
@@ -111,8 +115,8 @@ test("a prompt with a clientId is accepted, shown working, and saved once", () =
 		const req = { type: "prompt", from: "hub", clientId: "cid-1", text: "hello bot" };
 		const res = await sendBotIpc("pusher", req);
 		await sendBotIpc("pusher", req);
+		// OMP already fired before_agent_start, then message_start, for the prompt (host stub).
 		await Bun.sleep(100);
-		await fire("before_agent_start", { reason: "prompt" });
 		await fire("agent_start");
 		await fire("agent_end");
 		await Bun.sleep(100);

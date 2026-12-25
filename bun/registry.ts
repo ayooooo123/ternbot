@@ -447,7 +447,10 @@ export function loadReceipts(sessionId: string): Record<string, TernBotReceipt> 
 	}
 }
 
-/** Raises `ids` (or, when `ids` is null, every receipt below `to`) to `to`. */
+/**
+ * Raises `ids` to `to`. With `ids` null (a run's start or end), raises every receipt below `to`
+ * except a queued one (only its arrival raises it); a `done` sweep closes only receipts already seen.
+ */
 export function markReceipts(sessionId: string, ids: string[] | null, to: TernBotReceipt): void {
 	const all = loadReceipts(sessionId);
 	let changed = false;
@@ -455,6 +458,10 @@ export function markReceipts(sessionId: string, ids: string[] | null, to: TernBo
 		const cur = all[id];
 		if (cur !== undefined && RECEIPT_RANK[cur] >= RECEIPT_RANK[to]) continue;
 		if (cur === undefined && ids === null) continue;
+		// A queued message is still only in the bot's inbox: only its arrival raises it.
+		if (cur === "queued" && ids === null) continue;
+		// A run's end closes only what that run saw: a send the bot has not answered yet stays open.
+		if (ids === null && to === "done" && cur !== "seen") continue;
 		delete all[id];
 		all[id] = to;
 		changed = true;

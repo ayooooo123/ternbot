@@ -773,6 +773,7 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 					type: "prompt",
 					from: sender,
 					text,
+					...(clientId ? { clientId } : {}),
 					...(attachments.length > 0 ? { attachments } : {}),
 					deliverAs: "steer",
 				},
@@ -808,7 +809,7 @@ if (cmd === "send" || cmd === "forward" || cmd === "stop" || cmd === "sleep") {
 		}
 	}
 
-	// A held message is queued in the bot's inbox; the bot raises it to delivered when it arrives.
+	// A held message is queued in the bot's inbox; the bot raises it to seen when it arrives.
 	if (clientId) markReceipts(receiptSession, [clientId], result?.held === true ? "queued" : "delivered");
 	appendFeedItem(receiptSession, {
 		...(clientId ? { id: clientId } : {}),
