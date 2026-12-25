@@ -249,9 +249,9 @@ export class HubScreen {
 	private wanted: string | null = null;
 	private title = "";
 	/**
-	 * The frame of the latest rebuild's redraw, until Tern acks it (0: none in flight). A
+	 * The last frame of the latest rebuild's redraw (0: no rebuild on this surface). A
 	 * rejection of that frame or an earlier one is the redraw itself failing: report it
-	 * instead of rebuilding again.
+	 * instead of rebuilding again, until a new rebuild (Reload) starts over.
 	 */
 	private redrawSeq = 0;
 	/** Blob ids sent, oldest first; capped like the Hub's own blob cache. */
@@ -276,13 +276,6 @@ export class HubScreen {
 			closable: true,
 		});
 		if (this.opts.stylesheet.trim()) sf.stylesheet("main", this.opts.stylesheet);
-		// The SDK keeps acks to itself. Once Tern acks the redraw, it holds our tree again,
-		// so a later rejection (often without `s`: Tern could not parse the body) rebuilds.
-		const acknowledge = sf.acknowledge.bind(sf);
-		sf.acknowledge = (s: number) => {
-			if (this.redrawSeq && sf === this.surface && s >= this.redrawSeq) this.redrawSeq = 0;
-			acknowledge(s);
-		};
 		return sf;
 	}
 
