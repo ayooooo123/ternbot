@@ -451,42 +451,61 @@ function sanitizeKey(raw: string): string {
 	return raw.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "n";
 }
 
-/** A lone surrogate makes Tern reject the whole frame. */
+/** A lone surrogate makes Tern reject the whole frame; `v` itself when it has none. */
 function wellFormed(v: unknown): unknown {
-	if (typeof v === "string") return v.toWellFormed();
-	if (Array.isArray(v)) return v.map(wellFormed);
+	if (typeof v === "string") return v.isWellFormed() ? v : v.toWellFormed();
+	if (Array.isArray(v)) {
+		let out: unknown[] | undefined;
+		for (let i = 0; i < v.length; i++) {
+			const x = wellFormed(v[i]);
+			if (x !== v[i]) (out ??= v.slice())[i] = x;
+		}
+		return out ?? v;
+	}
 	if (v && typeof v === "object") {
-		const out: Record<string, unknown> = {};
-		for (const [k, x] of Object.entries(v)) out[k] = wellFormed(x);
-		return out;
+		let out: Record<string, unknown> | undefined;
+		for (const k in v) {
+			const x = (v as Record<string, unknown>)[k];
+			const y = wellFormed(x);
+			if (y !== x) (out ??= { ...(v as Record<string, unknown>) })[k] = y;
+		}
+		return out ?? v;
 	}
 	return v;
 }
 
+/** SDK nodes already built for a Hub node, so an unchanged message is not converted again. */
+const built = new WeakMap<HubNode, { key: string | undefined; node: Node }>();
+
 /**
- * The SDK node of a Hub tree. Child ids are `<key>` (sanitized) or `<kind>-<index>`, a
- * repeat gets `-1`, `-2`…, so the event routing and focus ids below stay stable; a
- * message's `avatar` names its child by key and goes out as the SDK's `avatar` slot.
+ * The SDK node of a Hub tree. A child's id is its `key` (sanitized; a repeat gets `-1`,
+ * `-2`…) or, without one, its index, so the event routing and focus ids below stay
+ * stable; a message's `avatar` names its child by key and goes out as the SDK's `avatar` slot.
  */
 export function toNode(tree: HubNode, key?: string): Node {
-	const props = (tree.p ? wellFormed(tree.p) : {}) as Record<string, unknown>;
+	const hit = built.get(tree);
+	if (hit && hit.key === key) return hit.node;
+	const props = { ...(tree.p ? (wellFormed(tree.p) as Record<string, unknown>) : {}) };
 	// A trace's content keeps its own `key` prop: Tern pairs it with the line of that id.
 	if (key !== undefined && props.key === undefined) props.key = key;
 	const avatar = typeof props.avatar === "string" ? (props.avatar as string) : undefined;
 	const used = new Map<string, number>();
 	let slotted = false;
-	const children = (tree.c ?? []).map((child, idx) => {
+	const children = (tree.c ?? []).map((child) => {
 		if (avatar !== undefined && child.key === avatar && !slotted) {
 			slotted = true;
 			return toNode(child, "avatar");
 		}
-		const base = child.key ? sanitizeKey(child.key) : `${child.k}-${idx}`;
+		if (!child.key) return toNode(child);
+		const base = sanitizeKey(child.key);
 		const seen = used.get(base) ?? 0;
 		used.set(base, seen + 1);
 		return toNode(child, seen === 0 ? base : `${base}-${seen}`);
 	});
 	if (slotted) delete props.avatar;
-	return new Node(tree.k, props as Record<string, never>, children, undefined, slotted ? ["avatar"] : []);
+	const node = new Node(tree.k, props as Record<string, never>, children, undefined, slotted ? ["avatar"] : []);
+	built.set(tree, { key, node });
+	return node;
 }
 
 function span(t: string, s = ""): { t: string; s?: string } {
@@ -871,6 +890,8 @@ export class TernBotHubApp {
 	private screen!: HubScreen;
 	private readonly paste = new PasteReader();
 	private resumeToken = "";
+	/** The last nodes of each message in the thread, with the values they were built from. */
+	private messageMemo = new Map<string, { sig: unknown[]; nodes: HubNode[] }>();
 	private pollTimer: NodeJS.Timeout | undefined = undefined;
 	private snapInFlight = false;
 	private outbox: Outgoing[] = [];
@@ -2619,6 +2640,7 @@ export class TernBotHubApp {
 			views.set(out.clientId, out.phase);
 		}
 		const approvals = approvalStates(shown);
+		const memoNext = new Map<string, { sig: unknown[]; nodes: HubNode[] }>();
 		for (const shownItem of shown) {
 			// A message another bot sent sits on the bot side under that bot's badge, not as "You".
 			const sender = shownItem.side === "end" ? messageSender(shownItem.author, shownItem.text) : null;
@@ -2628,12 +2650,25 @@ export class TernBotHubApp {
 				? `${(senderInfo as BotInfo | undefined)?.icon ? `${(senderInfo as BotInfo).icon} ` : ""}@${sender.from} · bot`
 				: item.side === "end" ? "You" : item.author;
 			const view = views.get(item.id);
-			const msgChildren: HubNode[] = [];
 			const avatarId = item.side === "start" && previous !== author ? `av-${item.id}` : undefined;
+			const who = sender?.from ?? item.botId;
+			const info = avatarId ? (who === "primary" ? this.s.primary : findBot(this.s.bots, who)) : undefined;
+			const preset = who === "primary" ? "primary" : (info as BotInfo | undefined)?.preset ?? "custom";
+			const pending = item.side === "end" ? this.hub.bots[item.botId]?.outbox.find((o) => o.clientId === item.id) : undefined;
+			const approvalState = item.approval ? approvals.get(item.id) : undefined;
+			// Everything below reads only these: the same values give the same nodes, which the
+			// Hub then hands to the SDK without building them again. Attachments wait on blobs.
+			const sig = [shownItem, author, previous, view, avatarId && preset, avatarId && (info?.state ?? "sleeping"), pending && JSON.stringify(pending), approvalState];
+			const memo = item.attachments?.length ? undefined : this.messageMemo.get(item.id);
+			if (memo && memo.sig.every((v, i) => v === sig[i])) {
+				messages.push(...memo.nodes);
+				memoNext.set(item.id, memo);
+				previous = author;
+				continue;
+			}
+			const first = messages.length;
+			const msgChildren: HubNode[] = [];
 			if (avatarId) {
-				const who = sender?.from ?? item.botId;
-				const info = who === "primary" ? this.s.primary : findBot(this.s.bots, who);
-				const preset = who === "primary" ? "primary" : (info as BotInfo | undefined)?.preset ?? "custom";
 				msgChildren.push(this.portrait(preset, info?.state ?? "sleeping", who, "sm", avatarId));
 			}
 			if (item.attachments && item.attachments.length > 0) {
@@ -2662,7 +2697,6 @@ export class TernBotHubApp {
 			if (msgChildren.length === (avatarId ? 1 : 0)) {
 				msgChildren.push(uiMd("(empty message)"));
 			}
-			const pending = item.side === "end" ? this.hub.bots[item.botId]?.outbox.find((o) => o.clientId === item.id) : undefined;
 			messages.push(
 				uiNode(
 					"message",
@@ -2693,7 +2727,6 @@ export class TernBotHubApp {
 				);
 			}
 			// Each approval card keeps its own buttons until the owner answers that card.
-			const approvalState = item.approval ? approvals.get(item.id) : undefined;
 			if (approvalState === "pending") {
 				messages.push(
 					uiRow(
@@ -2709,8 +2742,10 @@ export class TernBotHubApp {
 				const label = approvalState === "approved" ? "Approved" : approvalState === "edited" ? "Edited" : "Cancelled";
 				messages.push(uiRow([uiText([span(label, "muted")])], { key: `approval-done-${item.id}`, role: "tb-approval", gap: "xs", align: "center" }));
 			}
+			memoNext.set(item.id, { sig, nodes: messages.slice(first) });
 			previous = author;
 		}
+		this.messageMemo = memoNext;
 		const pushTurn = this.linked(this.s.selected) ? liveTurnView(this.hub.bots[this.s.selected], shown) : null;
 		if (pushTurn) {
 			const kids: HubNode[] = [];

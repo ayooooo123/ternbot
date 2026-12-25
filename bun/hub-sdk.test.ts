@@ -46,7 +46,7 @@ async function hub() {
 			selected: string;
 			lastSnapshotRaw: string;
 			feed: Record<string, unknown>[];
-			form: { name: { text: string } };
+			form: { name: { text: string }; task: { text: string } };
 			drafts: Record<string, { text: string }>;
 		};
 		outbox: Record<string, unknown>[];
@@ -120,7 +120,12 @@ test("typed text survives a background redraw and a rebuild after a rejected fra
 	const editor = byKind(h.tree(), "editor")[0]!;
 	await h.ev({ ev: "edit", id: editor.id, from: 0, to: 0, text: "half a thought" });
 	h.a.render();
+	const before = h.a.screen.surface.id;
 	await h.ev({ ev: "error", s: 1, op: 0, msg: "unknown id x" });
+	// The rejected frame itself reopens the surface and resends the draft; `tree()` rebuilds too.
+	expect(h.a.screen.surface.id).not.toBe(before);
+	const resent = JSON.stringify(h.frames().filter((f) => f.sf === h.a.screen.surface.id));
+	expect(resent).toContain("half a thought");
 	const after = byKind(h.tree(), "editor")[0]!;
 	expect(after.id).toBe(editor.id);
 	expect(after.p?.text).toBe("half a thought");
@@ -138,8 +143,9 @@ test("queued and delivered sends show once each, with their status", async () =>
 	h.a.s.feed.push({ id: "c-done", botId: bot, author: "You", side: "end", text: "already in", createdAt: at, receipt: "delivered" });
 	h.a.render();
 	const messages = byKind(h.tree(), "message");
-	const queued = messages.filter((m) => m.id.endsWith(".message-c-queued"));
-	const done = messages.filter((m) => m.id.endsWith(".message-c-done"));
+	// A repeated key goes out as `<key>-1`, so a second copy would still be found here.
+	const queued = messages.filter((m) => /\.message-c-queued(-\d+)?$/.test(m.id));
+	const done = messages.filter((m) => /\.message-c-done(-\d+)?$/.test(m.id));
 	expect(queued.length).toBe(1);
 	expect(queued[0]!.p?.status).toBe("Queued");
 	expect(done.length).toBe(1);
