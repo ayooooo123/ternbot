@@ -250,6 +250,7 @@ interface ModelRef {
 
 interface ExtensionCtx {
 	cwd?: string;
+	model?: { id?: string };
 	ui?: ExtensionUI;
 	agent?: { kind?: "main" | "sub"; id?: string };
 	sessionManager?: { getSessionId?(): string; getSessionFile?(): string | undefined };
@@ -858,6 +859,7 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 				cwd: ctx?.cwd || process.cwd(),
 				socketPath: socketHandle.socketPath,
 				recordsReplies: true,
+				...(ctx?.model?.id ? { observedModel: ctx.model.id } : {}),
 				...(thread ? { threadSessionId: thread } : {}),
 				state,
 				...(state === "working" && activity ? { activity } : {}),

@@ -18,6 +18,7 @@ type BotInfo = {
 	browserProfile: string?,
 	state: string,
 	ternPane: string?,
+	observedModel: string?,
 	pid: number?,
 	library: { { title: string, pathOrUrl: string } }?,
 }
@@ -28,6 +29,7 @@ type PrimaryInfo = {
 	ternSession: string,
 	state: string,
 	ternPane: string?,
+	observedModel: string?,
 }
 
 type Attachment = {
@@ -589,11 +591,17 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 	s.snapshotVersion += 1
 	local version = s.snapshotVersion
 	local recipient = s.selected
-	tern.process.run({ BUN_BIN, CLI_PATH, "snapshot", recipient }, { timeout_ms = 4000 }, function(res)
+	local directory = s.botsTab == true and s.activeSheet == "team"
+	local argv = if directory then { BUN_BIN, CLI_PATH, "directory" } else { BUN_BIN, CLI_PATH, "snapshot", recipient }
+	tern.process.run(argv, { timeout_ms = 4000 }, function(res)
 		if s.unmounted or version ~= s.snapshotVersion then
 			return
 		end
-		if not forceRender and not s.snapshotError and res.status == 0 and s.feedFor == recipient
+		if directory ~= (s.botsTab == true and s.activeSheet == "team") then
+			refreshSnapshot(s, cx, true)
+			return
+		end
+		if not forceRender and not s.snapshotError and res.status == 0 and (directory or s.feedFor == recipient)
 			and s.lastSnapshotRaw ~= "" and res.stdout == s.lastSnapshotRaw then
 			return
 		end
@@ -609,9 +617,11 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 			s.bots = parsed.bots
 			table.sort(s.bots, sortByUrgency)
 			s.sessions = parsed.sessions or { "TernBot" }
-			s.feed = parsed.feed or {}
-			s.feedFor = recipient
-			s.suggestions = parsed.suggestions or {}
+			if not directory then
+				s.feed = parsed.feed or {}
+				s.feedFor = recipient
+				s.suggestions = parsed.suggestions or {}
+			end
 			s.snapshotError = nil
 
 			-- Only an authoritative roster can retire a recipient's draft.
@@ -1043,7 +1053,7 @@ local function chatAction(id: string, state: string, pane: string?): string?
 	return "chat:" .. id .. ":" .. pane
 end
 
-local function member(s: State, id: string, name: string, preset: string, state: string, session: string, pane: string?): Node
+local function member(s: State, id: string, name: string, preset: string, state: string, session: string, pane: string?, model: string?): Node
 	local open = if s.botsTab then chatAction(id, state, pane) else nil
 	local directory = s.botsTab and s.activeSheet == "team"
 	local selected = s.selected == id and not directory
@@ -1052,11 +1062,11 @@ local function member(s: State, id: string, name: string, preset: string, state:
 	local label = if open then "Open " .. name .. " in OMP" else name .. " · @" .. id
 	local detail = if id == "primary" then (STATUS[state] or state) .. " · " .. session else session
 	if open and directory then
-		detail = "Open in OMP · " .. detail
+		detail = "Open in OMP · " .. (if type(model) == "string" then model else detail)
 	end
 	local contact = ui.el("button", {
 		key = "contact-" .. id, class = if selected then "tb-member tb-selected" else "tb-member",
-		title = label, aria = label .. " · " .. (STATUS[state] or state) .. " · " .. session,
+		title = label, aria = label .. " · " .. (STATUS[state] or state) .. " · " .. detail,
 		attrs = if open then { ["aria-disabled"] = s.busy } else { ["aria-pressed"] = selected },
 		actions = if open and s.busy then nil else { click = open or "select:" .. id },
 	}, {
@@ -1085,7 +1095,7 @@ end
 local function teamNav(s: State): Node
 	local primary = s.primary
 	local nodes = { member(s, "primary", "Primary", "primary", if primary then primary.state else "sleeping",
-		if primary then primary.ternSession else "TernBot", if primary then primary.ternPane else nil) }
+		if primary then primary.ternSession else "TernBot", if primary then primary.ternPane else nil, if primary then primary.observedModel else nil) }
 	local last = 0
 	for _, bot in s.bots do
 		local group = PRIORITY[bot.state] or #GROUP_HEADS
@@ -1096,7 +1106,7 @@ local function teamNav(s: State): Node
 				text = GROUP_HEADS[group],
 			}))
 		end
-		table.insert(nodes, member(s, bot.id, bot.name, bot.preset, bot.state, bot.ternSession, bot.ternPane))
+		table.insert(nodes, member(s, bot.id, bot.name, bot.preset, bot.state, bot.ternSession, bot.ternPane, bot.observedModel))
 	end
 	return ui.node("col", { key = "team-nav", gap = "none" }, nodes)
 end
@@ -1487,8 +1497,10 @@ local hub: BlockDef<State> = {
 		return "✨ TernBot Hub"
 	end,
 
-	init = function(cx, _args, saved)
+	init = function(cx, args, saved)
+		local botsTab = type(args) == "table" and args.botsTab == true
 		local s: State = {
+			botsTab = botsTab,
 			primary = nil,
 			bots = {},
 			sessions = { "TernBot" },
@@ -1500,7 +1512,7 @@ local hub: BlockDef<State> = {
 			targetSession = (saved and saved.targetSession) or "TernBot",
 			selected = "primary",
 			selectionVersion = 0,
-			activeSheet = nil,
+			activeSheet = if botsTab and cx.cols < WIDE_COLS and (not saved or saved.browsing) then "team" else nil,
 			confirmDelete = nil,
 			openMenu = nil,
 			drafts = {},
@@ -1545,10 +1557,11 @@ local hub: BlockDef<State> = {
 		end
 	end,
 
-	resize = function(s: State, cols: number, _rows: number, _cx)
+	resize = function(s: State, cols: number, _rows: number, cx)
 		-- The rail replaces the Team sheet once the pane is wide enough.
 		if cols >= WIDE_COLS and s.activeSheet == "team" then
 			closeSheet(s)
+			if s.botsTab then refreshSnapshot(s, cx, true) end
 		end
 	end,
 
@@ -1596,6 +1609,9 @@ local hub: BlockDef<State> = {
 			)
 		end
 
+		if s.botsTab and s.activeSheet == "team" and not wide and not connected and not s.snapshotError then
+			return { main = ui.el("div", { class = "tb-title", text = "Loading bots…" }) }
+		end
 		if s.botsTab and s.activeSheet == "team" and connected and not wide then
 			table.insert(mainNodes, ui.node("row", { key = "head", role = "tb-heading", justify = "between" }, {
 				ui.el("span", { text = if s.busy and s.notice then s.notice else "Bots", class = "tb-title" }),
@@ -1973,7 +1989,7 @@ local hub: BlockDef<State> = {
 				selectBot(s, string.sub(name, 8))
 				closeSheet(s)
 				cx:render()
-				if before ~= s.selected then
+				if before ~= s.selected or s.botsTab then
 					refreshSnapshot(s, cx, true)
 				end
 				return
@@ -2084,7 +2100,9 @@ local hub: BlockDef<State> = {
 				s.openMenu = nil
 				return true
 			elseif s.activeSheet then
+				local directory = s.botsTab and s.activeSheet == "team"
 				closeSheet(s)
+				if directory then refreshSnapshot(s, cx, true) end
 				return true
 			elseif s.lastError or (s.snapshotError and s.lastSnapshotRaw ~= "") then
 				s.lastError = nil
@@ -2262,13 +2280,8 @@ tern.block.define("hub", hub)
 
 -- Remote clients get manifest blocks from the host, not its window commands.
 local bots: BlockDef<State> = table.clone(hub)
-bots.init = function(cx, args, saved)
-	local s = startHub(cx, args, saved)
-	s.botsTab = true
-	if cx.cols < WIDE_COLS and (not saved or saved.browsing) then
-		s.activeSheet = "team"
-	end
-	return s
+bots.init = function(cx, _args, saved)
+	return startHub(cx, { botsTab = true }, saved)
 end
 bots.title = function(s)
 	if s.activeSheet == "team" then

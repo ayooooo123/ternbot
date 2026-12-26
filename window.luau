@@ -207,6 +207,54 @@ local function wakeBot(cx: WindowCx, bot: string, call: ExportCall?): ExportWait
 	return control(cx, { BUN_BIN, CLI_PATH, "wake", bot }, 15000, call)
 end
 
+-- Window plugins can ask Tern for live agent state. Remote phones use the
+-- host's Bots block instead. Neither path needs to copy the conversation.
+tern.command({
+	id = "switch_chat",
+	title = "TernBot: Switch Bot Chat",
+	run = function(cx)
+		if not cx.agents or not cx.pick or tern.runtime.os == "ios" or tern.runtime.os == "android" then
+			cx:toast("info", "TernBot", "Open the Bots block on the connected host.")
+			return
+		end
+		runCli(cx, { BUN_BIN, CLI_PATH, "directory" }, 5000, function(directory, _, err, window)
+			if not window then return end
+			if err or not directory then
+				window:toast("error", "TernBot", err or "Could not read the bot list.")
+				return
+			end
+			local agents: { [string]: AgentBlock } = {}
+			for _, agent in window.agents:list() do
+				if agent.state ~= "exited" then agents[tostring(agent.pane)] = agent end
+			end
+			local items: { PickItem } = {}
+			local function add(id: string, name: string, bot: any)
+				local pane = bot.ternPane
+				local agent = if type(pane) == "string" then agents[pane] else nil
+				if not agent then return end
+				local state = if agent.state == "waiting_input" then "Needs you" elseif agent.state == "working" then "Working" else "Ready"
+				table.insert(items, {
+					label = name, detail = if type(agent.model) == "string" and agent.model ~= "" then state .. " · " .. agent.model else state,
+					current = window.session:focused() == agent.pane, botId = id, pane = pane,
+				})
+			end
+			add("primary", "Primary", directory.primary)
+			for _, bot in directory.bots do add(bot.id, bot.name, bot) end
+			if #items == 0 then
+				window:toast("info", "TernBot", "No open bot chats here. Use Hub to wake a bot.")
+				return
+			end
+			window:pick({ items = items, placeholder = "Find an open bot chat", action = "open" }):next(function(item, problem, current)
+				if not current then return end
+				if problem then current:toast("error", "TernBot", tostring(problem)) end
+				if not item or problem then return end
+				-- Recheck session identity at selection time, not just the pane number.
+				control(current, { BUN_BIN, CLI_PATH, "open-chat", item.botId, item.pane, current:window_key() }, 8000, nil)
+			end)
+		end)
+	end,
+})
+
 -- Palette: Open or focus TernBot Hub block in its own dedicated tab
 tern.command({
 	id = "open_hub",
