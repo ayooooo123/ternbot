@@ -26,11 +26,10 @@ import {
 } from "./catchup.ts";
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
 import { type HistoryCursor, olderPage, openHistory } from "./history.ts";
-import type { HygieneItem, HygienePlan } from "./hygiene.ts";
+import type { HygieneItem, HygienePlan, RetiredFact } from "./hygiene.ts";
 import {
-	canRetireHygiene,
-	hygieneKindLabel,
 	hygieneQueue,
+	hygieneReceipt,
 	linkDecision,
 	mergeHistory,
 	liveTurnView,
@@ -340,9 +339,11 @@ interface HubHygieneState {
 	loading: boolean;
 	error: string | null;
 	index: number;
-	expanded: string | null;
 	dismissed: Record<string, boolean>;
-	applied: string[];
+	/** Retired this session and still undoable. */
+	retired: RetiredFact[];
+	/** Count Undo restored this session. */
+	restored: number;
 }
 
 interface HubState {
@@ -1032,7 +1033,7 @@ export class TernBotHubApp {
 			busy: false,
 			notice: "Syncing…",
 			lastError: null,
-			hygiene: { plan: null, loading: false, error: null, index: 0, expanded: null, dismissed: {}, applied: [] },
+			hygiene: { plan: null, loading: false, error: null, index: 0, dismissed: {}, retired: [], restored: 0 },
 			blobCache: new Map(),
 			catchup: saved.catchup,
 			catchupOpen: false,
@@ -1438,11 +1439,9 @@ export class TernBotHubApp {
 		h.error = null;
 		h.plan = null;
 		h.index = 0;
-		h.expanded = null;
 		h.dismissed = {};
-		h.applied = [];
 		this.render();
-		const res = await execCli(["hygiene", "--json"], 45_000);
+		const res = await execCli(["hygiene", "--json", "--retire-auto"], 45_000);
 		if (this.unmounted) return;
 		h.loading = false;
 		if (!res.ok || !res.parsed) {
@@ -1450,8 +1449,12 @@ export class TernBotHubApp {
 			this.render();
 			return;
 		}
-		const { ok: _ok, ...plan } = res.parsed;
-		h.plan = plan as unknown as HygienePlan;
+		const { ok: _ok, retired, ...plan } = res.parsed as unknown as HygienePlan & { ok: boolean; retired?: RetiredFact[] };
+		h.plan = plan;
+		if (retired?.length) {
+			h.retired.push(...retired);
+			h.restored = 0;
+		}
 		this.render();
 	}
 	private hygieneCurrent(): { item: HygieneItem; position: number; total: number } | null {
@@ -1461,25 +1464,24 @@ export class TernBotHubApp {
 		this.s.hygiene.index = position - 1;
 		return { item: queue[position - 1]!, position, total: queue.length };
 	}
-	private keepHygiene(): void {
+	private async keepHygiene(): Promise<void> {
 		const cur = this.hygieneCurrent();
 		if (!cur) return;
-		this.s.hygiene.dismissed[cur.item.id] = true;
-		this.s.hygiene.expanded = null;
+		const h = this.s.hygiene;
+		h.loading = true;
+		h.error = null;
 		this.render();
-	}
-	private toggleHygieneEdit(): void {
-		const cur = this.hygieneCurrent();
-		if (!cur) return;
-		this.s.hygiene.expanded = this.s.hygiene.expanded === cur.item.id ? null : cur.item.id;
+		const res = await execCli(["hygiene-keep", "--id", cur.item.id], 15_000);
+		if (this.unmounted) return;
+		h.loading = false;
+		if (res.ok) h.dismissed[cur.item.id] = true;
+		else h.error = res.error ?? "Keep failed";
 		this.render();
 	}
 	private async retireHygiene(): Promise<void> {
 		const cur = this.hygieneCurrent();
-		if (!cur || !canRetireHygiene(cur.item)) return;
+		if (!cur) return;
 		const item = cur.item;
-		const proposal = item.proposal;
-		if (proposal.action !== "invalidate" || !item.bank) return;
 		const h = this.s.hygiene;
 		h.loading = true;
 		h.error = null;
@@ -1490,11 +1492,11 @@ export class TernBotHubApp {
 				"--bank",
 				item.bank,
 				"--old",
-				proposal.oldId,
+				item.oldId,
 				"--new",
-				proposal.replacementId,
+				item.newId,
 				"--summary",
-				item.summary,
+				`Same key ${item.key}: owner retired it`,
 			],
 			15_000,
 		);
@@ -1506,8 +1508,31 @@ export class TernBotHubApp {
 			return;
 		}
 		h.dismissed[item.id] = true;
-		h.expanded = null;
-		h.applied.push(item.summary);
+		h.retired.push({ bank: item.bank, oldId: item.oldId, newId: item.newId, key: item.key });
+		h.restored = 0;
+		this.render();
+	}
+	/** Restores every fact retired this session from its sweeps.jsonl record; restored facts are kept. */
+	private async undoHygiene(): Promise<void> {
+		const h = this.s.hygiene;
+		if (h.retired.length === 0) return;
+		h.loading = true;
+		h.error = null;
+		this.render();
+		const failed: RetiredFact[] = [];
+		let restored = 0;
+		for (const fact of h.retired) {
+			const res = await execCli(["hygiene-undo", "--bank", fact.bank, "--old", fact.oldId], 15_000);
+			if (this.unmounted) return;
+			if (res.ok) restored++;
+			else {
+				failed.push(fact);
+				h.error = res.error ?? "Undo failed";
+			}
+		}
+		h.loading = false;
+		h.retired = failed;
+		h.restored += restored;
 		this.render();
 	}
 
@@ -2371,11 +2396,11 @@ export class TernBotHubApp {
 			return;
 		}
 		if (act === "hygiene:keep") {
-			if (!this.s.hygiene.loading) this.keepHygiene();
+			if (!this.s.hygiene.loading) void this.keepHygiene();
 			return;
 		}
-		if (act === "hygiene:edit") {
-			if (!this.s.hygiene.loading) this.toggleHygieneEdit();
+		if (act === "hygiene:undo") {
+			if (!this.s.hygiene.loading) void this.undoHygiene();
 			return;
 		}
 		if (act === "hygiene:retire") {
@@ -3659,109 +3684,67 @@ export class TernBotHubApp {
 		const h = this.s.hygiene;
 		const body: HubNode[] = [];
 		if (h.loading) {
-			body.push(uiNode("shimmer", { key: "hygiene-loading", text: "Scanning memory banks (read-only)…" }));
+			body.push(uiNode("shimmer", { key: "hygiene-loading", text: "Scanning memory banks…" }));
 		}
 		if (h.error) {
 			body.push(uiText([span(h.error, "error")], { key: "hygiene-error" }));
 		}
-		const plan = h.plan;
-		if (plan) {
-			const total = Object.values(plan.counts.findings).reduce((a, b) => a + b, 0);
-			body.push(
-				uiText(
-					[
-						span(
-							`Scanned ${plan.counts.banks} bank${plan.counts.banks === 1 ? "" : "s"} and ${plan.counts.liveRows} live row${plan.counts.liveRows === 1 ? "" : "s"} · ${total} finding${total === 1 ? "" : "s"}`,
-							"muted",
-						),
-					],
-					{ key: "hygiene-summary" },
-				),
-			);
-			const cur = this.hygieneCurrent();
-			if (!cur) {
-				body.push(
-					uiText([span("All findings reviewed. Nothing else changed.", "muted")], { key: "hygiene-done-note" }),
-				);
-			} else {
-				const item = cur.item;
-				const kind = hygieneKindLabel(item.kind);
-				const retire = canRetireHygiene(item);
-				body.push(
-					uiText(
-						[span(`${cur.position} of ${cur.total} · ${kind}${item.auto ? " · safe to retire" : ""}`, "muted")],
-						{ key: "hygiene-pos" },
-					),
-				);
-				const kids: HubNode[] = [uiText([span(item.summary)], { key: "hygiene-text" })];
-				if (item.evidence) {
-					kids.push(uiText([span(item.evidence, "muted")], { key: "hygiene-evidence" }));
-				}
-				if (h.expanded === item.id) {
-					const detail: string[] = [];
-					if (item.bank) detail.push(`Bank: ${item.bank}`);
-					if (item.memoryId) detail.push(`Old row: ${item.memoryId}`);
-					if (item.proposal.action === "invalidate") {
-						detail.push(`Replacement: ${item.proposal.replacementId}`);
-						detail.push("Retire sets valid_until and superseded_by, then writes the full old content to sweeps.jsonl.");
-					} else if (item.proposal.action === "edit") {
-						detail.push(`Rule file: ${item.proposal.file}:${item.proposal.line}`);
-						detail.push("Rules stay manual. Nothing changes unless you edit the file.");
-					} else {
-						detail.push(
-							item.kind === "junk"
-								? "Fact-table rows are read-only in OMP. Report only."
-								: "Needs manual review. Nothing changes automatically.",
-						);
-					}
-					kids.push(uiText([span(detail.join("\n"), "muted")], { key: "hygiene-detail" }));
-				}
-				const buttons: HubNode[] = [];
-				if (retire) {
-					buttons.push(
-						uiButton("Retire", {
-							key: "hygiene-retire",
-							variant: "primary",
-							size: "sm",
-							disabled: h.loading,
-							actions: { click: "hygiene:retire" },
-						}),
-					);
-				}
-				buttons.push(
-					uiButton("Keep", {
-						key: "hygiene-keep",
+		const receipt = hygieneReceipt(h.retired.length, h.restored);
+		if (receipt) {
+			const parts: HubNode[] = [uiText([span(`🧹 ${receipt.text}`)], { key: "hygiene-receipt-text" })];
+			if (receipt.undo) {
+				parts.push(
+					uiButton("Undo", {
+						key: "hygiene-undo",
 						variant: "quiet",
 						size: "sm",
 						disabled: h.loading,
-						actions: { click: "hygiene:keep" },
+						actions: { click: "hygiene:undo" },
 					}),
-					uiButton(h.expanded === item.id ? "Hide" : "Edit", {
-						key: "hygiene-edit",
-						variant: "quiet",
-						size: "sm",
-						disabled: h.loading,
-						actions: { click: "hygiene:edit" },
-					}),
-				);
-				kids.push(uiRow(buttons, { key: "hygiene-buttons", gap: "xs", wrap: true, align: "center" }));
-				body.push(
-					uiNode(
-						"card",
-						{ key: "hygiene-card", head: `${kind}${retire ? "" : " · review only"}` },
-						kids,
-					),
 				);
 			}
-			if (h.applied.length > 0) {
+			body.push(uiRow(parts, { key: "hygiene-receipt", gap: "xs", align: "center" }));
+		}
+		const plan = h.plan;
+		if (plan) {
+			const cur = this.hygieneCurrent();
+			if (!cur) {
+				body.push(uiText([span("Nothing needs you.", "muted")], { key: "hygiene-done-note" }));
+			} else {
+				const item = cur.item;
+				const side = (label: string, text: string, key: string): HubNode =>
+					uiCol([uiText([span(label, "muted")], { key: `${key}-label` }), uiText([span(text)], { key: `${key}-text` })], {
+						key,
+						gap: "xs",
+						grow: 1,
+					});
 				body.push(
-					uiNode(
-						"section",
-						{ key: "hygiene-applied", head: "Retired this session" },
-						h.applied.map((summary, i) =>
-							uiText([span(`✓ ${summary}`)], { key: `hygiene-applied-${i}` }),
+					uiNode("card", { key: "hygiene-card", head: `${cur.position} of ${cur.total} · same key ${item.key}` }, [
+						uiRow([side("Old", item.oldText, "hygiene-old"), side("New", item.newText, "hygiene-new")], {
+							key: "hygiene-compare",
+							gap: "sm",
+							align: "start",
+						}),
+						uiRow(
+							[
+								uiButton("Retire", {
+									key: "hygiene-retire",
+									variant: "primary",
+									size: "sm",
+									disabled: h.loading,
+									actions: { click: "hygiene:retire" },
+								}),
+								uiButton("Keep", {
+									key: "hygiene-keep",
+									variant: "quiet",
+									size: "sm",
+									disabled: h.loading,
+									actions: { click: "hygiene:keep" },
+								}),
+							],
+							{ key: "hygiene-buttons", gap: "xs", align: "center" },
 						),
-					),
+					]),
 				);
 			}
 		}
