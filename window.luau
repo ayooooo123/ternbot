@@ -350,24 +350,15 @@ tern.command({
 			end)
 		end
 
-		-- Resolve focused paneId to the registered bot's stable browserProfile (fallback: ternbot-primary or pane-scoped)
-		if tern.runtime.os == "ios" then
-			openWithProfile("ternbot-primary", cx)
-			return
-		end
+		-- Resolve the focused pane to its own bot's profile. Without a roster (iOS has no
+		-- CLI, or the read failed) the bot is unknown: say so, never borrow Primary's profile.
 		table.insert(pendingBrowsers, function(parsed: any, rcx: WindowCx)
-			local profile = "ternbot-pane-" .. paneIdStr
-			if parsed and parsed.primary and tostring(parsed.primary.ternPane or "") == paneIdStr then
-				profile = "ternbot-primary"
-			elseif parsed and type(parsed.bots) == "table" then
-				for _, b in parsed.bots do
-					if tostring(b.ternPane or "") == paneIdStr then
-						profile = tostring(b.browserProfile or ("ternbot-" .. tostring(b.id or "bot")))
-						break
-					end
-				end
+			local profile = launch.browserProfile(parsed, paneIdStr)
+			if profile then
+				openWithProfile(profile, rcx)
+			else
+				rcx:toast("warning", "TernBot Browser unavailable", "Could not identify this bot, so no browser profile was opened.")
 			end
-			openWithProfile(profile, rcx)
 		end)
 		readRoster(cx, nil)
 	end,

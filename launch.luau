@@ -38,4 +38,23 @@ function M.phoneStart(found: boolean, opened: boolean, elapsedMs: number): "done
 	return "open"
 end
 
+-- The browser profile for a pane: Primary's pane gets Primary's, a bot's pane its own, any
+-- other pane a pane-scoped one. nil when there is no roster to tell which bot owns the pane.
+function M.browserProfile(roster: any, pane: string): string?
+	if type(roster) ~= "table" then
+		return nil
+	end
+	if type(roster.primary) == "table" and tostring(roster.primary.ternPane or "") == pane then
+		return "ternbot-primary"
+	end
+	if type(roster.bots) == "table" then
+		for _, b in roster.bots do
+			if tostring(b.ternPane or "") == pane then
+				return tostring(b.browserProfile or ("ternbot-" .. tostring(b.id or "bot")))
+			end
+		end
+	end
+	return "ternbot-pane-" .. pane
+end
+
 return M

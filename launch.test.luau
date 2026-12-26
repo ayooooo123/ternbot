@@ -30,4 +30,15 @@ eq(launch.isHubBlock("ternbot.hub"), true, "hub block")
 eq(launch.isHubBlock("browser"), false, "other block")
 eq(launch.isHubBlock(nil), false, "pty pane")
 
+-- Browser profiles: each bot gets its own, never Primary's; no roster means unavailable.
+local roster = {
+	primary = { ternPane = "1" },
+	bots = { { id = "scout", ternPane = "7" }, { id = "lab", ternPane = "9", browserProfile = "fixture-lab" } },
+}
+eq(launch.browserProfile(roster, "1"), "ternbot-primary", "primary pane")
+eq(launch.browserProfile(roster, "7"), "ternbot-scout", "bot default profile")
+eq(launch.browserProfile(roster, "9"), "fixture-lab", "bot registered profile")
+eq(launch.browserProfile(roster, "4"), "ternbot-pane-4", "unknown pane")
+eq(launch.browserProfile(nil, "7"), nil, "no roster (iOS)")
+
 print("launch tests passed")
