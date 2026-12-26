@@ -67,6 +67,20 @@ import type { TernBotAttachment, TernBotFeedItem, TernBotReceipt, TernBotTrace }
 const HOME = homedir();
 const CLI_PATH = join(import.meta.dir, "cli.ts");
 const STATE_PATH = join(TERNBOT_DIR, "runtime", "hub-state.json");
+
+/** The cursor one word left or right of `cursor`: past any spaces, then to the word's far edge. */
+function wordCursor(text: string, cursor: number, forward: boolean): number {
+	let i = cursor;
+	if (forward) {
+		while (i < text.length && /\s/.test(text[i]!)) i++;
+		while (i < text.length && !/\s/.test(text[i]!)) i++;
+	} else {
+		while (i > 0 && /\s/.test(text[i - 1]!)) i--;
+		while (i > 0 && !/\s/.test(text[i - 1]!)) i--;
+	}
+	return i;
+}
+
 // Tern's phone hold listener covers only the `main` region, so a long press in a
 // sheet (`layer`) fell through to Tern's pane menu (Kill, Restart…). A sheet's own
 // `menu` takes the press first.
@@ -1868,6 +1882,25 @@ export class TernBotHubApp {
 			} else {
 				void this.sendDraft();
 			}
+			return;
+		}
+
+		// Option/Alt word keys: Tern reports ESC b / ESC f as Alt+B / Alt+F, Option+arrows as Alt+Left / Alt+Right.
+		const word = ev.alt || ev.meta;
+		if (word && (ev.name === "b" || ev.name === "left")) {
+			target.cursor = wordCursor(target.text, target.cursor, false);
+			this.render();
+			return;
+		}
+		if (word && (ev.name === "f" || ev.name === "right")) {
+			target.cursor = wordCursor(target.text, target.cursor, true);
+			this.render();
+			return;
+		}
+		if (word && ev.name === "backspace") {
+			const next = utf16Splice(target.text, wordCursor(target.text, target.cursor, false), target.cursor, "");
+			setDraft(target, next.text, next.cursor);
+			this.render();
 			return;
 		}
 
