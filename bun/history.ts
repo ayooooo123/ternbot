@@ -10,11 +10,13 @@ const CHUNK = 1024 * 1024;
 const TEXT_MAX = 4096;
 /** One page reads at most this much, so a transcript full of tool output cannot freeze the Hub. */
 const PAGE_BYTES = 48 * 1024 * 1024;
+/** A longer line is tool output or a large image, not chat text; it is skipped without being held in memory. */
+const LINE_MAX = 8 * 1024 * 1024;
 
 export interface HistoryCursor {
 	target: Pick<TernBotFeedItem, "botId" | "author" | "icon" | "ternSession">;
 	/** Each transcript with the bytes not read yet and the rows read but not returned, oldest first. */
-	files: Array<{ path: string; end: number; rows: TernBotFeedItem[] }>;
+	files: Array<{ path: string; end: number; rows: TernBotFeedItem[]; skipping?: boolean }>;
 	seen: Set<string>;
 }
 
@@ -65,16 +67,40 @@ function rowFrom(line: Buffer, target: HistoryCursor["target"]): TernBotFeedItem
 
 /** Reads one more chunk of a transcript, backward; returns the bytes read. */
 function readBack(file: HistoryCursor["files"][number], target: HistoryCursor["target"]): number {
-	const fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+	let fd: number;
+	try {
+		fd = openSync(file.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+	} catch (err) {
+		if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+		file.end = 0; // deleted since the cursor opened; the other files still have history
+		return 0;
+	}
 	try {
 		if (file.end < 0) file.end = fstatSync(fd).size;
+		if (file.skipping) {
+			// Inside an oversized line: look for the newline before it.
+			const start = Math.max(0, file.end - CHUNK);
+			const buf = Buffer.allocUnsafe(file.end - start);
+			const got = readSync(fd, buf, 0, buf.length, start);
+			const nl = buf.subarray(0, got).lastIndexOf(10);
+			file.end = nl < 0 ? start : start + nl + 1;
+			file.skipping = nl < 0 && start > 0;
+			return got;
+		}
+		let total = 0;
 		// A line longer than the chunk needs a larger one.
 		for (let size = CHUNK; ; size *= 2) {
 			const start = Math.max(0, file.end - size);
 			const buf = Buffer.allocUnsafe(file.end - start);
 			const got = readSync(fd, buf, 0, buf.length, start);
+			total += got;
 			const from = start === 0 ? 0 : buf.indexOf(10) + 1;
-			if (start > 0 && (from === 0 || from >= got)) continue;
+			if (start > 0 && (from === 0 || from >= got)) {
+				if (size < LINE_MAX) continue;
+				file.end = start;
+				file.skipping = true;
+				return total;
+			}
 			const rows: TernBotFeedItem[] = [];
 			for (let at = from; at < got; ) {
 				const nl = buf.indexOf(10, at);
@@ -85,7 +111,7 @@ function readBack(file: HistoryCursor["files"][number], target: HistoryCursor["t
 			}
 			file.rows = rows.concat(file.rows);
 			file.end = start + from;
-			return got;
+			return total;
 		}
 	} finally {
 		closeSync(fd);

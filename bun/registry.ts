@@ -488,7 +488,7 @@ export function rememberReplies(sessionId: string, incoming: TernBotFeedItem[]):
 	const saved = loadThread(sessionId, "start");
 	const last = saved.at(-1);
 	const added = last ? incoming.filter(row => row.createdAt >= last.createdAt && !saved.some(x => x.id === row.id)) : incoming;
-	if (added.length) atomicWriteJson(threadPath(sessionId, "start"), saved.concat(added).slice(-THREAD_ROWS));
+	if (added.length) atomicWriteJson(threadPath(sessionId, "start"), trimThread(saved.concat(added)));
 }
 
 // `[from @hub]`, `[from @x]`, `[Forwarded from @x (hop=1)]` and a leading `From @x:` / `From @x.`.
@@ -511,9 +511,18 @@ export function messageSender(author: string, text: string): { from: string; bod
 	return { from, body };
 }
 
+/**
+ * The bot that sent a row, or null for the owner's own. The Hub gives each message it sends a full
+ * UUID as id; such a row is the owner's even when its words start with "From @x.".
+ */
+export function rowSender(row: Pick<TernBotFeedItem, "id" | "side" | "author" | "text">): ReturnType<typeof messageSender> {
+	if (row.side !== "end" || (/^[0-9a-f-]{36}$/i.test(row.id) && !row.author.startsWith("@"))) return null;
+	return messageSender(row.author, row.text);
+}
+
 /** A row the owner has no use for: a bot's message, or a reply with no word in it (a bare "." ends a turn). */
-export function isBotTraffic(row: Pick<TernBotFeedItem, "side" | "author" | "text" | "approval" | "attachments">): boolean {
-	if (row.side === "end") return messageSender(row.author, row.text) !== null;
+export function isBotTraffic(row: Pick<TernBotFeedItem, "id" | "side" | "author" | "text" | "approval" | "attachments">): boolean {
+	if (row.side === "end") return rowSender(row) !== null;
 	return !row.approval && !row.attachments?.length && /^[\s.…·-]*$/.test(row.text);
 }
 

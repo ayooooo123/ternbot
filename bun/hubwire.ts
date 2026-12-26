@@ -12,15 +12,46 @@ export const LINK_MAX_MS = 5000;
 const DUPLICATE_MS = 10 * 60_000;
 
 /**
- * Older transcript rows and the live feed as one thread, oldest first. The two name the same
- * message with different ids, so a match is the same side and text within ten minutes.
+ * Older transcript rows and the live feed as one thread, oldest first. Each feed row replaces at
+ * most one transcript row: the one with its id, else the nearest with the same side and text
+ * within ten minutes (the owner's messages have different ids in the two places).
  */
-export function mergeHistory<T extends { side: "start" | "end"; text: string; author: string; createdAt: string }>(older: T[], feed: T[]): T[] {
-	const key = (row: T) => `${row.side} ${(messageSender(row.author, row.text)?.body ?? row.text).trim().slice(0, 200)}`;
-	const times = new Map<string, number[]>();
-	for (const row of feed) times.set(key(row), [...(times.get(key(row)) ?? []), Date.parse(row.createdAt)]);
-	const extra = older.filter((row) => !times.get(key(row))?.some((t) => Math.abs(t - Date.parse(row.createdAt)) < DUPLICATE_MS));
-	return [...extra, ...feed].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+export function mergeHistory<T extends { id: string; side: "start" | "end"; text: string; author: string; createdAt: string }>(older: T[], feed: T[]): T[] {
+	const body = (row: T) => (messageSender(row.author, row.text)?.body ?? row.text).trim();
+	const left = new Set(older);
+	const ids = new Map(older.map((row) => [row.id, row]));
+	const unmatched = feed.filter((row) => {
+		const copy = ids.get(row.id);
+		return !copy || !left.delete(copy);
+	});
+	const byStart = new Map<string, T[]>();
+	const key = (row: T) => `${row.side} ${body(row).slice(0, 200)}`;
+	for (const row of left) {
+		const k = key(row);
+		const list = byStart.get(k);
+		if (list) list.push(row);
+		else byStart.set(k, [row]);
+	}
+	for (const row of unmatched) {
+		const text = body(row);
+		let best: T | undefined;
+		let gap = DUPLICATE_MS;
+		for (const copy of byStart.get(key(row)) ?? []) {
+			const away = Math.abs(Date.parse(copy.createdAt) - Date.parse(row.createdAt));
+			if (away < gap && left.has(copy) && sameText(text, body(copy))) {
+				best = copy;
+				gap = away;
+			}
+		}
+		if (best) left.delete(best);
+	}
+	return [...left, ...feed].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+/** Equal, or one is the other cut at a storage limit (600 characters in old feeds, 4096 in history). */
+function sameText(a: string, b: string): boolean {
+	const [short, long] = a.length < b.length ? [a, b] : [b, a];
+	return short === long || (short.length >= 590 && long.startsWith(short));
 }
 
 /** Delay before reconnect attempt `attempt` (0-based): 250 ms doubling to 5 s. */

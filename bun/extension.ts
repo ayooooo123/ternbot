@@ -660,20 +660,21 @@ const modelName = (m: ModelRef): string => `${m.provider}/${m.id}`;
  * reads who it is from its own session file. The env is set again too: the bot's shell commands
  * (`cli.ts send`) sign with it, and without it they would speak as the owner.
  */
-export function restoreIdentityEnv(argv: string[]): boolean {
-	if (process.env.TERNBOT_ROLE) return false;
+function restoredIdentity(argv: string[]): ReturnType<typeof identityForSessionFile> {
+	if (process.env.TERNBOT_ROLE) return null;
 	const at = argv.findIndex((a) => /^--(restore|resume|session)(=|$)/.test(a));
 	const file = at < 0 ? undefined : argv[at]!.includes("=") ? argv[at]!.slice(argv[at]!.indexOf("=") + 1) : argv[at + 1];
-	if (!file?.endsWith(".jsonl")) return false;
-	const who = identityForSessionFile(loadRegistry(), file);
-	if (!who) return false;
-	process.env.TERNBOT_ROLE = who.role;
-	process.env.TERNBOT_BOT_ID = who.botId;
-	return true;
+	return file?.endsWith(".jsonl") ? identityForSessionFile(loadRegistry(), file) : null;
 }
 
-export default function ternbotExtension(pi: ExtensionAPI) {
-	const restored = restoreIdentityEnv(process.argv);
+export default async function ternbotExtension(pi: ExtensionAPI) {
+	const found = restoredIdentity(process.argv);
+	// Role tools register below, so a second copy of a live bot must learn that it is one first.
+	const restored = found !== null && !(await sendBotIpc(found.botId, { type: "ping" }, 1500)).ok;
+	if (restored) {
+		process.env.TERNBOT_ROLE = found.role;
+		process.env.TERNBOT_BOT_ID = found.botId;
+	}
 	const roleEnv = process.env.TERNBOT_ROLE;
 	let role: "primary" | "bot" | null =
 		roleEnv === "primary" || roleEnv === "bot" ? roleEnv : null;

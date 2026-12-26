@@ -77,11 +77,66 @@ console.log(JSON.stringify([t[0].text, t.length, t.at(-1).text]));`);
 test("a feed row and its transcript copy show once; the same words on another day stay", () => {
 	const texts = child(`
 const { mergeHistory } = await import(${JSON.stringify(join(DIR, "hubwire.ts"))});
-const row = (author, text, createdAt, side = "end") => ({ author, text, createdAt, side });
+let n = 0;
+const row = (author, text, createdAt, side = "end") => ({ id: "r" + n++, author, text, createdAt, side });
 const older = [row("You", "yes", "2026-01-01T00:00:00.000Z"), row("You", "yes", "2026-01-02T00:00:05.000Z"), row("You", "[from @infra] up", "2026-01-02T00:01:00.000Z")];
 const feed = [row("You", "yes", "2026-01-02T00:00:00.000Z"), row("@infra → @primary", "up", "2026-01-02T00:01:01.000Z")];
 console.log(JSON.stringify(mergeHistory(older, feed).map((r) => r.createdAt)));`);
 	expect(texts).toEqual(["2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z", "2026-01-02T00:01:01.000Z"]);
+});
+
+test("a feed row replaces one transcript row only: repeated words and long shared openings stay", () => {
+	const out = child(`
+const { mergeHistory } = await import(${JSON.stringify(join(DIR, "hubwire.ts"))});
+const row = (id, text, sec, side = "end") => ({ id, author: "You", text, createdAt: new Date(Date.UTC(2026, 0, 1) + sec * 1000).toISOString(), side });
+const long = "x".repeat(300);
+const ids = (o, f) => mergeHistory(o, f).map((r) => r.id);
+console.log(JSON.stringify([
+	ids([row("t1", "yes", 0), row("t2", "yes", 120)], [row("f2", "yes", 119)]),
+	ids([row("t1", long + "a", 0), row("t2", long + "b", 10)], [row("f2", long + "b", 9)]),
+	ids([row("a", "same", 0, "start"), row("b", "same", 5, "start")], [row("a", "same", 4, "start")]),
+	ids([row("t1", "y".repeat(4096), 0, "start")], [row("f1", "y".repeat(600), 1, "start")]),
+]));`);
+	expect(out).toEqual([["t1", "f2"], ["t1", "f2"], ["a", "b"], ["f1"]]);
+});
+
+test("a line over the size limit is skipped, and a deleted transcript does not block the rest", () => {
+	const dir = join(home, ".omp/agent/sessions/ternbot/huge");
+	mkdirSync(dir, { recursive: true });
+	const head = JSON.stringify({ type: "session", id: OLD });
+	const first = join(dir, `2026-01-01T00-00-00-000Z_${OLD}.jsonl`);
+	const gone = join(dir, `2026-01-02T00-00-00-000Z_${NEW}.jsonl`);
+	writeFileSync(first, `${[head, msg(1, "user", "before"), msg(2, "user", "z".repeat(20_000_000)), msg(3, "user", "after")].join("\n")}\n`);
+	writeFileSync(gone, `${[JSON.stringify({ type: "session", id: NEW, continuationOf: OLD }), msg(4, "user", "lost")].join("\n")}\n`);
+	const out = child(`
+const { rmSync } = await import("node:fs");
+const { openHistory, olderPage } = await import(${JSON.stringify(join(DIR, "history.ts"))});
+const alloc = Buffer.allocUnsafe; let max = 0;
+Buffer.allocUnsafe = (n) => { max = Math.max(max, n); return alloc(n); };
+const c = openHistory(${JSON.stringify(OLD)}, { botId: "huge", author: "H", icon: "", ternSession: "" });
+rmSync(${JSON.stringify(gone)});
+let texts = [], done = false;
+for (let i = 0; !done && i < 20; i++) { const p = olderPage(c); texts = [...p.rows.map((r) => r.text), ...texts]; done = p.done; }
+console.log(JSON.stringify([texts, done, max <= 8 * 1024 * 1024]));`);
+	expect(out).toEqual([["before", "after"], true, true]);
+});
+
+test("the owner's Hub message that opens like a bot's stays the owner's", () => {
+	const out = child(`
+const { isBotTraffic } = await import(${JSON.stringify(join(DIR, "registry.ts"))});
+const row = (id, author) => isBotTraffic({ id, side: "end", author, text: "From @infra. Please investigate" });
+const uuid = crypto.randomUUID();
+console.log(JSON.stringify([row(uuid, "You → @primary"), row("1a2b3c4d", "You → @primary"), row(uuid, "@infra → @primary")]));`);
+	expect(out).toEqual([false, true, true]);
+});
+
+test("quiet replies never push a real reply out through the older-extension path", () => {
+	const out = child(`
+const { rememberReplies, loadThread } = await import(${JSON.stringify(join(DIR, "registry.ts"))});
+const row = (n, text) => ({ id: "q" + n, botId: "primary", author: "Primary", icon: "", side: "start", ternSession: "", text, createdAt: new Date(Date.UTC(2026, 0, 1) + n * 1000).toISOString() });
+rememberReplies("s2", [row(0, "real"), ...Array.from({ length: 40 }, (_, i) => row(i + 1, "."))]);
+console.log(JSON.stringify([loadThread("s2", "start")[0].text, loadThread("s2", "start").length]));`);
+	expect(out).toEqual(["real", 13]);
 });
 
 test("only bot-sent rows and replies without a word count as bot traffic", () => {
@@ -120,6 +175,17 @@ console.log(JSON.stringify({ tools: ["stay_quiet", "bot_message", "draft_for_app
 process.exit(0);`, ["--restore", newFile]);
 	// bot_forward belongs to specialists only.
 	expect(out).toEqual({ tools: ["stay_quiet", "bot_message", "draft_for_approval", "bot_spawn"], shell: "primary primary", before: ["p/one", 3], set: [true, "p/two"], bad: false });
+});
+
+test("a second copy of a live bot gets no role tools and no identity", () => {
+	const out = child(`
+const { startBotSocketServer } = await import(${JSON.stringify(join(DIR, "ipc.ts"))});
+startBotSocketServer("primary", async () => ({ ok: true, botId: "primary" }), () => {});
+await new Promise((r) => setTimeout(r, 200));
+${HOST}
+console.log(JSON.stringify([tools.includes("stay_quiet"), tools.includes("bot_spawn"), process.env.TERNBOT_ROLE || ""]));
+process.exit(0);`, ["--restore", newFile]);
+	expect(out).toEqual([false, false, ""]);
 });
 
 test("a chat that is not the bot's session gets no role", () => {

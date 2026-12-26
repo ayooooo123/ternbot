@@ -50,7 +50,7 @@ import {
 	removeSend,
 	setLink,
 } from "./live.ts";
-import { isBotTraffic, isPidAlive, listLiveRuntimes, loadRegistry, messageSender, readRuntimeRecord, RUNTIME_DIR, TERNBOT_DIR } from "./registry.ts";
+import { isBotTraffic, isPidAlive, listLiveRuntimes, loadRegistry, readRuntimeRecord, rowSender, RUNTIME_DIR, TERNBOT_DIR } from "./registry.ts";
 import { buildSnapshot, inspectTernAsync, type TernView } from "./snapshot.ts";
 import { connect, type Key, Node, type Session, type ViewInput } from "@stencil-hq/tern";
 import {
@@ -911,8 +911,8 @@ export class TernBotHubApp {
 	private resumeToken = "";
 	/** The last nodes of each message in the thread, with the values they were built from. */
 	private messageMemo = new Map<string, { sig: unknown[]; nodes: HubNode[] }>();
-	/** Messages older than the feed, for the open chat; empty until the owner asks. */
-	private older: { botId: string; cursor: HistoryCursor; rows: FeedItem[]; done: boolean } | null = null;
+	/** History the owner opened for a chat: transcript `rows`, and `aged` feed rows that left the feed since. */
+	private older: { botId: string; cursor: HistoryCursor; rows: FeedItem[]; aged: FeedItem[]; done: boolean } | null = null;
 	/** Messages other bots sent to this one are hidden until the owner asks. */
 	private showBotMessages = false;
 	/** Models the bot in the Manage sheet can use; null until it answers. */
@@ -1225,12 +1225,12 @@ export class TernBotHubApp {
 		if (!sessionId) return;
 		if (this.older?.botId !== id) {
 			const target = { botId: id, author: bot?.name ?? "Primary", icon: bot?.icon ?? "✨", ternSession: "" };
-			this.older = { botId: id, cursor: openHistory(sessionId, target), rows: [], done: false };
+			this.older = { botId: id, cursor: openHistory(sessionId, target), rows: [], aged: [], done: false };
 		}
 		const older = this.older;
 		const feed = this.s.feed.filter((f) => f.botId === id);
 		// The first pages can repeat the feed; read on until the owner sees something new.
-		const visible = () => mergeHistory(older.rows, feed).filter((r) => this.showBotMessages || !isBotTraffic(r)).length;
+		const visible = () => mergeHistory(older.rows, [...older.aged, ...feed]).filter((r) => this.showBotMessages || !isBotTraffic(r)).length;
 		const before = visible();
 		try {
 			for (let i = 0; i < 5 && !older.done && visible() < before + 10; i++) {
@@ -1242,6 +1242,10 @@ export class TernBotHubApp {
 			this.s.lastError = `Older messages could not be read: ${err instanceof Error ? err.message : String(err)}`;
 		}
 		this.render();
+	}
+
+	private modelError(error: string | undefined, fallback: string): string {
+		return error === "unknown request type" ? "This bot runs older code. Its model can be changed here after its next restart." : error ?? fallback;
 	}
 
 	private async loadModels(): Promise<void> {
@@ -1256,7 +1260,7 @@ export class TernBotHubApp {
 			botId,
 			models,
 			provider: (res.model ?? models[0] ?? "").split("/")[0]!,
-			...(res.ok ? {} : { error: res.error === "unknown request type" ? "This bot runs older code. Its model can be changed here after its next restart." : res.error ?? "No answer" }),
+			...(res.ok ? {} : { error: this.modelError(res.error, "No answer") }),
 		};
 		this.render();
 	}
@@ -1267,7 +1271,7 @@ export class TernBotHubApp {
 		if (this.unmounted) return;
 		if (this.picker?.botId === botId) {
 			const { error: _, ...rest } = this.picker;
-			this.picker = res.ok ? rest : { ...rest, error: res.error ?? "The model did not change" };
+			this.picker = res.ok ? rest : { ...rest, error: this.modelError(res.error, "The model did not change") };
 		}
 		await this.refreshSnapshot(true);
 	}
@@ -1442,7 +1446,7 @@ export class TernBotHubApp {
 		// Rows that leave the feed stay in an opened history, or a gap would grow between the two.
 		if (this.older?.botId === requestedFor && this.s.feedFor === requestedFor) {
 			const kept = new Set(feed.map((f) => f.id));
-			this.older.rows.push(...this.s.feed.filter((f) => f.botId === requestedFor && !kept.has(f.id)));
+			this.older.aged = [...this.older.aged, ...this.s.feed.filter((f) => f.botId === requestedFor)].filter((f) => !kept.has(f.id));
 		}
 		this.s.feed = feed;
 		this.s.live = p.live && typeof p.live === "object" ? (p.live as HubState["live"]) : null;
@@ -2754,7 +2758,7 @@ export class TernBotHubApp {
 		let previous: string | null = null;
 		const older = this.older?.botId === this.s.selected ? this.older : null;
 		const feed = this.s.feed.filter((item) => item.botId === this.s.selected);
-		const shown = older ? mergeHistory(older.rows, feed) : feed;
+		const shown = older ? mergeHistory(older.rows, [...older.aged, ...feed]) : feed;
 		let botMessages = 0;
 		const views = new Map<string, ReceiptView>();
 		for (const item of shown) if (item.side === "end" && item.receipt) views.set(item.id, item.receipt);
@@ -2778,7 +2782,7 @@ export class TernBotHubApp {
 		const memoNext = new Map<string, { sig: unknown[]; nodes: HubNode[] }>();
 		for (const shownItem of shown) {
 			// A message another bot sent sits on the bot side under that bot's badge, not as "You".
-			const sender = shownItem.side === "end" ? messageSender(shownItem.author, shownItem.text) : null;
+			const sender = rowSender(shownItem);
 			if (isBotTraffic(shownItem)) {
 				botMessages += 1;
 				if (!this.showBotMessages) continue;
