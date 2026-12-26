@@ -575,6 +575,29 @@ export function catchupRows(c: Catchup, showAll: boolean): { rows: CatchupItem[]
 	return { rows, hidden: total - rows.length, collapsed, summary: parts.join(" · ") };
 }
 
+/** Header icon for the catch-up card; hygiene uses HYGIENE_ICON so the two never share a glyph. */
+export const CATCHUP_ICON = "inbox";
+export const HYGIENE_ICON = "memory";
+
+/** What a row's Open does: follow the linked PR or page, else jump to the bot's chat. */
+export type CatchupOpen = { kind: "url"; href: string } | { kind: "bot"; botId: string };
+
+export function catchupOpenTarget(item: CatchupItem): CatchupOpen {
+	return item.sourceUrl ? { kind: "url", href: item.sourceUrl } : { kind: "bot", botId: item.botId };
+}
+
+/** Rows grouped by bot, newest bot first, newest item first within a bot. */
+export function catchupByBot(rows: CatchupItem[]): Array<{ botId: string; project: string; items: CatchupItem[] }> {
+	const groups = new Map<string, { botId: string; project: string; items: CatchupItem[] }>();
+	const newest = [...rows].sort((a, b) => b.sourceAt.localeCompare(a.sourceAt));
+	for (const it of newest) {
+		const g = groups.get(it.botId);
+		if (g) g.items.push(it);
+		else groups.set(it.botId, { botId: it.botId, project: it.project, items: [it] });
+	}
+	return [...groups.values()];
+}
+
 const REPORT_RE = /^\[from @hub\] \[from @([A-Za-z0-9_-]+)\]/;
 let logCache: { path: string; size: number; mtimeMs: number; log: PrimaryLog } | null = null;
 

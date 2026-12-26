@@ -2,7 +2,18 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Catchup, type CatchupItem, type CatchupThread, catchupRows, computeCatchup, readPrimaryLog } from "./catchup.ts";
+import {
+	CATCHUP_ICON,
+	type Catchup,
+	type CatchupItem,
+	type CatchupThread,
+	catchupByBot,
+	catchupOpenTarget,
+	catchupRows,
+	computeCatchup,
+	HYGIENE_ICON,
+	readPrimaryLog,
+} from "./catchup.ts";
 import type { TernBotFeedItem } from "./types.ts";
 
 const NOW = new Date("2026-03-10T12:00:00Z");
@@ -18,6 +29,36 @@ function thread(botId: string, items: TernBotFeedItem[], state = "idle", activit
 }
 
 const all = (c: Catchup) => [...c.needs, ...c.dropped, ...c.moving, ...c.done];
+
+describe("catch-up Open and layout", () => {
+	const row = (botId: string, sourceAt: string, extra: Partial<CatchupItem> = {}): CatchupItem => ({
+		key: `${botId}-${sourceAt}`,
+		fingerprint: "f",
+		kind: "done",
+		botId,
+		project: botId,
+		sourceId: "s",
+		sourceAt,
+		text: `${botId}: x`,
+		...extra,
+	});
+
+	test("Open goes to the bot chat, or to the linked URL", () => {
+		expect(catchupOpenTarget(row("alpha", at(5)))).toEqual({ kind: "bot", botId: "alpha" });
+		expect(catchupOpenTarget(row("alpha", at(5), { sourceUrl: "https://example.test/pr/1" }))).toEqual({ kind: "url", href: "https://example.test/pr/1" });
+	});
+
+	test("rows group by bot, newest first", () => {
+		const groups = catchupByBot([row("a", at(30)), row("b", at(10)), row("a", at(5)), row("b", at(60))]);
+		expect(groups.map((g) => g.botId)).toEqual(["a", "b"]);
+		expect(groups[0].items.map((i) => i.sourceAt)).toEqual([at(5), at(30)]);
+		expect(groups[1].items.map((i) => i.sourceAt)).toEqual([at(10), at(60)]);
+	});
+
+	test("catch-up and hygiene icons differ", () => {
+		expect(CATCHUP_ICON).not.toBe(HYGIENE_ICON);
+	});
+});
 const LONG = "The widget build finished cleanly and all checks passed on the test branch.";
 
 describe("dropped: answer not passed on", () => {
