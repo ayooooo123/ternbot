@@ -25,7 +25,6 @@ const base = {
 	on: (e, f) => (handlers[e] ??= []).push(f),
 	registerCommand: (name, opts) => (commands[name] = opts),
 	sendMessage: (m) => cards.push(m.content),
-	// Like OMP: a sent prompt starts a user message in the session.
 	// Like OMP: a prompt starts a turn (before_agent_start, then its message_start); a steer only lands.
 	sendUserMessage: (c, o) =>
 		setTimeout(async () => {

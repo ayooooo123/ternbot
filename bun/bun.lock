@@ -1,0 +1,14 @@
+{
+  "lockfileVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "ternbot",
+      "dependencies": {
+        "@stencil-hq/tern": "1.0.3",
+      },
+    },
+  },
+  "packages": {
+    "@stencil-hq/tern": ["@stencil-hq/tern@1.0.3", "", {}, "sha512-ohL/6SkMPDQlfZ7B5StkHvjmzvE4dCts8wl3UbHHF7axCi/4zibryIyjc51dZwRVCUnZVoRXZ6dRIfqZPBYmoA=="],
+  }
+}
