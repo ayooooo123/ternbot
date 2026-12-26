@@ -41,6 +41,7 @@ import { sendBotIpc, subscribeBot } from "./ipc.ts";
 import { deriveRows, evaluate, wakeText } from "./ledger.ts";
 import type { BotHealth, LedgerState } from "./ledger-types.ts";
 import { probeProofs, readBotHealth } from "./probes.ts";
+import { wakeResearch } from "./release-wake.ts";
 import { loadLedgerState, loadPromises, saveLedgerState } from "./promises.ts";
 import {
 	applyBotEvent,
@@ -1084,6 +1085,7 @@ export class TernBotHubApp {
 	private ledgerMem?: LedgerState;
 
 	/** Promise ledger watcher: probe proofs read-only, wake Primary once per change (information only). */
+	private nextReleaseCheck = 0;
 	private async ledgerTick(): Promise<void> {
 		if (this.ledgerBusy || this.unmounted) return;
 		this.ledgerBusy = true;
@@ -1125,6 +1127,14 @@ export class TernBotHubApp {
 					// Drop this tick's wake event too, so the retry is scored once.
 					const i = state.events.findLastIndex((e) => e.at === nowIso && e.kind === w.kind && e.rowId === w.rowId && e.botId === w.botId);
 					if (i >= 0) state.events.splice(i, 1);
+				}
+			}
+			if (now.getTime() >= this.nextReleaseCheck && ghCalls.length < 20 && this.s.bots.some(b => b.id === "ternbot-research")) {
+				this.nextReleaseCheck = now.getTime() + 3600_000;
+				try {
+					await wakeResearch(TERNBOT_DIR, ghCalls, now, async args => (await execCli(args, 45_000)).ok);
+				} catch (err) {
+					logLedgerOnce("release watcher", err);
 				}
 			}
 			this.ledgerMem = state;
