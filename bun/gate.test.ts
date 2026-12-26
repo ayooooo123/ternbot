@@ -27,6 +27,8 @@ test('observe records no command text; enforce accepts only a card decision, onc
 	const log = readFileSync(join(f.root, 'gate.jsonl'), 'utf8');
 	expect(log).toContain('merge');
 	expect(log).not.toContain(command);
+	const observed = JSON.parse(log.trim());
+	expect([observed.bot, observed.session, observed.kind, observed.wouldBlock]).toEqual(['worker', 'thread', 'merge', true]);
 	f.config('enforce');
 	expect(f.run()?.block).toBe(true);
 	decide(f.root, f.card, 'send');

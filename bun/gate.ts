@@ -154,7 +154,7 @@ export function checkGate(root: string, bot: string, session: string, action: Ac
 			return;
 		}
 		if (observe) {
-			appendFileSync(join(root,'gate.jsonl'), JSON.stringify({ at:new Date().toISOString(), bot, kind, target, wouldBlock:true })+'\n', {mode:0o600});
+			appendFileSync(join(root,'gate.jsonl'), JSON.stringify({ at:new Date().toISOString(), bot, session, kind, target, wouldBlock:true })+'\n', {mode:0o600});
 			return;
 		}
 	} catch {
