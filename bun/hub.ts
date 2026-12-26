@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, type FSWatcher, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
+import { existsSync, type FSWatcher, mkdirSync, readFileSync, realpathSync, renameSync, statSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import {
 	formatByteSize,
 	listRecentAttachableFiles,
@@ -622,6 +622,36 @@ function targetCwd(s: HubState): string {
 	if (bot?.cwd) return bot.cwd;
 	if (s.primary?.cwd) return s.primary.cwd;
 	return HOME;
+}
+
+const MEDIA_LINK_RE = /\[[^\]]*\]\(<?([^)\s>]+\.(?:mp4|mov|webm|mkv|m4v|mp3|m4a|wav|ogg|flac))>?\)/gi;
+
+/**
+ * Local audio and video files a reply links to, resolved against the bot's
+ * folder. Only files inside that folder count, so a reply cannot pull in
+ * other paths. Tern opens a Markdown link as a file, which reads a video as
+ * text; a `media` node plays it instead.
+ */
+export function mediaLinks(text: string, cwd: string): string[] {
+	let root: string;
+	try {
+		root = realpathSync(cwd);
+	} catch {
+		return [];
+	}
+	const out: string[] = [];
+	for (const m of text.matchAll(MEDIA_LINK_RE)) {
+		const raw = m[1]!;
+		if (/^[a-z][a-z0-9+.-]*:/i.test(raw) && !raw.startsWith("file://")) continue;
+		const p = normalizePathCandidate(raw, cwd);
+		if (!p) continue;
+		try {
+			const real = realpathSync(p);
+			if (!(real === root || real.startsWith(root + sep)) || !statSync(real).isFile()) continue;
+			if (!out.includes(real)) out.push(real);
+		} catch {}
+	}
+	return out;
 }
 
 function splitShellTokens(raw: string): string[] {
@@ -2577,6 +2607,11 @@ class TernBotHubApp {
 					if (node) msgChildren.push(node);
 				}
 				msgChildren.push(uiMd(parts[0]!));
+				if (item.side === "start") {
+					for (const [n, path] of mediaLinks(item.text, targetCwd(this.s)).entries()) {
+						msgChildren.push(uiNode("media", { key: `media-${item.id}-${n}`, path, max: { h: "16lines" } }));
+					}
+				}
 			}
 			if (msgChildren.length === (avatarId ? 1 : 0)) {
 				msgChildren.push(uiMd("(empty message)"));
