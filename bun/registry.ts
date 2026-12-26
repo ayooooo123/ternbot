@@ -488,7 +488,55 @@ export function rememberReplies(sessionId: string, incoming: TernBotFeedItem[]):
 	const saved = loadThread(sessionId, "start");
 	const last = saved.at(-1);
 	const added = last ? incoming.filter(row => row.createdAt >= last.createdAt && !saved.some(x => x.id === row.id)) : incoming;
-	if (added.length) atomicWriteJson(threadPath(sessionId, "start"), saved.concat(added).slice(-12));
+	if (added.length) atomicWriteJson(threadPath(sessionId, "start"), trimThread(saved.concat(added)));
+}
+
+// `[from @hub]`, `[from @x]`, `[Forwarded from @x (hop=1)]` and a leading `From @x:` / `From @x.`.
+const SENDER_PREFIX = /^\s*(?:\[from @([\w-]+)\]|\[Forwarded from @([\w-]+)(?: \(hop=\d+\))?\]|From @([\w-]+)\s*(?::|—|-|\.|,)\s)\s*/;
+
+/**
+ * Who really sent an owner-side ("end") thread row: the bot named by the author
+ * (`@x → @y`) or by the outermost non-hub `[from @x]` prefix, else the owner (null).
+ * `body` drops every leading sender prefix; stored text stays unchanged.
+ */
+export function messageSender(author: string, text: string): { from: string; body: string } | null {
+	let from = /^@([\w-]+) →/.exec(author)?.[1] ?? null;
+	let body = text;
+	for (let m = SENDER_PREFIX.exec(body); m; m = SENDER_PREFIX.exec(body)) {
+		const id = m[1] ?? m[2] ?? m[3]!;
+		if (!from && id !== "hub") from = id;
+		body = body.slice(m[0].length);
+	}
+	if (!from || from === "hub") return null;
+	return { from, body };
+}
+
+/**
+ * The bot that sent a row, or null for the owner's own. The Hub gives each message it sends a full
+ * UUID as id; such a row is the owner's even when its words start with "From @x.".
+ */
+export function rowSender(row: Pick<TernBotFeedItem, "id" | "side" | "author" | "text">): ReturnType<typeof messageSender> {
+	if (row.side !== "end" || (/^[0-9a-f-]{36}$/i.test(row.id) && !row.author.startsWith("@"))) return null;
+	return messageSender(row.author, row.text);
+}
+
+/** A row the owner has no use for: a bot's message, or a reply with no word in it (a bare "." ends a turn). */
+export function isBotTraffic(row: Pick<TernBotFeedItem, "id" | "side" | "author" | "text" | "approval" | "attachments">): boolean {
+	if (row.side === "end") return rowSender(row) !== null;
+	return !row.approval && !row.attachments?.length && /^[\s.…·-]*$/.test(row.text);
+}
+
+/** Rows kept per side of a chat; older ones are read from the transcript (history.ts). */
+const THREAD_ROWS = 30;
+
+/** The newest rows, counting bot messages apart so a busy bot never pushes out the owner's own. */
+function trimThread(rows: TernBotFeedItem[]): TernBotFeedItem[] {
+	let owner = 0;
+	let bots = 0;
+	return rows
+		.toReversed()
+		.filter((row) => (isBotTraffic(row) ? ++bots <= 12 : ++owner <= THREAD_ROWS))
+		.reverse();
 }
 
 export function appendFeedItem(
@@ -506,6 +554,6 @@ export function appendFeedItem(
 		createdAt: new Date().toISOString(),
 	};
 	list.push(entry);
-	atomicWriteJson(file, list.slice(-12));
+	atomicWriteJson(file, trimThread(list));
 	return entry;
 }

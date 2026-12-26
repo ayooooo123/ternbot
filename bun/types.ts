@@ -68,6 +68,8 @@ export interface TernBotRuntimeRecord {
 	threadSessionId?: string;
 	/** Code version the running extension loaded (install.sh's VERSION). */
 	version?: string;
+	/** `provider/id` the session uses now. */
+	model?: string;
 	updatedAt: string;
 }
 
@@ -95,6 +97,10 @@ export type TernBotIpcRequest =
 	}
 	| { type: "stop"; from: string; reason?: string }
 	| { type: "sleep"; from: string }
+	/** The models this bot can switch to, and the one it uses. */
+	| { type: "models" }
+	/** Switch this bot's session to `model` (`provider/id`). */
+	| { type: "set_model"; from: string; model: string }
 	/** Restart on the same session to load new code: now when quiet, else after the current turn. */
 	| { type: "reload"; from: string };
 
@@ -156,6 +162,10 @@ export interface TernBotIpcResponse {
 	/** `ping`/`status`: code version the bot loaded. */
 	version?: string;
 	accepted?: { clientId: string; queued: boolean };
+	/** `models`/`set_model`: the model in use. */
+	model?: string;
+	/** `models` only: every `provider/id` with credentials. */
+	models?: string[];
 }
 
 export type TernBotWorkPhase = "queued" | "thinking" | "tools" | "writing";

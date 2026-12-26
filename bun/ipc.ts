@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { ensureDirs, socketPathFor } from "./registry.ts";
@@ -8,6 +9,35 @@ export interface BotSocketHandle {
 	/** Re-binds the socket if its path was externally unlinked; never overwrites another holder's inode. */
 	ensureListening: () => boolean;
 	close: () => void;
+}
+
+const claims = new Map<string, Database>();
+
+/**
+ * Lets one process at a time be a bot, from before its start-up until its socket closes, so a busy
+ * bot that misses a ping is never replaced. SQLite holds the file lock, which the system drops if
+ * the process dies.
+ */
+export function claimBot(botId: string): boolean {
+	if (claims.has(botId)) return true;
+	ensureDirs();
+	let db: Database | undefined;
+	try {
+		db = new Database(`${socketPathFor(botId)}.lock`);
+		// Not EXCLUSIVE: there two simultaneous starts can block each other, and neither gets the lock.
+		db.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
+		claims.set(botId, db);
+		return true;
+	} catch {
+		db?.close();
+		return false;
+	}
+}
+
+/** The socket's `close` calls this; call it directly only for a claim that got no socket. */
+export function releaseBot(botId: string): void {
+	claims.get(botId)?.close();
+	claims.delete(botId);
 }
 
 export function startBotSocketServer(
@@ -134,17 +164,20 @@ export function startBotSocketServer(
 			} catch {
 				// Path already gone; safe to close server.
 			}
-			if (replaced) return;
-			try {
-				server?.close();
-			} catch {
-				// ignore
+			if (!replaced) {
+				try {
+					server?.close();
+				} catch {
+					// ignore
+				}
+				try {
+					rmSync(socketPath, { force: true });
+				} catch {
+					// ignore
+				}
 			}
-			try {
-				rmSync(socketPath, { force: true });
-			} catch {
-				// ignore
-			}
+			// Last: the next process may bind this path as soon as it holds the lock.
+			releaseBot(botId);
 		},
 	};
 }
