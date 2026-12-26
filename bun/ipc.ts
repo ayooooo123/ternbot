@@ -152,7 +152,6 @@ export function startBotSocketServer(
 		socketPath,
 		ensureListening,
 		close: () => {
-			releaseBot(botId);
 			closed = true;
 			clearInterval(healTimer);
 			// Bun's net.Server.close() unconditionally unlinks the bound path.
@@ -165,17 +164,20 @@ export function startBotSocketServer(
 			} catch {
 				// Path already gone; safe to close server.
 			}
-			if (replaced) return;
-			try {
-				server?.close();
-			} catch {
-				// ignore
+			if (!replaced) {
+				try {
+					server?.close();
+				} catch {
+					// ignore
+				}
+				try {
+					rmSync(socketPath, { force: true });
+				} catch {
+					// ignore
+				}
 			}
-			try {
-				rmSync(socketPath, { force: true });
-			} catch {
-				// ignore
-			}
+			// Last: the next process may bind this path as soon as it holds the lock.
+			releaseBot(botId);
 		},
 	};
 }
