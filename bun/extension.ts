@@ -725,6 +725,9 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 	let turn = newTurn();
 	// Hub messages the model has read this run; they get ✅ when it ends.
 	let seenIds: string[] = [];
+	let turnReplied = false;
+	let turnError: { model?: string; errorMessage: string } | undefined;
+	let continuingRetry = false;
 	let phase: TernBotWorkPhase | undefined;
 	let deltaBuf = "";
 	let deltaTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1361,6 +1364,11 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 	pi.on("agent_start", async (_event, ctx) => {
 		quietTurn = false;
 		quietReact = undefined;
+		if (!continuingRetry) {
+			turnReplied = false;
+			turnError = undefined;
+		}
+		continuingRetry = false;
 		if (role && isMainSession && ctx?.agent?.kind !== "sub") {
 			flushDelta();
 			turn = newTurn(turn.unseen);
@@ -1418,10 +1426,23 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 		const msgId = turn.msgId;
 		if (event?.message?.role === "assistant") {
 			flushDelta();
+			const assistantErr =
+				event.message.stopReason === "error" &&
+				typeof event.message.errorMessage === "string" &&
+				event.message.errorMessage.trim()
+					? {
+						model: [asString(event.message.provider), asString(event.message.model)].filter(Boolean).join("/") || undefined,
+						errorMessage: event.message.errorMessage.trim(),
+					}
+					: undefined;
+			if (assistantErr) turnError = assistantErr;
 			// A streamed bubble whose message turned out not public, or whose run chose
 			// silence (stay_quiet), is withdrawn.
-			if (text && !quietTurn) emit({ type: "reply_done", msgId: msgId ?? crypto.randomUUID().slice(0, 8), text });
-			else if (msgId && deltaStarted) emit({ type: "reply_done", msgId, text: "", dropped: true });
+			if (text && !quietTurn) {
+				turnReplied = true;
+				turnError = undefined;
+				emit({ type: "reply_done", msgId: msgId ?? crypto.randomUUID().slice(0, 8), text });
+			} else if (msgId && deltaStarted) emit({ type: "reply_done", msgId, text: "", dropped: true });
 			turn.msgId = undefined;
 			turn.text = "";
 			deltaStarted = false;
@@ -1468,7 +1489,57 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 		else writeTrace(ctx);
 	});
 
-	pi.on("agent_end", async (_event, ctx) => {
+	pi.on("auto_retry_start", (_event, ctx) => {
+		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		continuingRetry = true;
+		updateTitleAndRuntime(ctx, "working", "switching model / retrying");
+		setPhase("thinking", "switching model / retrying");
+	});
+
+	pi.on("auto_retry_end", (event, ctx) => {
+		if (!role || !isMainSession || ctx?.agent?.kind === "sub") return;
+		continuingRetry = false;
+		if (event?.success === true) {
+			turnError = undefined;
+			return;
+		}
+		const finalError = typeof event?.finalError === "string" ? event.finalError.trim() : "";
+		if (finalError) turnError = { ...turnError, errorMessage: finalError };
+	});
+
+	pi.on("agent_end", async (event, ctx) => {
+		// OMP sets willContinue when auto-retry or model fallback is continuing this turn.
+		// Stay working and keep seenIds until the retried turn actually settles.
+		if (event?.willContinue === true) {
+			continuingRetry = true;
+			return;
+		}
+		if (!turnError && Array.isArray(event?.messages)) {
+			const last = [...event.messages].reverse().find((m: { role?: unknown }) => m?.role === "assistant") as
+				| { stopReason?: unknown; errorMessage?: unknown; provider?: unknown; model?: unknown }
+				| undefined;
+			if (last?.stopReason === "error" && typeof last.errorMessage === "string" && last.errorMessage.trim()) {
+				turnError = {
+					model: [asString(last.provider), asString(last.model)].filter(Boolean).join("/") || undefined,
+					errorMessage: last.errorMessage.trim(),
+				};
+			}
+		}
+		const failedTurn = !turnReplied && !quietTurn && turnError !== undefined;
+		// The owner never sees provider errors in a chat: the message gets ⚠️ and the detail goes to a file.
+		if (turnError && role && isMainSession && ctx?.agent?.kind !== "sub") {
+			const line = {
+				at: new Date().toISOString(),
+				botId: role === "primary" ? "primary" : botId,
+				model: turnError.model,
+				error: turnError.errorMessage.replace(/\s+/g, " ").slice(0, 500),
+			};
+			try {
+				appendFileSync(join(TERNBOT_DIR, "model-errors.jsonl"), `${JSON.stringify(line)}\n`, { mode: 0o600 });
+			} catch {
+				// A full disk must not stop the turn from ending.
+			}
+		}
 		updateTitleAndRuntime(ctx, "idle");
 		// A steer the harness dropped (abort, error) is still in the inbox with nothing queued: send it
 		// again, but only once the session is idle, or the "prompt" would go in as a steer without the persona.
@@ -1481,14 +1552,17 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 			replayInbox(ctx);
 		};
 		setTimeout(() => replayWhenIdle(0), 0);
-		raiseReceipts(ctx, "done");
+		if (!failedTurn) raiseReceipts(ctx, "done");
 		for (const clientId of seenIds) {
 			emit({ type: "reaction", clientId, emoji: "👀", on: false, by: "harness" });
-			emit({ type: "reaction", clientId, emoji: "✅", on: true, by: "harness" });
+			emit({ type: "reaction", clientId, emoji: failedTurn ? "⚠️" : "✅", on: true, by: "harness" });
 			// Harness-owned: it lands at turn end, past the Hub's 3 s window for live model reactions.
-			if (quietReact) emit({ type: "reaction", clientId, emoji: quietReact, on: true, by: "harness" });
+			if (!failedTurn && quietReact) emit({ type: "reaction", clientId, emoji: quietReact, on: true, by: "harness" });
 		}
 		seenIds = [];
+		turnReplied = false;
+		turnError = undefined;
+		continuingRetry = false;
 		// One 🧹 receipt row for the correction sweep, when this run logged any action.
 		if (sweepSummaries.length > 0) {
 			const reg = loadRegistry(ctx?.cwd);
