@@ -66,12 +66,14 @@ function rowFrom(line: Buffer, target: HistoryCursor["target"]): TernBotFeedItem
 	return text ? { ...base, author: `You → @${target.botId}`, side: "end", text: text.slice(0, TEXT_MAX) } : null;
 }
 
-/** The chat row of a line too long to parse, from its first bytes: omp writes the text before any image. */
+/**
+ * The owner's message in a line too long to parse, from its first bytes: omp writes the text before
+ * any image. A bot's reply stays out, because what marks it as hidden can sit past the cut.
+ */
 function rowFromHead(head: string, target: HistoryCursor["target"]): TernBotFeedItem | null {
 	const field = (name: string) => new RegExp(`"${name}":"((?:[^"\\\\]|\\\\.)*)`).exec(head)?.[1];
-	const role = /"message":\{"role":"(user|assistant)"/.exec(head)?.[1];
 	const raw = field("text") ?? field("content");
-	if (!role || raw === undefined) return null;
+	if (!head.includes('"message":{"role":"user"') || raw === undefined) return null;
 	let text: string;
 	try {
 		// The cut can fall inside a \u escape.
@@ -79,7 +81,7 @@ function rowFromHead(head: string, target: HistoryCursor["target"]): TernBotFeed
 	} catch {
 		return null;
 	}
-	return rowFrom(Buffer.from(JSON.stringify({ type: "message", id: field("id"), timestamp: field("timestamp"), message: { role, content: text } })), target);
+	return rowFrom(Buffer.from(JSON.stringify({ type: "message", id: field("id"), timestamp: field("timestamp"), message: { role: "user", content: text } })), target);
 }
 
 /** Reads one more chunk of a transcript, backward; returns the bytes read. */

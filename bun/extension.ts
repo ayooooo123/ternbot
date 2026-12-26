@@ -677,6 +677,13 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 		process.env.TERNBOT_ROLE = found.role;
 		process.env.TERNBOT_BOT_ID = found.botId;
 	}
+	/** This session turned out not to be the restored bot: free the bot for the one that is. */
+	const dropRestored = () => {
+		if (!restored || socketHandle) return;
+		releaseBot(found.botId);
+		delete process.env.TERNBOT_ROLE;
+		delete process.env.TERNBOT_BOT_ID;
+	};
 	const roleEnv = process.env.TERNBOT_ROLE;
 	let role: "primary" | "bot" | null =
 		roleEnv === "primary" || roleEnv === "bot" ? roleEnv : null;
@@ -1213,6 +1220,7 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 		if (ctx?.agent?.kind === "sub" && !countedSubagent) {
 			countedSubagent = true;
 			subagentCounter.live++;
+			dropRestored();
 			return;
 		}
 		activeCtx = ctx;
@@ -1232,21 +1240,23 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 					releaseBot(candidate.botId);
 					role = null;
 					botId = "";
-					if (restored) {
-						delete process.env.TERNBOT_ROLE;
-						delete process.env.TERNBOT_BOT_ID;
-					}
+					dropRestored();
 				} else if (!role) {
 					({ role, botId } = candidate);
 				}
 			}
 		}
+		if (!isMainSession) dropRestored();
 		if (!role || !isMainSession) return;
 
 		const reg = loadRegistry(ctx?.cwd);
 		const myId = role === "primary" ? "primary" : botId;
-		socketHandle = startBotSocketServer(myId, handleIpc, onSubscribe);
-		setTimeout(() => releaseBot(myId), 1000).unref?.();
+		try {
+			socketHandle = startBotSocketServer(myId, handleIpc, onSubscribe);
+		} catch (err) {
+			releaseBot(myId);
+			throw err;
+		}
 		updateTitleAndRuntime(ctx, "idle");
 		// Not now: a wake --prompt starts its turn right after start-up and would collide with a
 		// replayed prompt. Wait until start-up is over; a busy session replays at agent_end.

@@ -108,6 +108,7 @@ test("a line over the size limit keeps its text in bounded memory, and a deleted
 	const gone = join(dir, `2026-01-02T00-00-00-000Z_${NEW}.jsonl`);
 	writeFileSync(first, `${[head, msg(1, "user", "before"), msg(2, "toolResult", "z".repeat(20_000_000)),
 		JSON.stringify({ type: "message", id: "img", timestamp: at(2), message: { role: "user", content: [{ type: "text", text: "[from @hub] see \"this\"\npicture" }, { type: "image", data: "A".repeat(20_000_000) }], attribution: "user" } }),
+		msg(2, "assistant", "h".repeat(20_000_000), { stopReason: "aborted" }),
 		msg(3, "user", "after")].join("\n")}\n`);
 	writeFileSync(gone, `${[JSON.stringify({ type: "session", id: NEW, continuationOf: OLD }), msg(4, "user", "lost")].join("\n")}\n`);
 	const out = child(`
@@ -193,6 +194,32 @@ process.exit(0);`);
 	expect(outs.filter((o) => o[0] && o[1] === "primary")).toHaveLength(1);
 	expect(outs.filter((o) => !o[0] && o[1] === "")).toHaveLength(3);
 }, 20_000);
+
+test("a live bot whose socket does not answer keeps its identity; closing it frees the bot", () => {
+	const out = child(`
+const { claimBot, startBotSocketServer } = await import(${JSON.stringify(join(DIR, "ipc.ts"))});
+claimBot("primary");
+const handle = startBotSocketServer("primary", () => new Promise(() => {}), () => {});
+await Bun.sleep(1500);
+const file = ${JSON.stringify(join(home, "copy.ts"))};
+await Bun.write(file, ${JSON.stringify(`${HOST}
+console.log(JSON.stringify([tools.includes("stay_quiet"), process.env.TERNBOT_ROLE || ""]));
+process.exit(0);`)});
+const copy = async () => JSON.parse((await new Response(Bun.spawn(["bun", file, "--restore", ${JSON.stringify(newFile)}], { stdout: "pipe" }).stdout).text()).trim().split("\\n").at(-1));
+const during = await copy();
+handle.close();
+console.log(JSON.stringify([during, await copy()]));
+process.exit(0);`);
+	expect(out).toEqual([[false, ""], [true, "primary"]]);
+}, 20_000);
+
+test("a restored process that only starts a subagent frees the bot", () => {
+	const out = child(`${HOST.replace('kind: "main"', 'kind: "sub"')}
+const probe = Bun.spawnSync(["bun", "-e", 'const { claimBot } = await import(${JSON.stringify(join(DIR, "ipc.ts"))}); console.log(claimBot("primary"))']).stdout.toString().trim();
+console.log(JSON.stringify([probe, process.env.TERNBOT_ROLE || ""]));
+process.exit(0);`, ["--restore", newFile]);
+	expect(out).toEqual(["true", ""]);
+});
 
 test("the model does not change while the bot is working", () => {
 	const out = child(`${HOST}

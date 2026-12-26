@@ -14,8 +14,9 @@ export interface BotSocketHandle {
 const claims = new Map<string, Database>();
 
 /**
- * Lets one process at a time start up as a bot, so two copies cannot both find its socket silent
- * and both take it. SQLite holds the file lock, which the system drops if the process dies.
+ * Lets one process at a time be a bot, from before its start-up until its socket closes, so a busy
+ * bot that misses a ping is never replaced. SQLite holds the file lock, which the system drops if
+ * the process dies.
  */
 export function claimBot(botId: string): boolean {
 	if (claims.has(botId)) return true;
@@ -23,7 +24,8 @@ export function claimBot(botId: string): boolean {
 	let db: Database | undefined;
 	try {
 		db = new Database(`${socketPathFor(botId)}.lock`);
-		db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
+		// Not EXCLUSIVE: there two simultaneous starts can block each other, and neither gets the lock.
+		db.exec("PRAGMA busy_timeout = 0; BEGIN IMMEDIATE");
 		claims.set(botId, db);
 		return true;
 	} catch {
@@ -32,7 +34,7 @@ export function claimBot(botId: string): boolean {
 	}
 }
 
-/** Call once the socket answers, or when the claim is not used. */
+/** The socket's `close` calls this; call it directly only for a claim that got no socket. */
 export function releaseBot(botId: string): void {
 	claims.get(botId)?.close();
 	claims.delete(botId);
@@ -150,6 +152,7 @@ export function startBotSocketServer(
 		socketPath,
 		ensureListening,
 		close: () => {
+			releaseBot(botId);
 			closed = true;
 			clearInterval(healTimer);
 			// Bun's net.Server.close() unconditionally unlinks the bound path.
