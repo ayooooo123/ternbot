@@ -24,9 +24,8 @@ describe("messageSender", () => {
 });
 import {
 	approvalReply,
-	canRetireHygiene,
-	hygieneKindLabel,
 	hygieneQueue,
+	hygieneReceipt,
 	linkDecision,
 	messageSender,
 	approvalStates,
@@ -171,11 +170,13 @@ describe("live turn render model", () => {
 describe("hygiene cards", () => {
 	const item = (over: Partial<HygieneItem> = {}): HygieneItem => ({
 		id: "h1",
-		kind: "replaced",
 		auto: false,
 		bank: "bank-a",
-		summary: "summary",
-		proposal: { action: "invalidate", oldId: "old", replacementId: "new" },
+		key: "k",
+		oldId: "old",
+		newId: "new",
+		oldText: "old text",
+		newText: "new text",
 		...over,
 	});
 
@@ -185,20 +186,10 @@ describe("hygiene cards", () => {
 		expect(hygieneQueue(null, {})).toEqual([]);
 	});
 
-	test("only a same-bank invalidate with a distinct replacement can retire", () => {
-		expect(canRetireHygiene(item())).toBe(true);
-		expect(canRetireHygiene(item({ bank: undefined }))).toBe(false);
-		expect(canRetireHygiene(item({ proposal: { action: "invalidate", oldId: "same", replacementId: "same" } }))).toBe(false);
-		expect(canRetireHygiene(item({ proposal: { action: "review" } }))).toBe(false);
-		expect(canRetireHygiene(item({ proposal: { action: "edit", file: ".omp/agent/AGENTS.md", line: 1 } }))).toBe(false);
-	});
-
-	test("kind labels match the Hub cards", () => {
-		expect(hygieneKindLabel("replaced")).toBe("Replaced");
-		expect(hygieneKindLabel("dead")).toBe("Dead");
-		expect(hygieneKindLabel("rule-drift")).toBe("Rule drift");
-		expect(hygieneKindLabel("junk")).toBe("Junk");
-		expect(hygieneKindLabel("bloat")).toBe("Insights");
+	test("receipt offers Undo while retired facts remain, then reports the restore", () => {
+		expect(hygieneReceipt(0, 0)).toBeNull();
+		expect(hygieneReceipt(2, 0)).toEqual({ text: "Retired 2 outdated facts", undo: true });
+		expect(hygieneReceipt(0, 1)).toEqual({ text: "Restored 1 outdated fact", undo: false });
 	});
 });
 

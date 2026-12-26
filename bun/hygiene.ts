@@ -1,54 +1,49 @@
 import { Database } from "bun:sqlite";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { TERNBOT_DIR } from "./registry.ts";
 
-/** Same cap as the persona insights block in extension.ts. */
-export const INSIGHTS_MAX = 4000;
-const BLOAT_FRACTION = 0.85;
-/** Phrases that usually mean a stored fact or rule is out of date. */
-const NEGATION_RE =
-	/\b(is down|are down|offline|permanently down|no longer|do not use|do not send|don't use|never use|was cancelled|was canceled|was removed|is disabled|was dropped|cannot|can't|is not|are not)\b/i;
-/** Subjects a sentence marks dead or removed: an uppercase name (3+ letters) near a negation phrase. */
-const SUBJECT_TOKEN = "([A-Z][A-Z0-9]{2,})\\b";
-const NEGATION_WORDS = /(is down|are down|offline|permanently down|no longer|was cancelled|was canceled|was removed|is disabled|was dropped)/i;
-const SUBJECT_STOP = new Set([
-	"MUST", "NEVER", "ONLY", "ALSO", "THEN", "THIS", "THAT", "WITH", "FROM", "WHEN", "EACH", "EVERY",
-	"CLI", "API", "URL", "HTTP", "HTTPS", "JSON", "WASM", "GPU", "CPU", "RAM", "SSD", "README", "AGENTS", "TODO",
-	"AND", "THE", "FOR", "NOT", "USE", "ALL", "ANY", "ARE", "BUT", "CAN", "FOR", "HAS", "NOW", "ONE", "OUR",
-	"OUT", "SEE", "SET", "TOO", "TWO", "WAS", "WAY", "WHO", "WHY", "YES", "YET", "ADD", "RUN", "SEND", "READ",
+/** Longest fact text a hygiene card carries. */
+const TEXT_MAX = 600;
+/** Owner choices that survive rescans: item ids the owner kept (or restored with Undo). */
+export const KEEP_FILE = "hygiene-keep.json";
+/** Words too common to say two facts share a subject. */
+const STOP_WORDS = new Set([
+	"the", "and", "for", "are", "was", "with", "from", "that", "this", "use", "not", "but", "has", "have",
+	"its", "into", "only", "when", "then", "than", "now", "first", "also", "via", "per", "all", "any",
 ]);
-const RULE_VERB_RE =
-	/\b(use|read|relay|profile|host|run|ssh|prefer|deploy|rely|check|ask|before|connect|point)\b/i;
+/** Share of the shorter fact's words the other must contain to count as the same subject. */
+const SAME_SUBJECT_OVERLAP = 0.5;
 
-export type HygieneKind = "replaced" | "dead" | "rule-drift" | "junk" | "bloat";
-
-export type HygieneProposal =
-	| { action: "invalidate"; oldId: string; replacementId: string }
-	| { action: "edit"; file: string; line: number }
-	| { action: "review" };
-
+/**
+ * One same-key pair: an older live fact and the newest live fact with the same `key:` in one bank.
+ * `id` is stable across scans (bank, old row, new row), so a Keep still matches after a rescan.
+ */
 export interface HygieneItem {
 	id: string;
-	kind: HygieneKind;
-	/** True only for an exact key match where an older row loses to a newer live row in the same bank. */
+	/** True when both texts share a subject, so the Hub's scan step retires the older one without asking. */
 	auto: boolean;
-	bank?: string;
-	memoryId?: string;
-	key?: string;
-	file?: string;
-	line?: number;
-	summary: string;
-	evidence?: string;
-	proposal: HygieneProposal;
+	bank: string;
+	key: string;
+	oldId: string;
+	newId: string;
+	oldText: string;
+	newText: string;
 }
 
 export interface HygienePlan {
 	generatedAt: string;
 	scope: { banks: string[]; sinceDays?: number; bot?: string; cwd?: string };
-	counts: { banks: number; liveRows: number; findings: Record<HygieneKind, number> };
+	counts: { banks: number; liveRows: number; sameKey: number; kept: number };
 	items: HygieneItem[];
+}
+
+export interface RetiredFact {
+	bank: string;
+	oldId: string;
+	newId: string;
+	key: string;
 }
 
 export interface ScanOptions {
@@ -58,8 +53,6 @@ export interface ScanOptions {
 	bot?: string;
 	cwd?: string;
 	sinceDays?: number;
-	checkPrs?: boolean;
-	ghResolver?: (repo: string, pr: number) => string | null;
 	now?: Date;
 }
 
@@ -83,23 +76,24 @@ function parseKey(content: string): { key?: string; asOf?: string } {
 	return m ? { key: m[1], asOf: m[2] } : {};
 }
 
-/** Uppercase names (3+ chars) that a negation phrase turns dead in this sentence. */
-function negationSubjects(text: string): string[] {
-	const out = new Set<string>();
-	// Keep IPv4 dots from looking like sentence breaks.
-	const flat = text.replace(/\s+/g, " ").replace(/(\d)\.(?=\d)/g, "$1_");
-	const patterns = [
-		new RegExp(`${SUBJECT_TOKEN}[^.!?]{0,60}?${NEGATION_WORDS.source}`, "gi"),
-		new RegExp(`(?:no longer (?:has|have|uses?|exists?)|do not (?:use|send|propose|relay)|don't use|never use|avoid)[^.!?]{0,40}?${SUBJECT_TOKEN}`, "gi"),
-		new RegExp(`${SUBJECT_TOKEN}[^.!?]{0,40}?no longer`, "gi"),
-	];
-	for (const re of patterns) {
-		for (const m of flat.matchAll(re)) {
-			const token = [...m].slice(1).find((g) => typeof g === "string" && /^[A-Z][A-Z0-9]{2,}$/.test(g));
-			if (token && !SUBJECT_STOP.has(token)) out.add(token);
-		}
-	}
-	return [...out];
+function subjectWords(content: string): Set<string> {
+	const body = content.replace(/^key:.*$/im, "");
+	const words = body.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [];
+	return new Set(words.filter((w) => !STOP_WORDS.has(w)));
+}
+
+/**
+ * Same-key facts refer to the same thing when at least half the shorter text's content words
+ * (3+ letters, outside a small stop list, `key:` line ignored) also appear in the other text,
+ * or when either text has no words beyond its key line. Anything else is a reused key: the owner decides.
+ */
+export function sameSubject(oldText: string, newText: string): boolean {
+	const a = subjectWords(oldText);
+	const b = subjectWords(newText);
+	if (a.size === 0 || b.size === 0) return true;
+	let shared = 0;
+	for (const w of a) if (b.has(w)) shared++;
+	return shared / Math.min(a.size, b.size) >= SAME_SUBJECT_OVERLAP;
 }
 
 function isLive(validUntil: string | null | undefined, now: Date): boolean {
@@ -133,32 +127,6 @@ function readLiveRows(db: Database, now: Date, since?: Date): LiveRow[] {
 	return out.sort(newerFirst);
 }
 
-function transcriptMentions(db: Database, key: string): number {
-	try {
-		const row = db
-			.query("SELECT COUNT(*) AS n FROM working_memory WHERE source = 'coding-agent-transcript' AND content LIKE ?")
-			.get(`%${key}%`) as { n: number } | null;
-		return row?.n ?? 0;
-	} catch {
-		return 0;
-	}
-}
-
-function defaultGhResolver(repo: string, pr: number): string | null {
-	try {
-		const out = Bun.spawnSync(["gh", "pr", "view", String(pr), "--repo", repo, "--json", "state"], {
-			stdout: "pipe",
-			stderr: "ignore",
-			timeout: 5000,
-		});
-		if (out.exitCode !== 0) return null;
-		const state = (JSON.parse(out.stdout.toString()) as { state?: string }).state;
-		return typeof state === "string" ? state.toUpperCase() : null;
-	} catch {
-		return null;
-	}
-}
-
 /** The cwd a bot runs in, from bots.json in the TernBot folder. */
 function readBotCwd(ternbotDir: string, botId: string): string | undefined {
 	try {
@@ -182,7 +150,29 @@ function listBankFiles(banksDir: string): Array<{ name: string; path: string }> 
 	return out;
 }
 
-/** Scans live memory banks read-only and returns findings plus a plan. Never writes anything. */
+export function hygieneItemId(bank: string, oldId: string, newId: string): string {
+	return `${bank}:${oldId}:${newId}`;
+}
+
+/** Item ids the owner kept; a missing or broken file means none. */
+export function readKept(ternbotDir: string = TERNBOT_DIR): Set<string> {
+	try {
+		const data = JSON.parse(readFileSync(join(ternbotDir, KEEP_FILE), "utf8")) as { kept?: unknown };
+		return new Set(Array.isArray(data.kept) ? data.kept.filter((k): k is string => typeof k === "string") : []);
+	} catch {
+		return new Set();
+	}
+}
+
+/** Records Keep for these item ids so later scans skip them. */
+export function keepHygiene(ids: string[], ternbotDir: string = TERNBOT_DIR): void {
+	const kept = readKept(ternbotDir);
+	for (const id of ids) kept.add(id);
+	mkdirSync(ternbotDir, { recursive: true });
+	writeFileSync(join(ternbotDir, KEEP_FILE), `${JSON.stringify({ version: 1, kept: [...kept].sort() }, null, 2)}\n`);
+}
+
+/** Scans live memory banks read-only for same-key pairs the owner has not kept. Never writes anything. */
 export function scanHygiene(opts: ScanOptions = {}): HygienePlan {
 	const home = opts.home ?? homedir();
 	const banksDir = opts.banksDir ?? join(home, ".omp/agent/memories/mnemopi/banks");
@@ -198,12 +188,11 @@ export function scanHygiene(opts: ScanOptions = {}): HygienePlan {
 	}
 	const allBanks = listBankFiles(banksDir);
 	const banks = filterBank ? allBanks.filter((b) => b.name === filterBank) : allBanks;
+	const keptIds = readKept(ternbotDir);
 	const items: HygieneItem[] = [];
 	let liveRows = 0;
-	const add = (item: Omit<HygieneItem, "id">) => {
-		items.push({ id: `h${items.length + 1}`, ...item });
-	};
-	const subjectFacts = new Map<string, { content: string; bank: string; id: string; stamp: string }>();
+	let sameKey = 0;
+	let kept = 0;
 
 	for (const bank of banks) {
 		let db: Database;
@@ -215,128 +204,30 @@ export function scanHygiene(opts: ScanOptions = {}): HygienePlan {
 		try {
 			const rows = readLiveRows(db, now, since);
 			liveRows += rows.length;
-
-			// Replaced, exact key: safe to retire the older row automatically.
 			const byKey = new Map<string, LiveRow[]>();
 			for (const row of rows) {
 				if (!row.key) continue;
 				(byKey.get(row.key) ?? byKey.set(row.key, []).get(row.key)!).push(row);
 			}
-			const handled = new Set<string>();
 			for (const [key, group] of byKey) {
-				if (group.length < 2) continue;
 				const [newest, ...older] = group;
-				const mentions = transcriptMentions(db, key);
 				for (const old of older) {
-					handled.add(old.id);
-					add({
-						kind: "replaced",
-						auto: true,
+					sameKey++;
+					const id = hygieneItemId(bank.name, old.id, newest!.id);
+					if (keptIds.has(id)) {
+						kept++;
+						continue;
+					}
+					items.push({
+						id,
+						auto: sameSubject(old.content, newest!.content),
 						bank: bank.name,
-						memoryId: old.id,
 						key,
-						summary: `Same key \`${key}\`: replace older row ${old.id.slice(0, 8)} with newer ${newest!.id.slice(0, 8)}`,
-						evidence: (old.content.split("\n")[0] ?? "").slice(0, 160) + (mentions ? ` · key appears in ${mentions} transcript rows` : ""),
-						proposal: { action: "invalidate", oldId: old.id, replacementId: newest!.id },
+						oldId: old.id,
+						newId: newest!.id,
+						oldText: old.content.slice(0, TEXT_MAX),
+						newText: newest!.content.slice(0, TEXT_MAX),
 					});
-				}
-			}
-
-			// Replaced, conflicting topic: rows about a subject a newer fact marks dead, with opposite polarity; needs a tap.
-			const subjectSet = new Set<string>();
-			for (const row of rows) for (const subject of negationSubjects(row.content)) subjectSet.add(subject);
-			for (const subject of subjectSet) {
-				const tokenRe = new RegExp(`\\b${subject}\\b`);
-				const group = rows.filter((r) => tokenRe.test(r.content));
-				if (group.length < 2) continue;
-				const [newest, ...others] = group;
-				const newestNeg = NEGATION_RE.test(newest!.content);
-				for (const old of others) {
-					if (old.id === newest!.id || handled.has(old.id)) continue;
-					if (NEGATION_RE.test(old.content) === newestNeg) continue;
-					handled.add(old.id);
-					add({
-						kind: "replaced",
-						auto: false,
-						bank: bank.name,
-						memoryId: old.id,
-						summary: `Conflicting rows about ${subject}: newer ${newest!.id.slice(0, 8)} may replace ${old.id.slice(0, 8)}`,
-						evidence: old.content.replace(/\s+/g, " ").slice(0, 160),
-						proposal: { action: "invalidate", oldId: old.id, replacementId: newest!.id },
-					});
-				}
-			}
-
-			// Dead: a row that cites an explicit owner/repo#N pull request that is merged or closed.
-			if (opts.checkPrs) {
-				const resolver = opts.ghResolver ?? defaultGhResolver;
-				for (const row of rows) {
-					for (const m of row.content.matchAll(/\b([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)\b/g)) {
-						const state = resolver(m[1]!, Number(m[2]));
-						if (state !== "MERGED" && state !== "CLOSED") continue;
-						add({
-							kind: "dead",
-							auto: false,
-							bank: bank.name,
-							memoryId: row.id,
-							summary: `Row cites ${m[1]}#${m[2]} (${state.toLowerCase()}); it may be dead`,
-							evidence: row.content.replace(/\s+/g, " ").slice(0, 160),
-							proposal: { action: "review" },
-						});
-						break;
-					}
-				}
-			}
-
-			// Junk: fact-table rows with no real subject, and instruction fragments.
-			let factCount = 0;
-			const factExamples: string[] = [];
-			try {
-				const facts = db.query("SELECT id, key, value FROM memoria_facts").all() as Array<{ id: number; key?: string | null; value?: string | null }>;
-				for (const f of facts) {
-					const key = (f.key ?? "").trim();
-					const value = (f.value ?? "").trim();
-					if (key && value.length >= 3) continue;
-					factCount++;
-					if (factExamples.length < 3) factExamples.push(`fact#${f.id}: ${JSON.stringify(value.slice(0, 40))}`);
-				}
-			} catch {
-				// Old bank without fact tables.
-			}
-			let instrCount = 0;
-			const instrExamples: string[] = [];
-			try {
-				const instr = db.query("SELECT id, instruction FROM memoria_instructions WHERE active = 1").all() as Array<{ id: number; instruction?: string | null }>;
-				for (const r of instr) {
-					const text = (r.instruction ?? "").trim();
-					if (text.length >= 12 && /[\p{L}\p{N}]{2,}/u.test(text)) continue;
-					instrCount++;
-					if (instrExamples.length < 3) instrExamples.push(`instr#${r.id}: ${JSON.stringify(text.slice(0, 40))}`);
-				}
-			} catch {
-				// Old bank without instruction table.
-			}
-			if (factCount > 0 || instrCount > 0) {
-				const parts: string[] = [];
-				if (factCount > 0) parts.push(`${factCount} junk fact row${factCount === 1 ? "" : "s"}`);
-				if (instrCount > 0) parts.push(`${instrCount} instruction fragment${instrCount === 1 ? "" : "s"}`);
-				add({
-					kind: "junk",
-					auto: false,
-					bank: bank.name,
-					summary: parts.join(" and ") + " (fact tables are read-only in OMP; report only)",
-					evidence: [...factExamples, ...instrExamples].join("; ").slice(0, 240),
-					proposal: { action: "review" },
-				});
-			}
-
-			for (const row of rows) {
-				for (const subject of negationSubjects(row.content)) {
-					const stamp = row.asOf ?? row.timestamp ?? "";
-					const prev = subjectFacts.get(subject);
-					if (!prev || stamp > prev.stamp) {
-						subjectFacts.set(subject, { content: row.content, bank: bank.name, id: row.id, stamp });
-					}
 				}
 			}
 		} finally {
@@ -344,73 +235,6 @@ export function scanHygiene(opts: ScanOptions = {}): HygienePlan {
 		}
 	}
 
-	// Rule drift: a rule line in AGENTS.md or rules/*.md names a subject that a newer
-	// live fact marks dead or replaced.
-	const ruleFiles: string[] = [];
-	const agentsPath = join(home, ".omp/agent/AGENTS.md");
-	if (existsSync(agentsPath)) ruleFiles.push(agentsPath);
-	const rulesDir = join(home, ".omp/agent/rules");
-	if (existsSync(rulesDir)) {
-		for (const name of readdirSync(rulesDir).sort()) {
-			if (name.endsWith(".md")) ruleFiles.push(join(rulesDir, name));
-		}
-	}
-	const seenDrift = new Set<string>();
-	for (const file of ruleFiles) {
-		let lines: string[];
-		try {
-			lines = readFileSync(file, "utf8").split("\n");
-		} catch {
-			continue;
-		}
-		const rel = relative(home, file) || basename(file);
-		for (let i = 0; i < lines.length; i++) {
-			const line = lines[i]!;
-			if (!line.trim() || !RULE_VERB_RE.test(line)) continue;
-			for (const [subject, fact] of subjectFacts) {
-				if (!new RegExp(`\\b${subject}\\b`).test(line)) continue;
-				const dedupe = `${rel}:${i + 1}:${subject}`;
-				if (seenDrift.has(dedupe)) continue;
-				seenDrift.add(dedupe);
-				add({
-					kind: "rule-drift",
-					auto: false,
-					file: rel,
-					line: i + 1,
-					summary: `Still names ${subject}, which a newer fact contradicts`,
-					evidence: fact.content.replace(/\s+/g, " ").slice(0, 160),
-					proposal: { action: "edit", file: rel, line: i + 1 },
-				});
-				break;
-			}
-		}
-	}
-
-	// Bloat: an insights file near the 4,000-char cap.
-	const insightsDir = join(ternbotDir, "insights");
-	if (existsSync(insightsDir)) {
-		for (const name of readdirSync(insightsDir).sort()) {
-			if (!name.endsWith(".md")) continue;
-			const path = join(insightsDir, name);
-			try {
-				if (!statSync(path).isFile()) continue;
-				const len = readFileSync(path, "utf8").trim().length;
-				if (len < INSIGHTS_MAX * BLOAT_FRACTION) continue;
-				add({
-					kind: "bloat",
-					auto: false,
-					file: relative(home, path) || join("insights", name),
-					summary: `insights/${name} is ${len} of ${INSIGHTS_MAX} chars; merge or move lines out`,
-					proposal: { action: "review" },
-				});
-			} catch {
-				// Unreadable file: skip.
-			}
-		}
-	}
-
-	const findings: Record<HygieneKind, number> = { replaced: 0, dead: 0, "rule-drift": 0, junk: 0, bloat: 0 };
-	for (const item of items) findings[item.kind]++;
 	return {
 		generatedAt: now.toISOString(),
 		scope: {
@@ -419,9 +243,36 @@ export function scanHygiene(opts: ScanOptions = {}): HygienePlan {
 			...(opts.bot ? { bot: opts.bot } : {}),
 			...(opts.cwd ? { cwd: opts.cwd } : {}),
 		},
-		counts: { banks: banks.length, liveRows, findings },
+		counts: { banks: banks.length, liveRows, sameKey, kept },
 		items,
 	};
+}
+
+/**
+ * The Hub's scan step: scans, then retires every auto item (each retire writes its full old text
+ * to sweeps.jsonl). Returns the remaining asks plus what was retired, for the receipt row.
+ */
+export function sweepHygiene(opts: ScanOptions = {}): HygienePlan & { retired: RetiredFact[] } {
+	const plan = scanHygiene(opts);
+	const retired: RetiredFact[] = [];
+	const asks: HygieneItem[] = [];
+	for (const item of plan.items) {
+		const res = item.auto
+			? applyHygieneRetire({
+					home: opts.home,
+					banksDir: opts.banksDir,
+					ternbotDir: opts.ternbotDir,
+					bank: item.bank,
+					oldId: item.oldId,
+					replacementId: item.newId,
+					summary: `Same key ${item.key}: newer fact replaces it`,
+					now: opts.now,
+				})
+			: null;
+		if (res?.ok) retired.push({ bank: item.bank, oldId: item.oldId, newId: item.newId, key: item.key });
+		else asks.push(item);
+	}
+	return { ...plan, items: asks, retired };
 }
 
 export interface RetireOptions {
@@ -448,7 +299,7 @@ export interface RetireResult {
 /**
  * Soft-retires one live retained row with a live replacement in the same bank.
  * Writes the same valid_until/superseded_by pair as mnemopi's invalidate, then appends
- * an audit line that keeps the full old content for rollback.
+ * an audit line that keeps the full old content (and its old valid_until) for Undo.
  */
 export function applyHygieneRetire(opts: RetireOptions): RetireResult {
 	const home = opts.home ?? homedir();
@@ -503,6 +354,7 @@ export function applyHygieneRetire(opts: RetireOptions): RetireResult {
 			...(opts.summary ? { summary: opts.summary } : {}),
 			source: old.source,
 			...(old.timestamp ? { timestamp: old.timestamp } : {}),
+			...(old.valid_until ? { prev_valid_until: old.valid_until } : {}),
 		};
 		db.exec("BEGIN IMMEDIATE");
 		try {
@@ -534,44 +386,105 @@ export function applyHygieneRetire(opts: RetireOptions): RetireResult {
 	}
 }
 
-/** Short markdown report for a scan; the JSON plan holds the same items. */
+export interface RestoreOptions {
+	home?: string;
+	banksDir?: string;
+	ternbotDir?: string;
+	bank: string;
+	oldId: string;
+	now?: Date;
+}
+
+export interface RestoreResult {
+	ok: boolean;
+	error?: string;
+	bank?: string;
+	oldId?: string;
+}
+
+/**
+ * Undoes one hub-hygiene retire from its sweeps.jsonl record: puts back the row's old valid_until,
+ * clears superseded_by, appends a restore line, and records Keep so the next scan leaves it alone.
+ */
+export function restoreHygieneRetire(opts: RestoreOptions): RestoreResult {
+	const home = opts.home ?? homedir();
+	const banksDir = opts.banksDir ?? join(home, ".omp/agent/memories/mnemopi/banks");
+	const ternbotDir = opts.ternbotDir ?? TERNBOT_DIR;
+	if (!/^[A-Za-z0-9_-]+$/.test(opts.bank)) return { ok: false, error: "Invalid bank name" };
+	type Audit = { trigger?: string; action?: string; bank?: string; id?: string; replacement_id?: string; prev_valid_until?: string };
+	let lines: string[];
+	try {
+		lines = readFileSync(join(ternbotDir, "sweeps.jsonl"), "utf8").split("\n");
+	} catch {
+		return { ok: false, error: "No sweeps.jsonl to restore from" };
+	}
+	let record: Audit | undefined;
+	for (const line of lines) {
+		if (!line.trim()) continue;
+		try {
+			const a = JSON.parse(line) as Audit;
+			if (a.trigger === "hub-hygiene" && a.action === "invalidate" && a.bank === opts.bank && a.id === opts.oldId) record = a;
+		} catch {
+			// Another writer's line.
+		}
+	}
+	if (!record?.replacement_id) return { ok: false, error: `No retire record for ${opts.oldId}` };
+	const dbPath = join(banksDir, opts.bank, "mnemopi.db");
+	if (!existsSync(dbPath)) return { ok: false, error: `Bank database not found: ${opts.bank}` };
+	let db: Database;
+	try {
+		db = new Database(dbPath);
+	} catch (err) {
+		return { ok: false, error: err instanceof Error ? err.message : String(err) };
+	}
+	try {
+		db.exec("PRAGMA busy_timeout = 5000");
+		db.exec("BEGIN IMMEDIATE");
+		try {
+			const res = db
+				.prepare("UPDATE working_memory SET valid_until = ?, superseded_by = NULL WHERE id = ? AND superseded_by = ?")
+				.run(record.prev_valid_until ?? null, opts.oldId, record.replacement_id);
+			if (res.changes !== 1) throw new Error("Row is no longer retired by this sweep");
+			const restore = {
+				ts: (opts.now ?? new Date()).toISOString(),
+				trigger: "hub-hygiene",
+				action: "restore",
+				bank: opts.bank,
+				id: opts.oldId,
+				replacement_id: record.replacement_id,
+			};
+			appendFileSync(join(ternbotDir, "sweeps.jsonl"), `${JSON.stringify(restore)}\n`);
+			db.exec("COMMIT");
+		} catch (err) {
+			try {
+				db.exec("ROLLBACK");
+			} catch {
+				// Transaction already closed.
+			}
+			return { ok: false, error: err instanceof Error ? err.message : String(err) };
+		}
+	} finally {
+		db.close();
+	}
+	keepHygiene([hygieneItemId(opts.bank, opts.oldId, record.replacement_id)], ternbotDir);
+	return { ok: true, bank: opts.bank, oldId: opts.oldId };
+}
+
 /** Short markdown report for a scan; the JSON plan holds the same items. */
 export function renderHygieneReport(plan: HygienePlan): string {
-	const lines: string[] = [];
-	lines.push("# TernBot memory hygiene");
-	lines.push("");
+	const lines: string[] = ["# TernBot memory hygiene", ""];
 	lines.push(
 		`Scanned ${plan.counts.banks} bank${plan.counts.banks === 1 ? "" : "s"} and ${plan.counts.liveRows} live retain row${plan.counts.liveRows === 1 ? "" : "s"} (read-only; nothing changed).`,
 	);
-	lines.push("");
+	lines.push(`Same-key pairs: ${plan.counts.sameKey} (${plan.counts.kept} kept).`);
 	if (plan.items.length === 0) {
-		lines.push("No findings.");
+		lines.push("", "No findings.");
 		return lines.join("\n");
 	}
-	const autoCount = plan.items.filter((i) => i.auto).length;
-	lines.push(
-		`Findings: ${plan.counts.findings.replaced} replaced, ${plan.counts.findings.dead} dead, ${plan.counts.findings["rule-drift"]} rule drift, ${plan.counts.findings.junk} junk, ${plan.counts.findings.bloat} bloat.`,
-	);
-	if (autoCount > 0) lines.push(`${autoCount} replaced row${autoCount === 1 ? "" : "s"} match an exact key and can be retired without asking.`);
 	lines.push("");
-	const sections: Array<[HygieneKind, string]> = [
-		["replaced", "Replaced"],
-		["dead", "Dead"],
-		["rule-drift", "Rule drift"],
-		["junk", "Junk"],
-		["bloat", "Bloat"],
-	];
-	for (const [kind, title] of sections) {
-		const group = plan.items.filter((i) => i.kind === kind);
-		if (group.length === 0) continue;
-		lines.push(`## ${title}`);
-		for (const item of group) {
-			const where = item.bank ? `\`${item.bank}\`` : item.file ? `\`${item.file}${item.line ? `:${item.line}` : ""}\`` : "";
-			const tag = item.auto ? "[auto] " : "";
-			lines.push(`- ${tag}${where ? `${where} — ` : ""}${item.summary}${item.evidence ? ` _(${item.evidence})_` : ""}`);
-		}
-		lines.push("");
+	for (const item of plan.items) {
+		lines.push(`- ${item.auto ? "[auto]" : "[ask]"} \`${item.bank}\` key \`${item.key}\`: ${item.oldId.slice(0, 8)} → ${item.newId.slice(0, 8)}`);
 	}
-	lines.push("Nothing was changed. Apply approved items with `memory_edit invalidate <old> --replacement_id <new>` in a session whose scope sees that bank; rule edits need the owner's OK.");
+	lines.push("", "Nothing was changed. The Hub retires [auto] pairs on its scan; [ask] pairs wait for Retire or Keep.");
 	return lines.join("\n");
 }
