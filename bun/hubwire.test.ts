@@ -130,11 +130,51 @@ describe("live turn render model", () => {
 		hub = feed(hub, { type: "text_delta", msgId: "m1", delta: "lo" });
 		const view = liveTurnView(hub.bots.b, []);
 		expect(view).toEqual({
-			key: "turn-m1",
+			key: "m1",
 			trace: { tools: [{ id: "t1", name: "read", target: "a.ts", status: "done" }] },
 			text: "Hello",
+			parts: ["Hello"],
+			variant: "bubble",
 			streaming: true,
 		});
+	});
+
+	test("streamed bubbles only grow, and the finished feed row keeps the same layout", () => {
+		const deltas = ["Intro line.", "\n\nSecond para", "graph here.\n\n- one\n", "- two\n\nDone."];
+		const full = deltas.join("");
+		// What the owner sees: (key, text) bubbles, live turn while it exists, else the feed row.
+		type Bubble = { key: string; text: string; variant: string };
+		const render = (hub: HubLive, rows: { id: string; side: string; text: string }[]): Bubble[] => {
+			const out: Bubble[] = [];
+			for (const r of rows) {
+				const parts = splitReply(r.text);
+				const variant = replyVariant(parts);
+				parts.forEach((t, i) => out.push({ key: i ? `${r.id}-${i}` : r.id, text: t, variant }));
+			}
+			const v = liveTurnView(hub.bots.b, rows);
+			v?.parts.forEach((t, i) => out.push({ key: i ? `${v.key}-${i}` : v.key, text: t, variant: v.variant }));
+			return out;
+		};
+		let hub = emptyHubLive();
+		const frames: Bubble[][] = [];
+		deltas.forEach((delta, i) => {
+			hub = feed(hub, { type: "text_delta", msgId: "m1", delta, ...(i === 0 ? { start: true } : {}) });
+			frames.push(render(hub, []));
+		});
+		hub = feed(hub, { type: "reply_done", msgId: "m1", text: full });
+		frames.push(render(hub, []));
+		frames.push(render(hub, [{ id: "m1", side: "start", text: full }]));
+		for (let i = 1; i < frames.length; i++) {
+			const [prev, next] = [frames[i - 1]!, frames[i]!];
+			expect(next.length).toBeGreaterThanOrEqual(prev.length);
+			prev.forEach((b, j) => {
+				expect(next[j]!.key).toBe(b.key);
+				expect(next[j]!.text.startsWith(b.text)).toBe(true);
+			});
+		}
+		const last = frames.at(-1)!;
+		expect(frames.at(-2)).toEqual(last);
+		expect(last.map((b) => b.text).join("\n\n")).toBe(full);
 	});
 
 	test("reply_done ends the stream with authoritative text, then the thread copy replaces it", () => {
