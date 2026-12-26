@@ -637,7 +637,10 @@ if (cmd === "model") {
 }
 
 if (cmd === "wake") {
-	const botId = args[0] || "";
+	// Usage: wake <bot> [windowKey]. A window key routes every tern call (the launcher's
+	// new tab and focus included) to the window that asked, never the first window "".
+	const [botId = "", window] = args;
+	if (window !== undefined) process.env.TERN_WINDOW_KEY = window;
 	const reg = loadRegistry();
 	const bot = resolveBotByToken(botId, reg);
 	if (!bot) {
@@ -661,8 +664,28 @@ if (cmd === "wake") {
 		encoding: "utf8",
 		timeout: 15000,
 	}).trim();
-	printJson({ ok: true, botId: bot.id, block: out });
-	process.exit(0);
+	if (window === undefined) {
+		printJson({ ok: true, botId: bot.id, block: out });
+		process.exit(0);
+	}
+	// Bounded wait for the bot to register its pane, then focus it as open-chat does.
+	let ternPane: string | undefined;
+	await waitFor(async () => Boolean((ternPane = (await liveRuntime(bot.id, bot.sessionId))?.ternPane)), 15000);
+	if (ternPane) {
+		try {
+			const focused = execFileSync(TERN_BIN, ["focus", ternPane, "--json", "--window", window], {
+				encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "pipe"],
+			});
+			if (String(JSON.parse(focused).block) === ternPane) {
+				printJson({ ok: true, botId: bot.id, ternPane });
+				process.exit(0);
+			}
+		} catch {
+			// The pane may have closed between waking and focus.
+		}
+	}
+	printJson({ ok: false, error: `@${bot.id} is waking but its OMP tab is not ready yet. Tap it again in a moment.` });
+	process.exit(1);
 }
 
 if (cmd === "attach-inspect") {

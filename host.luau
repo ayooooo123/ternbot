@@ -2,6 +2,7 @@
 -- The Hub and the roster widget share the host's TernBot companion.
 
 local ui = tern.ui
+local launch = require("./launch")
 local HOME = tern.getenv("HOME") or ""
 local BUN_BIN = tern.getenv("TERNBOT_BUN") or (if tern.runtime.os == "macos" then "/opt/homebrew/bin/bun" else "bun")
 local CLI_PATH = HOME .. "/.omp/agent/ternbot/cli.ts"
@@ -88,6 +89,7 @@ type State = {
 	selectionVersion: number,
 	activeSheet: string?, -- nil | "spawn" | "inspect" (Manage) | "team" (narrow switcher) | "attach"
 	confirmDelete: string?,
+	waking: string?, -- bot id a row tap is waking; shown while s.busy
 	openMenu: string?,
 	drafts: { [string]: Draft },
 	focusedField: string,
@@ -643,7 +645,7 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 	end)
 end
 
-local function runCli(s: State, args: { string }, notice: string, cx: any, onSuccess: ((any) -> ())?)
+local function runCli(s: State, args: { string }, notice: string, cx: any, onSuccess: ((any) -> ())?, timeoutMs: number?)
 	-- Never issue a command for a restored recipient before the host confirms the roster.
 	if s.unmounted or s.busy or s.lastSnapshotRaw == "" then
 		return
@@ -658,7 +660,7 @@ local function runCli(s: State, args: { string }, notice: string, cx: any, onSuc
 	for _, a in args do
 		table.insert(argv, a)
 	end
-	tern.process.run(argv, { timeout_ms = 15000 }, function(res)
+	tern.process.run(argv, { timeout_ms = timeoutMs or 15000 }, function(res)
 		if s.unmounted then
 			return
 		end
@@ -1046,23 +1048,23 @@ local function portrait(preset: string, state: string): Node
 	})
 end
 
-local function chatAction(id: string, state: string, pane: string?): string?
-	if state == "sleeping" or type(pane) ~= "string" or not string.match(pane, "^%d+$") then
-		return nil
-	end
-	return "chat:" .. id .. ":" .. pane
-end
-
 local function member(s: State, id: string, name: string, preset: string, state: string, session: string, pane: string?, model: string?): Node
-	local open = if s.botsTab then chatAction(id, state, pane) else nil
+	local open = if s.botsTab then launch.rowAction(id, state, pane) else nil
+	local asleep = state == "sleeping"
+	local waking = s.busy and s.waking == id
 	local directory = s.botsTab and s.activeSheet == "team"
 	local selected = s.selected == id and not directory
 	local draft = s.drafts[id]
 	local hasDraft = draft and (draft.text ~= "" or #draft.attachments > 0)
-	local label = if open then "Open " .. name .. " in OMP" else name .. " · @" .. id
+	local label = if waking then "Waking " .. name .. "…"
+		elseif open and asleep then "Wake " .. name .. " in OMP"
+		elseif open then "Open " .. name .. " in OMP"
+		else name .. " · @" .. id
 	local detail = if id == "primary" then (STATUS[state] or state) .. " · " .. session else session
-	if open and directory then
-		detail = "Open in OMP · " .. (if type(model) == "string" then model else detail)
+	if waking then
+		detail = "Waking…"
+	elseif open and directory then
+		detail = (if asleep then "Wake in OMP · " else "Open in OMP · ") .. (if type(model) == "string" then model else detail)
 	end
 	local contact = ui.el("button", {
 		key = "contact-" .. id, class = if selected then "tb-member tb-selected" else "tb-member",
@@ -1075,7 +1077,7 @@ local function member(s: State, id: string, name: string, preset: string, state:
 			ui.el("span", { class = "tb-name", text = name }),
 			ui.el("span", {
 				class = if hasDraft then "tb-detail tb-draft" else "tb-detail",
-				text = if hasDraft then "Draft" else detail,
+				text = if hasDraft and not waking then "Draft" else detail,
 			}),
 		}),
 	})
@@ -1181,8 +1183,8 @@ local function heading(s: State, cols: number, name: string, preset: string, sta
 	}
 	if connected then
 		local asleep = state == "sleeping"
-		local act = if asleep then (if s.selected == "primary" then "spawn:primary" else "wake:" .. s.selected)
-			else chatAction(s.selected, state, pane)
+		local act = if asleep and s.selected == "primary" then "spawn:primary"
+			else launch.rowAction(s.selected, state, pane)
 		if act then
 			local hint = if asleep then "Wake " .. name else "Open the full chat in OMP"
 			table.insert(items, ui.button(if asleep then "Wake" elseif cols < 45 then "" else "Full chat", {
@@ -2031,7 +2033,14 @@ local hub: BlockDef<State> = {
 			elseif string.sub(name, 1, 5) == "wake:" then
 				local id = string.sub(name, 6)
 				closeSheet(s)
-				runCli(s, { "wake", id }, "Opening @" .. id .. "…", cx)
+				-- Wake, wait (bounded) for its pane, then focus it in the window that tapped,
+				-- never the first window ("") that tern picks when no key is given.
+				local args = { "wake", id }
+				if type(ev.window) == "string" then
+					table.insert(args, ev.window)
+				end
+				s.waking = id
+				runCli(s, args, "Waking @" .. id .. "…", cx, nil, 35000)
 				return
 			elseif string.sub(name, 1, 5) == "stop:" then
 				local id = string.sub(name, 6)
