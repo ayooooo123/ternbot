@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, type FSWatcher, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { answerCard, classify, hubApprovals } from "./gate.ts";
 import {
 	formatByteSize,
 	listRecentAttachableFiles,
@@ -23,14 +24,12 @@ import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
 import { type HistoryCursor, olderPage, openHistory } from "./history.ts";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
 import {
-	approvalReply,
 	canRetireHygiene,
 	hygieneKindLabel,
 	hygieneQueue,
 	linkDecision,
 	mergeHistory,
 	liveTurnView,
-	approvalStates,
 	openAsk,
 	outboxProps,
 	replyVariant,
@@ -2201,11 +2200,11 @@ export class TernBotHubApp {
 			return;
 		}
 		// A tap acts on its own card, and only while that card is still open.
-		const approve = /^approval-(send|edit|cancel):(.+)$/.exec(act);
+		const approve = /^approval-(send|always|edit|cancel):(.+)$/.exec(act);
 		if (approve) {
 			const thread = this.s.feed.filter((f) => f.botId === this.s.selected);
 			const item = thread.find((f) => f.id === approve[2]);
-			if (!item?.approval || approvalStates(thread).get(item.id) !== "pending") return;
+			if (!item?.approval || hubApprovals(TERNBOT_DIR, thread).get(item.id) !== "pending") return;
 			if (approve[1] === "edit") {
 				const text = `Change the draft for ${item.approval.action}:\n${item.approval.draft}`;
 				setDraft(this.currentDraft(), text, text.length);
@@ -2213,7 +2212,16 @@ export class TernBotHubApp {
 				this.render();
 				return;
 			}
-			this.sendText(approvalReply(approve[1] as "send" | "cancel", item.approval.action, item.id));
+			const choice = approve[1] === "cancel" ? "cancel" : approve[1] === "always" ? "always" : "send";
+			let reply: string;
+			try {
+				reply = answerCard(TERNBOT_DIR, item, choice);
+			} catch {
+				this.s.lastError = "Could not save this decision. Refresh the card and check approval settings.";
+				this.render();
+				return;
+			}
+			this.sendText(reply);
 			return;
 		}
 		if (act.startsWith("retry:")) {
@@ -2778,7 +2786,7 @@ export class TernBotHubApp {
 			});
 			views.set(out.clientId, out.phase);
 		}
-		const approvals = approvalStates(shown);
+		const approvals = hubApprovals(TERNBOT_DIR, shown);
 		const memoNext = new Map<string, { sig: unknown[]; nodes: HubNode[] }>();
 		for (const shownItem of shown) {
 			// A message another bot sent sits on the bot side under that bot's badge, not as "You".
@@ -2871,10 +2879,12 @@ export class TernBotHubApp {
 			}
 			// Each approval card keeps its own buttons until the owner answers that card.
 			if (approvalState === "pending") {
+				const scope = classify("bash", item.approval);
 				messages.push(
 					uiRow(
 						[
 							uiButton("Send", { key: `approval-send-${item.id}`, icon: "check", variant: "primary", actions: { click: `approval-send:${item.id}` } }),
+							...(scope && scope.target !== "unspecified" ? [uiButton("Always allow", { key: `approval-always-${item.id}`, actions: { click: `approval-always:${item.id}` } })] : []),
 							uiButton("Edit", { key: `approval-edit-${item.id}`, actions: { click: `approval-edit:${item.id}` } }),
 							uiButton("Cancel", { key: `approval-cancel-${item.id}`, icon: "x", variant: "quiet", actions: { click: `approval-cancel:${item.id}` } }),
 						],
