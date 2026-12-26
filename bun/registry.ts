@@ -24,6 +24,15 @@ import type {
 } from "./types.ts";
 
 export const TERNBOT_DIR = process.env.TERNBOT_DIR || join(homedir(), ".omp", "agent", "ternbot");
+
+/** The code version install.sh last installed (`<commit>-<content hash>`), or null. */
+export function installedVersion(): string | null {
+	try {
+		return readFileSync(join(TERNBOT_DIR, "VERSION"), "utf8").trim() || null;
+	} catch {
+		return null;
+	}
+}
 export const BOTS_PATH = join(TERNBOT_DIR, "bots.json");
 export const FEED_PATH = join(TERNBOT_DIR, "feed.json");
 export const RUNTIME_DIR = join(TERNBOT_DIR, "runtime");

@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -49,6 +50,101 @@ import { MISROUTE_RULE, peerRoster, resolveTarget } from "./forward.ts";
 
 const execFileAsync = promisify(execFile);
 const CLI_PATH = join(TERNBOT_DIR, "cli.ts");
+/** The code version install.sh wrote beside this file, read once: what this process runs. */
+const CODE_VERSION = (() => {
+	try {
+		return readFileSync(join(import.meta.dir, "VERSION"), "utf8").trim() || undefined;
+	} catch {
+		return undefined;
+	}
+})();
+
+/** Live in-process subagents (task tool). They are not child processes, and each one loads its
+ * own extension instance in this process, so the count lives on the process. */
+const subagentCounter: { live: number } = ((globalThis as Record<symbol, unknown>)[Symbol.for("ternbot.subagents")] ??= { live: 0 }) as {
+	live: number;
+};
+
+/** Full command lines of this process's direct children. */
+function childProcessArgs(): string[] {
+	const res = Bun.spawnSync(["ps", "-A", "-o", "pid=,ppid=,args="], { stdout: "pipe", stderr: "ignore" });
+	if (res.exitCode !== 0) return [];
+	const me = String(process.pid);
+	const out: string[] = [];
+	for (const line of res.stdout.toString().split("\n")) {
+		const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+		// `ps` itself is a child while it runs.
+		if (m && m[2] === me && m[1] !== String(res.pid)) out.push(m[3]);
+	}
+	return out;
+}
+
+/** ssh options that take an argument (OpenSSH `ssh(1)` synopsis). */
+const SSH_ARG_OPTIONS = "BbcDEeFIiJLlmOoPpQRSWw";
+
+/** True for an ssh ControlMaster that runs no remote command: master mode (`-M` or
+ * `-o ControlMaster=yes|auto|autoask`) and `-N`, read from ssh's own options before the host. */
+function isSshMaster(argv: string[]): boolean {
+	let master = false;
+	let noCommand = false;
+	let i = 1;
+	for (; i < argv.length; i++) {
+		const a = argv[i];
+		if (a === "--") {
+			i++;
+			break;
+		}
+		if (!a.startsWith("-") || a === "-") break;
+		for (let j = 1; j < a.length; j++) {
+			const f = a[j];
+			if (!SSH_ARG_OPTIONS.includes(f)) {
+				if (f === "M") master = true;
+				if (f === "N") noCommand = true;
+				continue;
+			}
+			const value = j + 1 < a.length ? a.slice(j + 1) : argv[++i] ?? "";
+			if (f === "o" && /^ControlMaster\s*=?\s*(yes|auto|autoask)$/i.test(value)) master = true;
+			break;
+		}
+	}
+	// argv[i] is the host; anything after it is a remote command.
+	return master && noCommand && i === argv.length - 1;
+}
+
+/** Children an idle session keeps for good and that do no work: OMP eval kernels (exact
+ * markers), ssh ControlMasters and OMP's capture/cursor helpers. Anything else counts as work.
+ * Only the fallback when OMP gives no async job snapshot. */
+export function isIdleHelperProcess(args: string): boolean {
+	const line = args.trim();
+	// Markers at the end of the whole line: OMP's own path may hold spaces (Application Support).
+	if (/(^|\/)(omp-capture-helper|omp-agent-cursor)(\s+--?\S+(\s+\S+)?)*$/.test(line)) return true;
+	if (/^\S*python3?(\.\d+)?\s.*\/omp-python-runner-[^/]+\/runner-[^/\s]+\.py$/.test(line)) return true;
+	if (/\s__omp_worker_js_eval_process$/.test(line)) return true;
+	const argv = line.split(/\s+/);
+	const program = argv[0]?.split("/").pop() ?? "";
+	// A master that forked to the background renames itself `ssh: <control path> [mux]`.
+	if (program === "ssh:" && argv.at(-1) === "[mux]") return true;
+	return program === "ssh" && isSshMaster(argv);
+}
+
+/** OMP's worker daemon records named services (`bash` with `name`) here, owner = session id. */
+const OMP_DAEMON_DB = join(homedir(), ".omp", "run", "daemon", "daemon.db");
+
+/** Labels of running named services this session holds a lease on: the daemon stops them once
+ * their owner exits, so a reload would cut them off. The schema is OMP's internal one: a missing
+ * file means no services; an unreadable one throws, and the caller waits. */
+function leasedServices(sessionId: string): string[] {
+	if (!existsSync(OMP_DAEMON_DB)) return [];
+	const db = new Database(OMP_DAEMON_DB, { readonly: true });
+	try {
+		const rows = db
+			.query("SELECT label FROM units WHERE owner = ? AND pid IS NOT NULL AND json_extract(policy, '$.hold') = 'leases'")
+			.all(sessionId) as Array<{ label: string }>;
+		return rows.map((r) => r.label);
+	} finally {
+		db.close();
+	}
+}
 
 /** Voice used when a bot has no soul/<id>.md of its own. */
 const DEFAULT_SOUL = [
@@ -155,6 +251,8 @@ interface ExtensionCtx {
 	abort?(): void;
 	isIdle?(): boolean;
 	hasPendingMessages?(): boolean;
+	/** OMP 19.8+: this session's background jobs (bash jobs, backgrounded eval cells, task jobs). */
+	getAsyncJobSnapshot?(): { running: unknown[] } | null;
 }
 
 interface ZodLike {
@@ -557,6 +655,8 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	let currentState: TernBotRunState = "idle";
 	let activeCtx: ExtensionCtx | null = null;
 	let isMainSession = false;
+	/** This instance belongs to a subagent counted in subagentCounter. */
+	let countedSubagent = false;
 	let threadMemo: { file: string; registered: string; ok: boolean } | null = null;
 	/** Set by stay_quiet; the rest of the run posts nothing to the Hub. */
 	let quietTurn = false;
@@ -720,6 +820,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				state,
 				...(state === "working" && activity ? { activity } : {}),
 				...(state === "working" || state === "blocked" ? { trace: trace.pending() } : {}),
+				...(CODE_VERSION ? { version: CODE_VERSION } : {}),
 				updatedAt: new Date().toISOString(),
 			});
 		}
@@ -742,10 +843,6 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	// message and no child process (bash jobs, eval kernels), it sleeps. Primary never does.
 	const IDLE_SLEEP_MS = Number(process.env.TERNBOT_IDLE_SLEEP_MS) || 30 * 60_000;
 	let idleSleepTimer: ReturnType<typeof setTimeout> | undefined;
-	const hasChildProcesses = (): boolean => {
-		const res = Bun.spawnSync(["pgrep", "-P", String(process.pid)], { stdout: "pipe", stderr: "ignore" });
-		return res.exitCode === 0 && res.stdout.toString().trim() !== "";
-	};
 	const armIdleSleep = (state: TernBotRunState): void => {
 		clearTimeout(idleSleepTimer);
 		idleSleepTimer = undefined;
@@ -753,7 +850,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		idleSleepTimer = setTimeout(() => {
 			if (currentState !== "idle") return;
 			const ctx = activeCtx;
-			const busy = ctx?.isIdle?.() === false || ctx?.hasPendingMessages?.() === true || hasChildProcesses();
+			const busy =
+				ctx?.isIdle?.() === false ||
+				ctx?.hasPendingMessages?.() === true ||
+				backgroundWork(ctx) ||
+				childProcessArgs().length > 0;
 			if (busy) {
 				armIdleSleep("idle");
 				return;
@@ -763,25 +864,57 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		idleSleepTimer.unref?.();
 	};
 
+	/** Background work OMP tracks for this session: running bash jobs, backgrounded eval cells and
+	 * task (subagent) jobs; a finished subagent waiting to be parked is not work. With no snapshot
+	 * (older OMP, or no job manager yet) a live subagent session or a child that is not an idle
+	 * helper counts instead. */
+	const backgroundWork = (ctx: ExtensionCtx | null): boolean => {
+		const snapshot = ctx?.getAsyncJobSnapshot?.();
+		if (snapshot) return snapshot.running.length > 0;
+		return subagentCounter.live > 0 || childProcessArgs().some((a) => !isIdleHelperProcess(a));
+	};
+
 	// A reload restarts this bot on the same session so it loads new code. It waits until the
-	// bot is idle with no queued message and no child process, then hands off to `cli.ts relaunch`.
+	// bot does no real work: no turn, no queued or held message, no background job (or, on older
+	// OMP, no live subagent and no child besides idle helpers), no leased service. Then it hands
+	// off to `cli.ts relaunch`.
+	// Named services run under OMP's worker daemon, not this process: a running one this
+	// session leases also holds the reload.
 	let reloadTimer: ReturnType<typeof setInterval> | undefined;
-	/** Returns true when the reload started now; false when it waits for quiet. */
-	const reloadWhenQuiet = (): boolean => {
-		if (reloadTimer) return false;
-		const tryReload = (): boolean => {
-			const ctx = activeCtx;
-			if (currentState !== "idle" || ctx?.isIdle?.() === false || ctx?.hasPendingMessages?.() === true || hasChildProcesses()) return false;
+	/** What the bot still does, or null when it may restart now. */
+	const workInProgress = (): string | null => {
+		const ctx = activeCtx;
+		if (currentState !== "idle" || ctx?.isIdle?.() === false) return "a turn is running";
+		if (ctx?.hasPendingMessages?.() === true || loadInbox(inboxKey()).length > 0) return "a message is waiting";
+		if (backgroundWork(ctx)) return "a background job or subagent is running";
+		const sessionId = ctx?.sessionManager?.getSessionId?.();
+		if (sessionId) {
+			try {
+				const services = leasedServices(sessionId);
+				if (services.length > 0) return `service ${services.join(", ")} is running`;
+			} catch (err) {
+				return `could not read OMP's service list (${err instanceof Error ? err.message : String(err)})`;
+			}
+		}
+		return null;
+	};
+	/** Starts the reload now (returns null) or once quiet (returns what it waits for). */
+	const reloadWhenQuiet = (): string | null => {
+		const tryReload = (): string | null => {
+			const waiting = workInProgress();
+			if (waiting) return waiting;
 			clearInterval(reloadTimer);
 			reloadTimer = undefined;
 			spawn("bun", [CLI_PATH, "relaunch", botId, String(process.pid)], { detached: true, stdio: "ignore" }).unref();
 			goToSleep();
-			return true;
+			return null;
 		};
-		if (tryReload()) return true;
-		reloadTimer = setInterval(tryReload, 5000);
+		if (reloadTimer) return workInProgress() ?? "restarting";
+		const waiting = tryReload();
+		if (waiting === null) return null;
+		reloadTimer = setInterval(tryReload, Number(process.env.TERNBOT_RELOAD_POLL_MS) || 5000);
 		reloadTimer.unref?.();
-		return false;
+		return waiting;
 	};
 
 	// Every message is written to the durable inbox first, then sent at once: a prompt when
@@ -877,11 +1010,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 
 	const handleIpc = async (req: TernBotIpcRequest): Promise<TernBotIpcResponse> => {
 		if (req.type === "reload") {
-			const ran = reloadWhenQuiet();
-			return { ok: true, botId, state: currentState, deferred: !ran };
+			const waiting = reloadWhenQuiet();
+			return { ok: true, botId, state: currentState, deferred: waiting !== null, ...(waiting ? { waiting } : {}) };
 		}
 		if (req.type === "ping") {
-			return { ok: true, botId, state: currentState };
+			return { ok: true, botId, state: currentState, ...(CODE_VERSION ? { version: CODE_VERSION } : {}) };
 		}
 		if (req.type === "status") {
 			const tools = typeof pi.getActiveTools === "function" ? pi.getActiveTools() : [];
@@ -891,6 +1024,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				state: currentState,
 				autoresearchActive: tools.includes("init_experiment"),
 				activeTools: tools,
+				...(CODE_VERSION ? { version: CODE_VERSION } : {}),
 			};
 		}
 		if (req.type === "prompt") {
@@ -1020,6 +1154,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	};
 
 	pi.on("session_start", async (_event, ctx) => {
+		if (ctx?.agent?.kind === "sub" && !countedSubagent) {
+			countedSubagent = true;
+			subagentCounter.live++;
+			return;
+		}
 		activeCtx = ctx;
 		isMainSession = ctx?.agent?.kind === "main" || ctx?.agent === undefined;
 		if (isMainSession && !socketHandle) {
@@ -1410,6 +1549,11 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	});
 
 	pi.on("session_shutdown", async () => {
+		if (countedSubagent) {
+			countedSubagent = false;
+			subagentCounter.live = Math.max(0, subagentCounter.live - 1);
+			return;
+		}
 		if (!role || !isMainSession) return;
 		announceSleep();
 		socketHandle?.close();
