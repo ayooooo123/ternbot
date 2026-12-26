@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
 
+import { messageSender } from "./registry.ts";
+
 describe("messageSender", () => {
 	test("owner messages stay the owner's, including a bare [from @hub] prefix", () => {
 		expect(messageSender("You → @primary", "fix the build")).toBeNull();
@@ -28,7 +30,6 @@ import {
 	hygieneKindLabel,
 	hygieneQueue,
 	linkDecision,
-	messageSender,
 	approvalStates,
 	linkDelay,
 	liveTurnView,
