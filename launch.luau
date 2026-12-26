@@ -38,23 +38,31 @@ function M.phoneStart(found: boolean, opened: boolean, elapsedMs: number): "done
 	return "open"
 end
 
--- The browser profile for a pane: Primary's pane gets Primary's, a bot's pane its own, any
--- other pane a pane-scoped one. nil when there is no roster to tell which bot owns the pane.
+-- The browser profile for a pane: Primary's pane gets Primary's, a bot's pane its own.
+-- nil (shown as unavailable) when the owner is unknown, ambiguous, or a bot claims Primary's profile.
 function M.browserProfile(roster: any, pane: string): string?
-	if type(roster) ~= "table" then
+	if type(roster) ~= "table" or not string.match(pane, "^%d+$") then
 		return nil
 	end
+	local found: string? = nil
 	if type(roster.primary) == "table" and tostring(roster.primary.ternPane or "") == pane then
-		return "ternbot-primary"
+		found = "ternbot-primary"
 	end
 	if type(roster.bots) == "table" then
 		for _, b in roster.bots do
-			if tostring(b.ternPane or "") == pane then
-				return tostring(b.browserProfile or ("ternbot-" .. tostring(b.id or "bot")))
+			if type(b) == "table" and tostring(b.ternPane or "") == pane then
+				if found or type(b.id) ~= "string" or not string.match(b.id, "^[%w_-]+$") then
+					return nil
+				end
+				local profile = if type(b.browserProfile) == "string" then b.browserProfile else "ternbot-" .. b.id
+				if profile == "ternbot-primary" then
+					return nil
+				end
+				found = profile
 			end
 		end
 	end
-	return "ternbot-pane-" .. pane
+	return found
 end
 
 return M

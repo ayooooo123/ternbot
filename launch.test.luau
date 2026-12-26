@@ -38,7 +38,10 @@ local roster = {
 eq(launch.browserProfile(roster, "1"), "ternbot-primary", "primary pane")
 eq(launch.browserProfile(roster, "7"), "ternbot-scout", "bot default profile")
 eq(launch.browserProfile(roster, "9"), "fixture-lab", "bot registered profile")
-eq(launch.browserProfile(roster, "4"), "ternbot-pane-4", "unknown pane")
+eq(launch.browserProfile(roster, "4"), nil, "unknown pane")
+eq(launch.browserProfile({ bots = { { id = "x", ternPane = "5", browserProfile = "ternbot-primary" } } }, "5"), nil, "bot claiming primary profile")
+eq(launch.browserProfile({ bots = { { id = "a", ternPane = "6" }, { id = "b", ternPane = "6" } } }, "6"), nil, "ambiguous pane")
+eq(launch.browserProfile({ primary = { ternPane = "6" }, bots = { { id = "a", ternPane = "6" } } }, "6"), nil, "primary and bot share pane")
 eq(launch.browserProfile(nil, "7"), nil, "no roster (iOS)")
 
 print("launch tests passed")
