@@ -12,7 +12,7 @@ import {
 } from "./attachments.ts";
 import { liveSessionFile, matchesBotSession } from "./feed.ts";
 import { checkForward, forwardText, resolveTarget } from "./forward.ts";
-import { applyHygieneRetire, renderHygieneReport, scanHygiene } from "./hygiene.ts";
+import { applyHygieneRetire, keepHygiene, renderHygieneReport, restoreHygieneRetire, scanHygiene, sweepHygiene } from "./hygiene.ts";
 import { sendBotIpc } from "./ipc.ts";
 import type { LedgerRow } from "./ledger-types.ts";
 import { loadLedgerState, loadPromises, parseCheck, parseProofSpec, savePromises } from "./promises.ts";
@@ -289,8 +289,9 @@ if (cmd === "snapshot" || cmd === "roster") {
 }
 
 if (cmd === "hygiene") {
-	// Usage: hygiene [--bot <id>] [--cwd DIR] [--since 30d] [--banks DIR] [--ternbot DIR] [--gh] [--json] [--out FILE]
-	// Read-only scan of every live memory bank; never writes a bank.
+	// Usage: hygiene [--bot <id>] [--cwd DIR] [--since 30d] [--banks DIR] [--ternbot DIR] [--retire-auto] [--json] [--out FILE]
+	// Read-only scan of every live memory bank. --retire-auto (the Hub's scan step) retires
+	// same-subject same-key pairs, auditing each to sweeps.jsonl, and lists them under `retired`.
 	const flag = (name: string): string | undefined => {
 		const i = args.indexOf(name);
 		return i >= 0 ? args[i + 1] : undefined;
@@ -301,14 +302,14 @@ if (cmd === "hygiene") {
 		printJson({ ok: false, error: "--since expects days, for example 30d" });
 		process.exit(2);
 	}
-	const plan = scanHygiene({
+	const scanOpts = {
 		bot: flag("--bot"),
 		cwd: flag("--cwd"),
 		banksDir: flag("--banks"),
 		ternbotDir: flag("--ternbot"),
 		sinceDays: sinceDays && sinceDays > 0 ? sinceDays : undefined,
-		checkPrs: args.includes("--gh"),
-	});
+	};
+	const plan = args.includes("--retire-auto") ? sweepHygiene(scanOpts) : scanHygiene(scanOpts);
 	const outPath = flag("--out");
 	if (outPath) writeFileSync(outPath, `${JSON.stringify(plan, null, 2)}\n`);
 	if (args.includes("--json")) printJson({ ok: true, ...plan });
@@ -424,6 +425,39 @@ if (cmd === "hygiene-retire") {
 		process.exit(1);
 	}
 	printJson(result);
+	process.exit(0);
+}
+
+if (cmd === "hygiene-undo") {
+	// Usage: hygiene-undo --bank <name> --old <id> [--banks DIR] [--ternbot DIR]
+	// Restores one hub-hygiene retire from its sweeps.jsonl record and keeps it out of later scans.
+	const flag = (name: string): string | undefined => {
+		const i = args.indexOf(name);
+		return i >= 0 ? args[i + 1] : undefined;
+	};
+	const bank = flag("--bank");
+	const oldId = flag("--old");
+	if (!bank || !oldId) {
+		printJson({ ok: false, error: "Usage: hygiene-undo --bank <name> --old <id>" });
+		process.exit(2);
+	}
+	const result = restoreHygieneRetire({ bank, oldId, banksDir: flag("--banks"), ternbotDir: flag("--ternbot") });
+	printJson(result);
+	process.exit(result.ok ? 0 : 1);
+}
+
+if (cmd === "hygiene-keep") {
+	// Usage: hygiene-keep --id <item id> [--ternbot DIR]
+	// Records Keep in hygiene-keep.json so rescans skip that same-key pair.
+	const i = args.indexOf("--id");
+	const id = i >= 0 ? args[i + 1] : undefined;
+	if (!id) {
+		printJson({ ok: false, error: "Usage: hygiene-keep --id <item id>" });
+		process.exit(2);
+	}
+	const t = args.indexOf("--ternbot");
+	keepHygiene([id], t >= 0 ? args[t + 1] : undefined);
+	printJson({ ok: true, id });
 	process.exit(0);
 }
 
