@@ -1,0 +1,21 @@
+name: Grok Bot release watcher
+on:
+  schedule:
+    - cron: '17 9 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency: grok-bot-release
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node --test research/watcher.test.mjs
+      - run: node research/watcher.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
