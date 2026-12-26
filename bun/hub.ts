@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, type FSWatcher, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { classify, decide } from "./gate.ts";
 import {
 	formatByteSize,
 	listRecentAttachableFiles,
@@ -1975,7 +1976,7 @@ class TernBotHubApp {
 			return;
 		}
 		// A tap acts on its own card, and only while that card is still open.
-		const approve = /^approval-(send|edit|cancel):(.+)$/.exec(act);
+		const approve = /^approval-(send|always|edit|cancel):(.+)$/.exec(act);
 		if (approve) {
 			const thread = this.s.feed.filter((f) => f.botId === this.s.selected);
 			const item = thread.find((f) => f.id === approve[2]);
@@ -1987,7 +1988,17 @@ class TernBotHubApp {
 				this.render();
 				return;
 			}
-			this.sendText(approvalReply(approve[1] as "send" | "cancel", item.approval.action, item.id));
+			const choice = approve[1] === "cancel" ? "cancel" : approve[1] === "always" ? "always" : "send";
+			if (item.approval.command) {
+				try {
+					decide(TERNBOT_DIR, item, choice);
+				} catch {
+					this.s.lastError = "Could not save this decision. Refresh the card and check approval settings.";
+					this.render();
+					return;
+				}
+			}
+			this.sendText(approvalReply(choice === "cancel" ? "cancel" : "send", item.approval.action, item.id));
 			return;
 		}
 		if (act.startsWith("retry:")) {
@@ -2614,10 +2625,12 @@ class TernBotHubApp {
 			// Each approval card keeps its own buttons until the owner answers that card.
 			const approvalState = item.approval ? approvals.get(item.id) : undefined;
 			if (approvalState === "pending") {
+				const scope = classify("bash", item.approval);
 				messages.push(
 					uiRow(
 						[
 							uiButton("Send", { key: `approval-send-${item.id}`, icon: "check", variant: "primary", actions: { click: `approval-send:${item.id}` } }),
+							...(scope && scope.target !== "unspecified" ? [uiButton("Always allow", { key: `approval-always-${item.id}`, actions: { click: `approval-always:${item.id}` } })] : []),
 							uiButton("Edit", { key: `approval-edit-${item.id}`, actions: { click: `approval-edit:${item.id}` } }),
 							uiButton("Cancel", { key: `approval-cancel-${item.id}`, icon: "x", variant: "quiet", actions: { click: `approval-cancel:${item.id}` } }),
 						],

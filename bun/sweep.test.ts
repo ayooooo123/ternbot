@@ -47,6 +47,7 @@ const sys = (await Promise.all((handlers.before_agent_start ?? []).map((f) => f(
 	}
 	if (process.env.DRAFT === "1") {
 		await tools.draft_for_approval.execute("d1", { action: "email to Sam", draft: "Hi Sam, Friday works." }, undefined, undefined, ctx);
+		await tools.draft_for_approval.execute("d2", { action: "release", draft: "Ship", command: "gh release create v2" }, undefined, undefined, ctx);
 	}
 	await fire("agent_end", {}, ctx);
 	await Bun.sleep(100);
@@ -137,6 +138,7 @@ test("draft_for_approval saves an approval card to the Hub thread and pushes it 
 		const out = run("draft the email to Sam");
 		const text = "**Approve: email to Sam**\n\nHi Sam, Friday works.";
 		expect(out.pushed).toContain(text);
+		expect(out.pushed).toContain("**Approve: release**\n\nShip\n\n```sh\ngh release create v2\n```\n\n**This can't be undone**");
 		const rows = JSON.parse(readFileSync(join(home, "ternbot", `feed-${SID}-start.json`), "utf8"));
 		expect(rows.find((r: { text: string }) => r.text === text)?.approval).toEqual({ action: "email to Sam", draft: "Hi Sam, Friday works." });
 	} finally {

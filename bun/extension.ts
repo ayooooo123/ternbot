@@ -11,6 +11,7 @@ import {
 	saveInlineImages,
 } from "./attachments.ts";
 import { isPublicTextBlock, matchesBotSession, toolStep, TraceBuilder } from "./feed.ts";
+import { canDraft, classify, registerGate, warning } from "./gate.ts";
 import { sendBotIpc, startBotSocketServer, type BotSocketHandle } from "./ipc.ts";
 import {
 	addLibraryItem,
@@ -22,6 +23,7 @@ import {
 	markReceipts,
 	listLiveRuntimes,
 	loadRegistry,
+	loadThread,
 	normalizeBotId,
 	PRESETS,
 	readRuntimeRecord,
@@ -556,6 +558,13 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 	let currentState: TernBotRunState = "idle";
 	let activeCtx: ExtensionCtx | null = null;
 	let isMainSession = false;
+	registerGate(pi, TERNBOT_DIR, () => {
+		if (!role) return;
+		const reg = loadRegistry();
+		const bot = role === "primary" ? "primary" : botId;
+		const session = (role === "primary" ? reg.primary : reg.bots[bot])?.sessionId;
+		return { bot, session: session ?? "" };
+	});
 	let threadMemo: { file: string; registered: string; ok: boolean } | null = null;
 	/** Set by stay_quiet; the rest of the run posts nothing to the Hub. */
 	let quietTurn = false;
@@ -1441,6 +1450,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 			parameters: z.object({
 				action: z.string().describe("Short name of the action, e.g. 'email to Sam' or 'merge PR #36'"),
 				draft: z.string().describe("The exact text or change that will go out"),
+				command: z.string().optional().describe("Exact shell command to approve once, including every argument."),
 			}),
 			async execute(_id, params, _signal, _onUpdate, ctx) {
 				const action = (asString(params?.action) ?? "").trim().slice(0, 120);
@@ -1454,13 +1464,26 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				if (!threadSessionFor(ctx, target.sessionId)) {
 					return { content: [{ type: "text", text: "This chat is not the bot's Hub thread; ask the owner in chat instead." }], details: { ok: false } };
 				}
+				const command = asString(params?.command);
+				let text = `**Approve: ${action}**\n\n${draft}`;
+				if (command) {
+					if (!canDraft(TERNBOT_DIR, bot?.id ?? "primary", target.sessionId, command, loadThread(target.sessionId, "end"))) {
+						return { content: [{ type: "text", text: "Cancelled. Wait for another owner message." }], details: { ok: false } };
+					}
+					const classified = classify("bash", { command });
+					const caution = warning(classified?.kind);
+					const fence = "`".repeat(Math.max(3, ...(command.match(/`+/g) ?? []).map(s => s.length + 1)));
+					text += `\n\n${fence}sh\n${command}\n${fence}`;
+					if (caution) text += `\n\n**${caution}**`;
+					if (classified && classified.target !== "unspecified") text += `\n\nAlways allow: ${classified.kind} in ${classified.target} for @${bot?.id ?? "primary"}.`;
+				}
 				const entry = appendFeedItem(target.sessionId, {
 					botId: bot?.id ?? "primary",
 					author: bot?.name ?? "Primary",
 					icon: bot?.icon ?? "✨",
 					side: "start",
-					text: `**Approve: ${action}**\n\n${draft}`,
-					approval: { action, draft },
+					text,
+					approval: { action, draft, ...(command ? { command, sessionId: target.sessionId } : {}) },
 					ternSession: target.ternSession,
 				});
 				if (isMainSession) emit({ type: "reply_done", msgId: entry.id, text: entry.text });
