@@ -475,6 +475,33 @@ function uiText(spans: Array<{ t: string; s?: string }> | string, p?: Record<str
 	return uiNode("text", { spans: list, ...p });
 }
 
+/** One catch-up item: a single truncated line and one Open action. Answers happen in the bot's chat. */
+export function catchupRow(item: CatchupItem): TspTreeNode {
+	const k = `cu-${item.key}`;
+	const lead = item.stage
+		? `${"●".repeat(Math.max(0, item.stage.done))}${"○".repeat(Math.max(0, item.stage.total - item.stage.done))} `
+		: item.kind === "needs" ? "Needs you · " : item.kind === "dropped" ? "Dropped · " : "";
+	const target = catchupOpenTarget(item);
+	const href = target.kind === "url" ? target.href : undefined;
+	const aria = href ? `Open ${href}` : `Open ${item.project} chat`;
+	return uiRow(
+		[
+			uiText([span(`${lead}${item.text}`)], { key: `${k}-text`, grow: 1, shrink: 1, basis: 0, lines: 1, truncate: "end" }),
+			uiButton("Open", {
+				key: `${k}-open`,
+				icon: href ? "open" : "message",
+				href,
+				variant: "quiet",
+				shrink: 0,
+				title: aria,
+				aria,
+				actions: { click: `cu:open:${item.key}` },
+			}),
+		],
+		{ key: k, gap: "xs" },
+	);
+}
+
 function uiMd(text: string): TspTreeNode {
 	return uiNode("md", { text, run: false });
 }
@@ -1352,12 +1379,6 @@ class TernBotHubApp {
 		return [...d.needs, ...d.dropped, ...d.moving, ...d.done].find((i) => i.key === key);
 	}
 
-	private dismissCatchup(item: CatchupItem): void {
-		this.s.catchup.dismissed[item.key] = item.fingerprint;
-		saveState(this.s);
-		this.recomputeCatchup();
-	}
-
 	private catchupCard(): TspTreeNode | null {
 		const d = this.s.catchupData;
 		const view = d ? catchupRows(d, this.s.catchupShowAll) : null;
@@ -1375,7 +1396,7 @@ class TernBotHubApp {
 		const body: TspTreeNode[] = [];
 		for (const g of catchupByBot(view?.rows ?? [])) {
 			body.push(uiText([span(g.project, "muted")], { key: `cu-h-${g.botId}` }));
-			for (const item of g.items) body.push(this.catchupRow(item));
+			for (const item of g.items) body.push(catchupRow(item));
 		}
 		const canLess = this.s.catchupShowAll && (view?.rows.length ?? 0) > CATCHUP_ROW_CAP;
 		if (view && (view.hidden > 0 || canLess)) {
@@ -1402,36 +1423,6 @@ class TernBotHubApp {
 			{ key: "cu-head", gap: "xs" },
 		);
 		return uiCol([head, ...body], { key: "cu-card", gap: "xs" });
-	}
-
-	private catchupRow(item: CatchupItem): TspTreeNode {
-		const k = `cu-${item.key}`;
-		const small = (text: string, act: string, aria: string, icon?: string, href?: string): TspTreeNode =>
-			uiButton(text, { key: `${k}-${act}`, icon, href, variant: "quiet", shrink: 0, title: aria, aria, actions: { click: act } });
-		const lead = item.stage
-			? `${"●".repeat(Math.max(0, item.stage.done))}${"○".repeat(Math.max(0, item.stage.total - item.stage.done))} `
-			: item.kind === "needs" ? "Needs you · " : item.kind === "dropped" ? "Dropped · " : "";
-		const target = catchupOpenTarget(item);
-		const href = target.kind === "url" ? target.href : undefined;
-		// One action per row: Open. A linked PR or page opens through Tern's link handler.
-		const rowKids: TspTreeNode[] = [
-			uiText([span(`${lead}${item.text}`)], { key: `${k}-text`, grow: 1, shrink: 1, basis: 0 }),
-			small("Open", `cu:open:${item.key}`, href ? `Open ${href}` : `Open ${item.project} chat`, href ? "open" : "message", href),
-		];
-		if (item.kind !== "moving") rowKids.push(small("", `cu:dismiss:${item.key}`, "Dismiss", "x"));
-		const kids: TspTreeNode[] = [uiRow(rowKids, { key: `${k}-row`, gap: "xs" })];
-		if (item.kind === "needs") {
-			if (item.defaultText) kids.push(uiText([span(`Default: ${item.defaultText}`, "muted")], { key: `${k}-def` }));
-			if (item.answers?.length) {
-				kids.push(
-					uiRow(
-						item.answers.map((a, n) => small(a.label, `cu:answer:${item.key}:${n}`, a.label)),
-						{ key: `${k}-ans`, gap: "xs", wrap: true },
-					),
-				);
-			}
-		}
-		return uiCol(kids, { key: k, gap: "none" });
 	}
 
 	private sendText(text: string, attachments: TernBotAttachment[] = [], botId = this.s.selected): void {
@@ -2154,12 +2145,6 @@ class TernBotHubApp {
 			this.render();
 			return;
 		}
-		if (act.startsWith("cu:dismiss:")) {
-			const item = this.catchupItem(act.slice(11));
-			if (item) this.dismissCatchup(item);
-			this.render();
-			return;
-		}
 		if (act.startsWith("cu:open:")) {
 			const item = this.catchupItem(act.slice(8));
 			if (!item) return;
@@ -2171,17 +2156,6 @@ class TernBotHubApp {
 			this.recomputeCatchup();
 			this.render();
 			void this.refreshSnapshot(true);
-			return;
-		}
-		if (act.startsWith("cu:answer:")) {
-			const m = /^cu:answer:(.+):(\d+)$/.exec(act);
-			const item = m ? this.catchupItem(m[1]) : undefined;
-			const answer = item?.answers?.[Number(m?.[2])];
-			if (item && answer) {
-				this.sendText(answer.reply, [], item.botId);
-				this.dismissCatchup(item);
-			}
-			this.render();
 			return;
 		}
 		if (act.startsWith("select:")) {
