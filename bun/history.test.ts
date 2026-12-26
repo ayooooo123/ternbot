@@ -100,13 +100,15 @@ console.log(JSON.stringify([
 	expect(out).toEqual([["t1", "f2"], ["t1", "f2"], ["a", "b"], ["f1"]]);
 });
 
-test("a line over the size limit is skipped, and a deleted transcript does not block the rest", () => {
+test("a line over the size limit keeps its text in bounded memory, and a deleted transcript does not block the rest", () => {
 	const dir = join(home, ".omp/agent/sessions/ternbot/huge");
 	mkdirSync(dir, { recursive: true });
 	const head = JSON.stringify({ type: "session", id: OLD });
 	const first = join(dir, `2026-01-01T00-00-00-000Z_${OLD}.jsonl`);
 	const gone = join(dir, `2026-01-02T00-00-00-000Z_${NEW}.jsonl`);
-	writeFileSync(first, `${[head, msg(1, "user", "before"), msg(2, "user", "z".repeat(20_000_000)), msg(3, "user", "after")].join("\n")}\n`);
+	writeFileSync(first, `${[head, msg(1, "user", "before"), msg(2, "toolResult", "z".repeat(20_000_000)),
+		JSON.stringify({ type: "message", id: "img", timestamp: at(2), message: { role: "user", content: [{ type: "text", text: "[from @hub] see \"this\"\npicture" }, { type: "image", data: "A".repeat(20_000_000) }], attribution: "user" } }),
+		msg(3, "user", "after")].join("\n")}\n`);
 	writeFileSync(gone, `${[JSON.stringify({ type: "session", id: NEW, continuationOf: OLD }), msg(4, "user", "lost")].join("\n")}\n`);
 	const out = child(`
 const { rmSync } = await import("node:fs");
@@ -118,7 +120,7 @@ rmSync(${JSON.stringify(gone)});
 let texts = [], done = false;
 for (let i = 0; !done && i < 20; i++) { const p = olderPage(c); texts = [...p.rows.map((r) => r.text), ...texts]; done = p.done; }
 console.log(JSON.stringify([texts, done, max <= 8 * 1024 * 1024]));`);
-	expect(out).toEqual([["before", "after"], true, true]);
+	expect(out).toEqual([["before", "see \"this\"\npicture", "after"], true, true]);
 });
 
 test("the owner's Hub message that opens like a bot's stays the owner's", () => {
@@ -175,6 +177,30 @@ console.log(JSON.stringify({ tools: ["stay_quiet", "bot_message", "draft_for_app
 process.exit(0);`, ["--restore", newFile]);
 	// bot_forward belongs to specialists only.
 	expect(out).toEqual({ tools: ["stay_quiet", "bot_message", "draft_for_approval", "bot_spawn"], shell: "primary primary", before: ["p/one", 3], set: [true, "p/two"], bad: false });
+});
+
+test("of two copies restored at the same moment, exactly one becomes the bot", async () => {
+	const file = join(home, "race.ts");
+	writeFileSync(file, `${HOST}
+console.log(JSON.stringify([tools.includes("stay_quiet"), process.env.TERNBOT_ROLE || ""]));
+await new Promise((r) => setTimeout(r, 4000));
+process.exit(0);`);
+	const env = { ...process.env, HOME: home, TERNBOT_DIR: join(home, "ternbot"), TERNBOT_ROLE: "", TERNBOT_BOT_ID: "", TERN_PANE: "" };
+	const outs = await Promise.all(Array.from({ length: 4 }, async () => {
+		const p = Bun.spawn(["bun", file, "--restore", newFile], { cwd: home, env, stdout: "pipe", stderr: "ignore" });
+		return JSON.parse((await new Response(p.stdout).text()).trim().split("\n").at(-1)!);
+	}));
+	expect(outs.filter((o) => o[0] && o[1] === "primary")).toHaveLength(1);
+	expect(outs.filter((o) => !o[0] && o[1] === "")).toHaveLength(3);
+}, 20_000);
+
+test("the model does not change while the bot is working", () => {
+	const out = child(`${HOST}
+ctx.isIdle = () => false;
+const res = await sendBotIpc("primary", { type: "set_model", from: "hub", model: "p/two" });
+console.log(JSON.stringify([res.ok, model.id]));
+process.exit(0);`, ["--restore", newFile]);
+	expect(out).toEqual([false, "one"]);
 });
 
 test("a second copy of a live bot gets no role tools and no identity", () => {

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { existsSync, rmSync, statSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { ensureDirs, socketPathFor } from "./registry.ts";
@@ -8,6 +9,33 @@ export interface BotSocketHandle {
 	/** Re-binds the socket if its path was externally unlinked; never overwrites another holder's inode. */
 	ensureListening: () => boolean;
 	close: () => void;
+}
+
+const claims = new Map<string, Database>();
+
+/**
+ * Lets one process at a time start up as a bot, so two copies cannot both find its socket silent
+ * and both take it. SQLite holds the file lock, which the system drops if the process dies.
+ */
+export function claimBot(botId: string): boolean {
+	if (claims.has(botId)) return true;
+	ensureDirs();
+	let db: Database | undefined;
+	try {
+		db = new Database(`${socketPathFor(botId)}.lock`);
+		db.exec("PRAGMA busy_timeout = 0; BEGIN EXCLUSIVE");
+		claims.set(botId, db);
+		return true;
+	} catch {
+		db?.close();
+		return false;
+	}
+}
+
+/** Call once the socket answers, or when the claim is not used. */
+export function releaseBot(botId: string): void {
+	claims.get(botId)?.close();
+	claims.delete(botId);
 }
 
 export function startBotSocketServer(

@@ -12,7 +12,7 @@ import {
 	saveInlineImages,
 } from "./attachments.ts";
 import { isPublicTextBlock, matchesBotSession, toolStep, TraceBuilder } from "./feed.ts";
-import { sendBotIpc, startBotSocketServer, type BotSocketHandle } from "./ipc.ts";
+import { claimBot, releaseBot, sendBotIpc, startBotSocketServer, type BotSocketHandle } from "./ipc.ts";
 import {
 	addLibraryItem,
 	appendFeedItem,
@@ -670,7 +670,9 @@ function restoredIdentity(argv: string[]): ReturnType<typeof identityForSessionF
 export default async function ternbotExtension(pi: ExtensionAPI) {
 	const found = restoredIdentity(process.argv);
 	// Role tools register below, so a second copy of a live bot must learn that it is one first.
-	const restored = found !== null && !(await sendBotIpc(found.botId, { type: "ping" }, 1500)).ok;
+	const claimed = found !== null && claimBot(found.botId);
+	const restored = claimed && !(await sendBotIpc(found.botId, { type: "ping" }, 1500)).ok;
+	if (claimed && !restored) releaseBot(found.botId);
 	if (restored) {
 		process.env.TERNBOT_ROLE = found.role;
 		process.env.TERNBOT_BOT_ID = found.botId;
@@ -1064,6 +1066,10 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 				const now = activeCtx?.models?.current() ?? activeCtx?.model;
 				return { ok: true, botId, models: models.map(modelName), ...(now ? { model: modelName(now) } : {}) };
 			}
+			// OMP closes the provider connection on a change, which would cut off a running reply.
+			if (currentState !== "idle" || activeCtx?.isIdle?.() === false) {
+				return { ok: false, error: "The bot is working. Change the model when it is idle." };
+			}
 			const next = models.find((m) => modelName(m) === req.model);
 			if (!next || !pi.setModel) return { ok: false, error: `Model not available: ${req.model}` };
 			try {
@@ -1220,8 +1226,10 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 				// Probe the socket directly even if the runtime record is missing: another live
 				// tab answering ping owns this bot, so stay a plain chat and never steal or unlink
 				// its socket/runtime record.
-				const held = (!holder || holder.pid !== process.pid) && (await sendBotIpc(candidate.botId, { type: "ping" }, 1500)).ok;
+				const held = !claimBot(candidate.botId)
+					|| ((!holder || holder.pid !== process.pid) && (await sendBotIpc(candidate.botId, { type: "ping" }, 1500)).ok);
 				if (held) {
+					releaseBot(candidate.botId);
 					role = null;
 					botId = "";
 					if (restored) {
@@ -1238,6 +1246,7 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 		const reg = loadRegistry(ctx?.cwd);
 		const myId = role === "primary" ? "primary" : botId;
 		socketHandle = startBotSocketServer(myId, handleIpc, onSubscribe);
+		setTimeout(() => releaseBot(myId), 1000).unref?.();
 		updateTitleAndRuntime(ctx, "idle");
 		// Not now: a wake --prompt starts its turn right after start-up and would collide with a
 		// replayed prompt. Wait until start-up is over; a busy session replays at agent_end.

@@ -10,8 +10,9 @@ const CHUNK = 1024 * 1024;
 const TEXT_MAX = 4096;
 /** One page reads at most this much, so a transcript full of tool output cannot freeze the Hub. */
 const PAGE_BYTES = 48 * 1024 * 1024;
-/** A longer line is tool output or a large image, not chat text; it is skipped without being held in memory. */
+/** A longer line holds large tool output or images; only the text at its start is read. */
 const LINE_MAX = 8 * 1024 * 1024;
+const PREVIEW_BYTES = 64 * 1024;
 
 export interface HistoryCursor {
 	target: Pick<TernBotFeedItem, "botId" | "author" | "icon" | "ternSession">;
@@ -65,6 +66,22 @@ function rowFrom(line: Buffer, target: HistoryCursor["target"]): TernBotFeedItem
 	return text ? { ...base, author: `You → @${target.botId}`, side: "end", text: text.slice(0, TEXT_MAX) } : null;
 }
 
+/** The chat row of a line too long to parse, from its first bytes: omp writes the text before any image. */
+function rowFromHead(head: string, target: HistoryCursor["target"]): TernBotFeedItem | null {
+	const field = (name: string) => new RegExp(`"${name}":"((?:[^"\\\\]|\\\\.)*)`).exec(head)?.[1];
+	const role = /"message":\{"role":"(user|assistant)"/.exec(head)?.[1];
+	const raw = field("text") ?? field("content");
+	if (!role || raw === undefined) return null;
+	let text: string;
+	try {
+		// The cut can fall inside a \u escape.
+		text = JSON.parse(`"${raw.replace(/\\u[0-9a-fA-F]{0,3}$/, "")}"`) as string;
+	} catch {
+		return null;
+	}
+	return rowFrom(Buffer.from(JSON.stringify({ type: "message", id: field("id"), timestamp: field("timestamp"), message: { role, content: text } })), target);
+}
+
 /** Reads one more chunk of a transcript, backward; returns the bytes read. */
 function readBack(file: HistoryCursor["files"][number], target: HistoryCursor["target"]): number {
 	let fd: number;
@@ -85,6 +102,11 @@ function readBack(file: HistoryCursor["files"][number], target: HistoryCursor["t
 			const nl = buf.subarray(0, got).lastIndexOf(10);
 			file.end = nl < 0 ? start : start + nl + 1;
 			file.skipping = nl < 0 && start > 0;
+			if (!file.skipping) {
+				const head = Buffer.allocUnsafe(PREVIEW_BYTES);
+				const row = rowFromHead(head.subarray(0, readSync(fd, head, 0, PREVIEW_BYTES, file.end)).toString("utf8"), target);
+				if (row) file.rows.unshift(row);
+			}
 			return got;
 		}
 		let total = 0;
