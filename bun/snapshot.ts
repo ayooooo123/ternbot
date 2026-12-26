@@ -80,7 +80,7 @@ export function buildSnapshot(selected: string | undefined, view: TernView | und
 	const live = listLiveRuntimes();
 	function connection(id: string, sessionId: string) {
 		const rt = live[id];
-		if (rt) return { state: rt.state, ternPane: rt.ternPane ?? null, activity: rt.activity ?? null, version: rt.version ?? null };
+		if (rt) return { state: rt.state, ternPane: rt.ternPane ?? null, activity: rt.activity ?? null, version: rt.version ?? null, model: rt.model ?? null };
 		return (view && savedChat(view.panes, id, sessionId)) ?? { state: "sleeping", ternPane: null };
 	}
 	const bots = Object.values(reg.bots).map((b) => {
@@ -99,6 +99,7 @@ export function buildSnapshot(selected: string | undefined, view: TernView | und
 			preset: b.preset,
 			role: b.role,
 			cwd: b.cwd,
+			pinnedModel: b.model ?? null,
 			pid: live[b.id]?.pid ?? null,
 			autoresearch: b.autoresearch ?? null,
 			library: b.library ?? [],
@@ -172,7 +173,8 @@ export function buildSnapshot(selected: string | undefined, view: TernView | und
 			rows.push(row);
 		}
 		rows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-		feed.push(...rows.slice(-12));
+		// The open chat shows every kept row; a listing of all chats stays short.
+		feed.push(...(selected ? rows : rows.slice(-12)));
 	}
 	if (!selected) feed.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 	return {

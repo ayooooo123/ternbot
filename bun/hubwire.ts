@@ -3,29 +3,24 @@
 import type { HygieneItem, HygieneKind, HygienePlan } from "./hygiene.ts";
 import type { BotLive, LiveTool, LiveTurn, OutboxItem } from "./live.ts";
 import { statusLine } from "./live.ts";
+import { messageSender } from "./registry.ts";
 import type { TernBotFeedItem, TernBotTrace } from "./types.ts";
 
 export const LINK_MIN_MS = 250;
 export const LINK_MAX_MS = 5000;
 
-// `[from @hub]`, `[from @x]`, `[Forwarded from @x (hop=1)]` and a leading `From @x:` / `From @x —`.
-const SENDER_PREFIX = /^\s*(?:\[from @([\w-]+)\]|\[Forwarded from @([\w-]+)(?: \(hop=\d+\))?\]|From @([\w-]+)\s*(?::|—|-)\s)\s*/;
+const DUPLICATE_MS = 10 * 60_000;
 
 /**
- * Who really sent an owner-side ("end") thread row: the bot named by the author
- * (`@x → @y`) or by the outermost non-hub `[from @x]` prefix, else the owner (null).
- * `body` drops every leading sender prefix; stored text stays unchanged.
+ * Older transcript rows and the live feed as one thread, oldest first. The two name the same
+ * message with different ids, so a match is the same side and text within ten minutes.
  */
-export function messageSender(author: string, text: string): { from: string; body: string } | null {
-	let from = /^@([\w-]+) →/.exec(author)?.[1] ?? null;
-	let body = text;
-	for (let m = SENDER_PREFIX.exec(body); m; m = SENDER_PREFIX.exec(body)) {
-		const id = m[1] ?? m[2] ?? m[3]!;
-		if (!from && id !== "hub") from = id;
-		body = body.slice(m[0].length);
-	}
-	if (!from || from === "hub") return null;
-	return { from, body };
+export function mergeHistory<T extends { side: "start" | "end"; text: string; author: string; createdAt: string }>(older: T[], feed: T[]): T[] {
+	const key = (row: T) => `${row.side} ${(messageSender(row.author, row.text)?.body ?? row.text).trim().slice(0, 200)}`;
+	const times = new Map<string, number[]>();
+	for (const row of feed) times.set(key(row), [...(times.get(key(row)) ?? []), Date.parse(row.createdAt)]);
+	const extra = older.filter((row) => !times.get(key(row))?.some((t) => Math.abs(t - Date.parse(row.createdAt)) < DUPLICATE_MS));
+	return [...extra, ...feed].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
 /** Delay before reconnect attempt `attempt` (0-based): 250 ms doubling to 5 s. */

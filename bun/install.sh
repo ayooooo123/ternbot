@@ -30,7 +30,7 @@ for arg in "$@"; do
 done
 src="$(cd "$(dirname "$0")" && pwd)"
 dest="${TERNBOT_DIR:-$HOME/.omp/agent/ternbot}"
-files=(attachments.ts catchup.ts cli.ts extension.ts feed.ts forward.ts hive.ts hive-ingest.ts hub.ts hubwire.ts hygiene.ts inbox.ts ipc.ts live.ts registry.ts snapshot.ts suggest.ts tern-extras.ts types.ts hub-launch.sh launcher.sh)
+files=(attachments.ts catchup.ts cli.ts extension.ts feed.ts forward.ts hive.ts hive-ingest.ts history.ts hub.ts hubwire.ts hygiene.ts inbox.ts ipc.ts live.ts registry.ts snapshot.ts suggest.ts tern-extras.ts types.ts hub-launch.sh launcher.sh)
 # Files earlier installs had that this one no longer ships.
 retired=(tsp.ts)
 sdk_version=1.0.3

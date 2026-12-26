@@ -243,6 +243,11 @@ interface ExtensionUI {
 	addAutocompleteProvider?(factory: (base: AutocompleteProvider | null) => AutocompleteProvider): void;
 }
 
+interface ModelRef {
+	provider: string;
+	id: string;
+}
+
 interface ExtensionCtx {
 	cwd?: string;
 	ui?: ExtensionUI;
@@ -250,6 +255,8 @@ interface ExtensionCtx {
 	sessionManager?: { getSessionId?(): string; getSessionFile?(): string | undefined };
 	abort?(): void;
 	isIdle?(): boolean;
+	model?: ModelRef;
+	models?: { list(): ModelRef[]; current(): ModelRef | undefined };
 	hasPendingMessages?(): boolean;
 	/** OMP 19.8+: this session's background jobs (bash jobs, backgrounded eval cells, task jobs). */
 	getAsyncJobSnapshot?(): { running: unknown[] } | null;
@@ -275,6 +282,7 @@ interface ExtensionAPI {
 	appendEntry?(customType: string, data?: Record<string, unknown>): void;
 	getActiveTools?(): string[];
 	setActiveTools?(tools: string[]): Promise<void> | void;
+	setModel?(model: ModelRef): Promise<boolean>;
 	registerCommand?(
 		name: string,
 		def: {
@@ -645,7 +653,27 @@ export async function dispatchAutoresearchOffViaTern(ternPane: string | undefine
 	}
 }
 
+const modelName = (m: ModelRef): string => `${m.provider}/${m.id}`;
+
+/**
+ * Tern restores a pane as `omp --restore FILE ...` without the launcher's env, so a restored bot
+ * reads who it is from its own session file. The env is set again too: the bot's shell commands
+ * (`cli.ts send`) sign with it, and without it they would speak as the owner.
+ */
+export function restoreIdentityEnv(argv: string[]): boolean {
+	if (process.env.TERNBOT_ROLE) return false;
+	const at = argv.findIndex((a) => /^--(restore|resume|session)(=|$)/.test(a));
+	const file = at < 0 ? undefined : argv[at]!.includes("=") ? argv[at]!.slice(argv[at]!.indexOf("=") + 1) : argv[at + 1];
+	if (!file?.endsWith(".jsonl")) return false;
+	const who = identityForSessionFile(loadRegistry(), file);
+	if (!who) return false;
+	process.env.TERNBOT_ROLE = who.role;
+	process.env.TERNBOT_BOT_ID = who.botId;
+	return true;
+}
+
 export default function ternbotExtension(pi: ExtensionAPI) {
+	const restored = restoreIdentityEnv(process.argv);
 	const roleEnv = process.env.TERNBOT_ROLE;
 	let role: "primary" | "bot" | null =
 		roleEnv === "primary" || roleEnv === "bot" ? roleEnv : null;
@@ -807,6 +835,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 		if (socketHandle) {
 			const registered = bot?.sessionId ?? (role === "primary" ? reg.primary.sessionId : undefined);
 			const thread = registered && threadSessionFor(ctx, registered);
+			const model = ctx?.models?.current() ?? ctx?.model;
 			writeRuntimeRecord({
 				botId: role === "primary" ? "primary" : botId,
 				role,
@@ -821,6 +850,7 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				...(state === "working" && activity ? { activity } : {}),
 				...(state === "working" || state === "blocked" ? { trace: trace.pending() } : {}),
 				...(CODE_VERSION ? { version: CODE_VERSION } : {}),
+				...(model ? { model: modelName(model) } : {}),
 				updatedAt: new Date().toISOString(),
 			});
 		}
@@ -1027,6 +1057,25 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				...(CODE_VERSION ? { version: CODE_VERSION } : {}),
 			};
 		}
+		if (req.type === "models" || req.type === "set_model") {
+			const models = activeCtx?.models?.list() ?? [];
+			if (req.type === "models") {
+				const now = activeCtx?.models?.current() ?? activeCtx?.model;
+				return { ok: true, botId, models: models.map(modelName), ...(now ? { model: modelName(now) } : {}) };
+			}
+			const next = models.find((m) => modelName(m) === req.model);
+			if (!next || !pi.setModel) return { ok: false, error: `Model not available: ${req.model}` };
+			try {
+				if (!(await pi.setModel(next))) return { ok: false, error: `No sign-in for ${next.provider}` };
+			} catch (err) {
+				return { ok: false, error: err instanceof Error ? err.message : String(err) };
+			}
+			// A pinned model is passed on every launch and would undo this choice at the next wake.
+			const pinned = role === "bot" ? loadRegistry(activeCtx?.cwd).bots[botId] : undefined;
+			if (pinned?.model) createOrUpdateBot({ name: botId, cwd: pinned.cwd, model: req.model });
+			updateTitleAndRuntime(activeCtx, currentState, lastActivity);
+			return { ok: true, botId, model: req.model };
+		}
 		if (req.type === "prompt") {
 			try {
 				// A retry of a send the bot already has (same clientId) is never sent twice.
@@ -1174,6 +1223,10 @@ export default function ternbotExtension(pi: ExtensionAPI) {
 				if (held) {
 					role = null;
 					botId = "";
+					if (restored) {
+						delete process.env.TERNBOT_ROLE;
+						delete process.env.TERNBOT_BOT_ID;
+					}
 				} else if (!role) {
 					({ role, botId } = candidate);
 				}

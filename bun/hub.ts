@@ -20,6 +20,7 @@ import {
 	loadCatchupInput,
 } from "./catchup.ts";
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
+import { type HistoryCursor, olderPage, openHistory } from "./history.ts";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
 import {
 	approvalReply,
@@ -27,7 +28,7 @@ import {
 	hygieneKindLabel,
 	hygieneQueue,
 	linkDecision,
-	messageSender,
+	mergeHistory,
 	liveTurnView,
 	approvalStates,
 	openAsk,
@@ -49,7 +50,7 @@ import {
 	removeSend,
 	setLink,
 } from "./live.ts";
-import { isPidAlive, listLiveRuntimes, readRuntimeRecord, RUNTIME_DIR, TERNBOT_DIR } from "./registry.ts";
+import { isBotTraffic, isPidAlive, listLiveRuntimes, loadRegistry, messageSender, readRuntimeRecord, RUNTIME_DIR, TERNBOT_DIR } from "./registry.ts";
 import { buildSnapshot, inspectTernAsync, type TernView } from "./snapshot.ts";
 import { connect, type Key, Node, type Session, type ViewInput } from "@stencil-hq/tern";
 import {
@@ -194,6 +195,9 @@ interface BotInfo {
 	browserProfile?: string;
 	state: string;
 	activity?: string;
+	sessionId?: string;
+	model?: string | null;
+	pinnedModel?: string | null;
 	library?: Array<{ title: string; pathOrUrl: string }>;
 }
 
@@ -204,6 +208,7 @@ interface PrimaryInfo {
 	state: string;
 	activity?: string;
 	ternPane?: string;
+	model?: string | null;
 }
 
 interface FeedItem {
@@ -906,6 +911,12 @@ export class TernBotHubApp {
 	private resumeToken = "";
 	/** The last nodes of each message in the thread, with the values they were built from. */
 	private messageMemo = new Map<string, { sig: unknown[]; nodes: HubNode[] }>();
+	/** Messages older than the feed, for the open chat; empty until the owner asks. */
+	private older: { botId: string; cursor: HistoryCursor; rows: FeedItem[]; done: boolean } | null = null;
+	/** Messages other bots sent to this one are hidden until the owner asks. */
+	private showBotMessages = false;
+	/** Models the bot in the Manage sheet can use; null until it answers. */
+	private picker: { botId: string; provider: string; models: string[]; error?: string } | null = null;
 	private pollTimer: NodeJS.Timeout | undefined = undefined;
 	private snapInFlight = false;
 	private outbox: Outgoing[] = [];
@@ -1207,6 +1218,60 @@ export class TernBotHubApp {
 		}
 	}
 
+	private loadOlder(): void {
+		const id = this.s.selected;
+		const bot = findBot(this.s.bots, id);
+		const sessionId = id === "primary" ? this.s.primary?.sessionId : loadRegistry().bots[id]?.sessionId;
+		if (!sessionId) return;
+		if (this.older?.botId !== id) {
+			const target = { botId: id, author: bot?.name ?? "Primary", icon: bot?.icon ?? "✨", ternSession: "" };
+			this.older = { botId: id, cursor: openHistory(sessionId, target), rows: [], done: false };
+		}
+		const older = this.older;
+		const feed = this.s.feed.filter((f) => f.botId === id);
+		// The first pages can repeat the feed; read on until the owner sees something new.
+		const visible = () => mergeHistory(older.rows, feed).filter((r) => this.showBotMessages || !isBotTraffic(r)).length;
+		const before = visible();
+		try {
+			for (let i = 0; i < 5 && !older.done && visible() < before + 10; i++) {
+				const page = olderPage(older.cursor);
+				older.rows = [...page.rows, ...older.rows];
+				older.done = page.done;
+			}
+		} catch (err) {
+			this.s.lastError = `Older messages could not be read: ${err instanceof Error ? err.message : String(err)}`;
+		}
+		this.render();
+	}
+
+	private async loadModels(): Promise<void> {
+		const botId = this.s.selected;
+		this.picker = null;
+		const state = botId === "primary" ? this.s.primary?.state : findBot(this.s.bots, botId)?.state;
+		if (!state || state === "sleeping" || state === "native") return;
+		const res = await sendBotIpc(botId, { type: "models" }, 4000);
+		if (this.unmounted || this.s.selected !== botId) return;
+		const models = res.models ?? [];
+		this.picker = {
+			botId,
+			models,
+			provider: (res.model ?? models[0] ?? "").split("/")[0]!,
+			...(res.ok ? {} : { error: res.error === "unknown request type" ? "This bot runs older code. Its model can be changed here after its next restart." : res.error ?? "No answer" }),
+		};
+		this.render();
+	}
+
+	private async changeModel(model: string): Promise<void> {
+		const botId = this.s.selected;
+		const res = await sendBotIpc(botId, { type: "set_model", from: "hub", model }, 10_000);
+		if (this.unmounted) return;
+		if (this.picker?.botId === botId) {
+			const { error: _, ...rest } = this.picker;
+			this.picker = res.ok ? rest : { ...rest, error: res.error ?? "The model did not change" };
+		}
+		await this.refreshSnapshot(true);
+	}
+
 	private closeSheet(): void {
 		this.s.activeSheet = null;
 		this.s.confirmDelete = null;
@@ -1373,7 +1438,13 @@ export class TernBotHubApp {
 		if (this.botStates !== prevStates) this.recomputeCatchup();
 		this.s.sessions =
 			Array.isArray(p.sessions) && p.sessions.length > 0 ? (p.sessions as string[]) : ["TernBot"];
-		this.s.feed = Array.isArray(p.feed) ? (p.feed as FeedItem[]) : [];
+		const feed = Array.isArray(p.feed) ? (p.feed as FeedItem[]) : [];
+		// Rows that leave the feed stay in an opened history, or a gap would grow between the two.
+		if (this.older?.botId === requestedFor && this.s.feedFor === requestedFor) {
+			const kept = new Set(feed.map((f) => f.id));
+			this.older.rows.push(...this.s.feed.filter((f) => f.botId === requestedFor && !kept.has(f.id)));
+		}
+		this.s.feed = feed;
 		this.s.live = p.live && typeof p.live === "object" ? (p.live as HubState["live"]) : null;
 		this.s.feedFor = requestedFor;
 		this.outbox = this.outbox.filter(
@@ -2061,6 +2132,21 @@ export class TernBotHubApp {
 			return;
 		}
 
+		if (this.s.activeSheet === "inspect" && (kind === "select" || kind === "change")) {
+			const key = /\.(model-provider|model-id)\./.exec(source)?.[1];
+			if (!key || !this.picker) return;
+			if (kind === "select") {
+				this.s.openMenu = this.s.openMenu === key ? null : key;
+			} else {
+				this.s.openMenu = null;
+				const val = typeof ev.value === "string" ? ev.value : "";
+				if (key === "model-provider") this.picker.provider = val;
+				else if (val) void this.changeModel(val);
+			}
+			this.render();
+			return;
+		}
+
 		if (kind === "activate" && source.endsWith("quick-starters")) {
 			if (this.s.busy || this.s.activeSheet !== null) return;
 			const [group, idxStr] = String(ev.item ?? "").split(":");
@@ -2196,7 +2282,17 @@ export class TernBotHubApp {
 			this.render();
 			return;
 		}
+		if (act === "history:older") {
+			this.loadOlder();
+			return;
+		}
+		if (act === "history:bots") {
+			this.showBotMessages = !this.showBotMessages;
+			this.render();
+			return;
+		}
 		if (act === "sheet:inspect") {
+			void this.loadModels();
 			this.s.activeSheet = "inspect";
 			this.s.confirmDelete = null;
 			this.s.openMenu = null;
@@ -2656,7 +2752,10 @@ export class TernBotHubApp {
 	private thread(recipientKey: string, name: string, state: string): HubNode {
 		const messages: HubNode[] = [];
 		let previous: string | null = null;
-		const shown = this.s.feed.filter((item) => item.botId === this.s.selected);
+		const older = this.older?.botId === this.s.selected ? this.older : null;
+		const feed = this.s.feed.filter((item) => item.botId === this.s.selected);
+		const shown = older ? mergeHistory(older.rows, feed) : feed;
+		let botMessages = 0;
 		const views = new Map<string, ReceiptView>();
 		for (const item of shown) if (item.side === "end" && item.receipt) views.set(item.id, item.receipt);
 		for (const out of this.outbox) {
@@ -2680,6 +2779,10 @@ export class TernBotHubApp {
 		for (const shownItem of shown) {
 			// A message another bot sent sits on the bot side under that bot's badge, not as "You".
 			const sender = shownItem.side === "end" ? messageSender(shownItem.author, shownItem.text) : null;
+			if (isBotTraffic(shownItem)) {
+				botMessages += 1;
+				if (!this.showBotMessages) continue;
+			}
 			const item = sender ? { ...shownItem, side: "start" as const, text: sender.body } : shownItem;
 			const senderInfo = sender ? (sender.from === "primary" ? this.s.primary : findBot(this.s.bots, sender.from)) : undefined;
 			const author = sender
@@ -2801,6 +2904,18 @@ export class TernBotHubApp {
 			if (liveNode) {
 				messages.push(uiNode("message", { key: "message-live", variant: "auto", side: "start", author: name }, [liveNode]));
 			}
+		}
+
+		if (messages.length > 0 || botMessages > 0) {
+			const controls: HubNode[] = [];
+			if (!older?.done) {
+				controls.push(uiButton("Load older messages", { key: "older", icon: "arrow-up", variant: "quiet", size: "sm", actions: { click: "history:older" } }));
+			}
+			if (botMessages > 0) {
+				const label = `${this.showBotMessages ? "Hide" : "Show"} ${botMessages} bot message${botMessages === 1 ? "" : "s"}`;
+				controls.push(uiButton(label, { key: "bots", variant: "quiet", size: "sm", actions: { click: "history:bots" } }));
+			}
+			if (controls.length) messages.unshift(uiRow(controls, { key: "history-controls", gap: "xs", align: "center", wrap: true }));
 		}
 
 		if (messages.length === 0) {
@@ -3017,9 +3132,10 @@ export class TernBotHubApp {
 		//   (+ -> Photo Library / Take Photo / Choose Files) directly inside this row — identical to `omp`.
 		// - On desktop, our `tb-desktop-attach` (+) button opens the Attach sheet; HUB_EXTRA_CSS hides it
 		//   wherever Tern's `.sf-attach` leads the row.
+		const model = (this.s.selected === "primary" ? this.s.primary : findBot(this.s.bots, this.s.selected))?.model;
 		const barHint = hasAttachments
 			? `${draft.attachments.length} attached`
-			: `@${this.s.selected}`;
+			: `@${this.s.selected}${model ? ` · ${model.slice(model.lastIndexOf("/") + 1)}` : ""}`;
 		dock.push(
 			uiRow(
 				[
@@ -3286,10 +3402,28 @@ export class TernBotHubApp {
 			]),
 			uiKv([
 				["Status", STATUS[selectedState] ?? selectedState],
+				["Model", (selectedBot ?? this.s.primary)?.model ?? selectedBot?.pinnedModel ?? "Shown when the bot is awake"],
 				["Session", selectedSession],
 				["Folder", selectedBot?.cwd ?? this.s.primary?.cwd ?? "—"],
 			]),
 		];
+		const picker = this.picker?.botId === this.s.selected ? this.picker : null;
+		if (picker) {
+			const current = (selectedBot ?? this.s.primary)?.model ?? "";
+			const menu = (key: string, label: string, value: string, options: Array<string | { value: string; label: string }>): HubNode =>
+				uiNode("field", { key, label }, [
+					uiNode("select", { key: "choice", aria: label, options, value, open: this.s.openMenu === key, disabled: this.s.busy }),
+				]);
+			if (picker.models.length) {
+				const prefix = `${picker.provider}/`;
+				const inProvider = picker.models.filter((m) => m.startsWith(prefix)).map((m) => ({ value: m, label: m.slice(prefix.length) }));
+				sheetBody.push(
+					menu("model-provider", "Model provider", picker.provider, [...new Set(picker.models.map((m) => m.split("/")[0]!))]),
+					menu("model-id", "Change model", current.startsWith(prefix) ? current : "", inProvider),
+				);
+			}
+			if (picker.error) sheetBody.push(uiText([span(picker.error, "error")], { key: "model-error" }));
+		}
 		if (selectedBot) {
 			const manageBtns: HubNode[] = [
 				uiButton("Browser", {
