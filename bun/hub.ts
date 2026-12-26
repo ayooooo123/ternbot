@@ -13,10 +13,14 @@ import {
 	type RecentAttachableItem,
 } from "./attachments.ts";
 import {
+	CATCHUP_ICON,
 	CATCHUP_ROW_CAP,
 	type Catchup,
 	type CatchupItem,
+	catchupByBot,
+	catchupOpenTarget,
 	catchupRows,
+	HYGIENE_ICON,
 	computeCatchup,
 	loadCatchupInput,
 } from "./catchup.ts";
@@ -410,13 +414,6 @@ function localDay(d = new Date()): string {
 	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-function nextMorning(now = new Date()): string {
-	const d = new Date(now);
-	d.setHours(8, 0, 0, 0);
-	if (d <= now) d.setDate(d.getDate() + 1);
-	return d.toISOString();
-}
-
 const HUB_EXTRA_CSS = `
 /* Name over status ("Primary" / "Ready"), never run together; long text ends in an ellipsis. */
 .tb-label {
@@ -572,6 +569,33 @@ function uiButton(text: string, p?: Record<string, unknown>): HubNode {
 function uiText(spans: Array<{ t: string; s?: string }> | string, p?: Record<string, unknown>): HubNode {
 	const list = typeof spans === "string" ? [span(spans)] : spans;
 	return uiNode("text", { spans: list, ...p });
+}
+
+/** One catch-up item: a single truncated line and one Open action. Answers happen in the bot's chat. */
+export function catchupRow(item: CatchupItem): HubNode {
+	const k = `cu-${item.key}`;
+	const lead = item.stage
+		? `${"●".repeat(Math.max(0, item.stage.done))}${"○".repeat(Math.max(0, item.stage.total - item.stage.done))} `
+		: item.kind === "needs" ? "Needs you · " : item.kind === "dropped" ? "Dropped · " : "";
+	const target = catchupOpenTarget(item);
+	const href = target.kind === "url" ? target.href : undefined;
+	const aria = href ? `Open ${href}` : `Open ${item.project} chat`;
+	return uiRow(
+		[
+			uiText([span(`${lead}${item.text}`)], { key: `${k}-text`, grow: 1, shrink: 1, basis: 0, lines: 1, truncate: "end" }),
+			uiButton("Open", {
+				key: `${k}-open`,
+				icon: href ? "open" : "message",
+				href,
+				variant: "quiet",
+				shrink: 0,
+				title: aria,
+				aria,
+				actions: { click: `cu:open:${item.key}` },
+			}),
+		],
+		{ key: k, gap: "xs" },
+	);
 }
 
 function uiMd(text: string): HubNode {
@@ -1661,12 +1685,6 @@ export class TernBotHubApp {
 		return [...d.needs, ...d.dropped, ...d.moving, ...d.done].find((i) => i.key === key);
 	}
 
-	private dismissCatchup(item: CatchupItem): void {
-		this.s.catchup.dismissed[item.key] = item.fingerprint;
-		saveState(this.s);
-		this.recomputeCatchup();
-	}
-
 	private catchupCard(): HubNode | null {
 		const d = this.s.catchupData;
 		const view = d ? catchupRows(d, this.s.catchupShowAll) : null;
@@ -1681,20 +1699,10 @@ export class TernBotHubApp {
 				{ key: "cu-card", gap: "xs" },
 			);
 		}
-		const titles: Record<CatchupItem["kind"], string> = {
-			needs: "Needs you",
-			dropped: "Dropped",
-			moving: "Moving",
-			done: "Done since you last looked",
-		};
 		const body: HubNode[] = [];
-		let last: CatchupItem["kind"] | null = null;
-		for (const item of view?.rows ?? []) {
-			if (item.kind !== last) {
-				last = item.kind;
-				body.push(uiText([span(titles[item.kind], "muted")], { key: `cu-h-${item.kind}` }));
-			}
-			body.push(this.catchupRow(item));
+		for (const g of catchupByBot(view?.rows ?? [])) {
+			body.push(uiText([span(g.project, "muted")], { key: `cu-h-${g.botId}` }));
+			for (const item of g.items) body.push(catchupRow(item));
 		}
 		const canLess = this.s.catchupShowAll && (view?.rows.length ?? 0) > CATCHUP_ROW_CAP;
 		if (view && (view.hidden > 0 || canLess)) {
@@ -1721,38 +1729,6 @@ export class TernBotHubApp {
 			{ key: "cu-head", gap: "xs" },
 		);
 		return uiCol([head, ...body], { key: "cu-card", gap: "xs" });
-	}
-
-	private catchupRow(item: CatchupItem): HubNode {
-		const k = `cu-${item.key}`;
-		const small = (text: string, act: string, aria: string, icon?: string): HubNode =>
-			uiButton(text, { key: `${k}-${act}`, icon, variant: "quiet", shrink: 0, title: aria, aria, actions: { click: act } });
-		const lead = item.stage
-			? `${"●".repeat(Math.max(0, item.stage.done))}${"○".repeat(Math.max(0, item.stage.total - item.stage.done))} `
-			: "";
-		const rowKids: HubNode[] = [
-			uiText([span(`${lead}${item.text}`)], { key: `${k}-text`, grow: 1, shrink: 1, basis: 0 }),
-			small("Open", `select:${item.botId}`, `Open ${item.project}`),
-		];
-		if (item.kind !== "moving") {
-			rowKids.push(
-				small("", `cu:snooze:${item.key}`, "Snooze until tomorrow", "clock"),
-				small("", `cu:dismiss:${item.key}`, "Dismiss", "x"),
-			);
-		}
-		const kids: HubNode[] = [uiRow(rowKids, { key: `${k}-row`, gap: "xs" })];
-		if (item.kind === "needs") {
-			if (item.defaultText) kids.push(uiText([span(`Default: ${item.defaultText}`, "muted")], { key: `${k}-def` }));
-			if (item.answers?.length) {
-				kids.push(
-					uiRow(
-						item.answers.map((a, n) => small(a.label, `cu:answer:${item.key}:${n}`, a.label)),
-						{ key: `${k}-ans`, gap: "xs", wrap: true },
-					),
-				);
-			}
-		}
-		return uiCol(kids, { key: k, gap: "none" });
 	}
 
 	private sendText(text: string, attachments: TernBotAttachment[] = [], botId = this.s.selected): void {
@@ -2532,28 +2508,17 @@ export class TernBotHubApp {
 			this.render();
 			return;
 		}
-		if (act.startsWith("cu:dismiss:") || act.startsWith("cu:snooze:")) {
-			const snooze = act.startsWith("cu:snooze:");
-			const item = this.catchupItem(act.slice(snooze ? 10 : 11));
-			if (item) {
-				if (snooze) {
-					this.s.catchup.snoozed[item.key] = nextMorning();
-					saveState(this.s);
-					this.recomputeCatchup();
-				} else this.dismissCatchup(item);
-			}
+		if (act.startsWith("cu:open:")) {
+			const item = this.catchupItem(act.slice(8));
+			if (!item) return;
+			// Jump to the bot's chat and get the card out of the way; a URL row also opens its link via href.
+			this.selectBot(item.botId);
+			this.s.catchupOpen = false;
+			this.s.catchupByButton = false;
+			this.closeSheet();
+			this.recomputeCatchup();
 			this.render();
-			return;
-		}
-		if (act.startsWith("cu:answer:")) {
-			const m = /^cu:answer:(.+):(\d+)$/.exec(act);
-			const item = m ? this.catchupItem(m[1]) : undefined;
-			const answer = item?.answers?.[Number(m?.[2])];
-			if (item && answer) {
-				this.sendText(answer.reply, [], item.botId);
-				this.dismissCatchup(item);
-			}
-			this.render();
+			void this.refreshSnapshot(true);
 			return;
 		}
 		if (act.startsWith("select:")) {
@@ -2830,7 +2795,7 @@ export class TernBotHubApp {
 			items.push(
 				uiButton(compact ? "" : "Catch-up", {
 					key: "catchup",
-					icon: "sparkle",
+					icon: CATCHUP_ICON,
 					variant: "quiet",
 					shrink: 0,
 					title: "Catch-up",
@@ -2841,7 +2806,7 @@ export class TernBotHubApp {
 			items.push(
 				uiButton(compact ? "" : "Hygiene", {
 					key: "hygiene",
-					icon: "sparkles",
+					icon: HYGIENE_ICON,
 					variant: "quiet",
 					disabled: this.s.busy,
 					shrink: 0,
