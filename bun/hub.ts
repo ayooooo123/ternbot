@@ -3028,14 +3028,26 @@ export class TernBotHubApp {
 			const kids: HubNode[] = [];
 			const trace = traceNode(`trace-${pushTurn.key}`, pushTurn.trace, pushTurn.streaming);
 			if (trace) kids.push(trace);
-			if (pushTurn.text) kids.push(uiNode("md", { text: pushTurn.text, run: false, stream: pushTurn.streaming }));
+			const [first, ...rest] = pushTurn.parts;
+			if (first !== undefined) kids.push(uiNode("md", { text: first, run: false, stream: pushTurn.streaming && rest.length === 0 }));
+			const variant = pushTurn.variant;
 			messages.push(
 				uiNode(
 					"message",
-					{ key: `message-${pushTurn.key}`, variant: "auto", side: "start", author: name, continued: previous === name },
+					{ key: `message-${pushTurn.key}`, variant, side: "start", author: name, continued: previous === name },
 					kids,
 				),
 			);
+			rest.forEach((part, i) => {
+				const last = i === rest.length - 1;
+				messages.push(
+					uiNode(
+						"message",
+						{ key: `message-${pushTurn.key}-${i + 1}`, variant, side: "start", author: name, continued: true },
+						[uiNode("md", { text: part, run: false, stream: pushTurn.streaming && last })],
+					),
+				);
+			});
 		} else if (!this.linked(this.s.selected)) {
 			const live = this.s.live?.botId === this.s.selected && this.s.feedFor === this.s.selected ? this.s.live : null;
 			const liveNode = live && traceNode("trace-live", live.trace, true);

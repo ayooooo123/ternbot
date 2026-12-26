@@ -246,7 +246,7 @@ export function sessionActivity(
 			const reply = builder.addMessage(entry.message);
 			if (!reply || !Number.isFinite(Date.parse(entry.timestamp))) continue;
 			result.push({
-				...target, id: entry.id, createdAt: entry.timestamp, text: reply.text.slice(0, 4096), side: "start",
+				...target, id: entry.id, createdAt: entry.timestamp, text: reply.text, side: "start",
 				...(reply.trace ? { trace: reply.trace } : {}),
 			});
 		}

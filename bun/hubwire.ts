@@ -134,6 +134,9 @@ export interface LiveTurnView {
 	key: string;
 	trace: TernBotTrace;
 	text: string;
+	/** Bubbles laid out exactly as the finished feed row will be, so the handoff never reflows. */
+	parts: string[];
+	variant: "bubble" | "auto";
 	streaming: boolean;
 }
 
@@ -152,7 +155,16 @@ export function liveTurnView(
 		if (feed.some((f) => f.side === "start" && (f.id === turn.msgId || (text && f.text.trim() === text)))) return null;
 	}
 	if (!turn.text && turn.tools.length === 0) return null;
-	return { key: `turn-${turn.msgId || "pending"}`, trace: toolTrace(turn.tools), text: turn.text, streaming: turn.streaming };
+	const parts = turn.text.trim() ? splitReply(turn.text) : [];
+	return {
+		// Same key as the feed row that replaces it (`message-<msgId>`), so the node updates in place.
+		key: turn.msgId || "turn-pending",
+		trace: toolTrace(turn.tools),
+		text: turn.text,
+		parts,
+		variant: replyVariant(parts),
+		streaming: turn.streaming,
+	};
 }
 
 const PHASE_TEXT: Record<string, string> = {

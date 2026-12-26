@@ -85,6 +85,12 @@ test("snapshot shows replies from the file that continues the pane's session aft
 	expect(feedTexts()).toContain("reply after compaction");
 });
 
+test("a long reply reaches the Hub whole, matching what streamed", () => {
+	const long = `${"word ".repeat(1200)}end of reply`;
+	session(LIVE, { continuationOf: STARTED }, long);
+	expect(feedTexts()).toContain(long);
+});
+
 test("snapshot ignores a runtime session file that does not continue the pane's session", () => {
 	session(LIVE, { continuationOf: "01a20000-0000-4000-8000-000000000009" }, "reply from another chain");
 	expect(feedTexts()).not.toContain("reply from another chain");

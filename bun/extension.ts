@@ -1480,7 +1480,7 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 			author: bot?.name ?? "Primary",
 			icon: bot?.icon ?? "✨",
 			side: "start",
-			text: text.slice(0, 4096),
+			text,
 			ternSession: target.ternSession,
 			...(reply.trace ? { trace: reply.trace } : {}),
 		});
