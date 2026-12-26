@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { approvalReply, approvalStates } from './hubwire.ts';
+import type { TernBotFeedItem } from './types.ts';
 
 type Kind = 'merge' | 'push-main' | 'tag' | 'release' | 'publish' | 'deploy';
 type Action = { kind: Kind; target: string; command: string };
@@ -101,6 +103,29 @@ export function decide(root: string, card: Card, choice: 'send' | 'always' | 'ca
 		for (const c of cards) if (c.key === key && c.state === 'approved') c.state = 'used';
 		cards.push({id, key, at: Date.now(), state: choice === 'cancel' ? 'cancelled' : choice === 'always' ? 'used' : 'approved'});
 	});
+}
+
+type Row = Pick<TernBotFeedItem, 'id' | 'botId' | 'side' | 'author' | 'text' | 'approval'>;
+
+// A failed notification can be retried through the outbox. A second tap must
+// never grant the same command again, even after restarting the Hub.
+export function hubApprovals(root: string, rows: readonly Row[]) {
+	const states = approvalStates(rows);
+	if (!rows.some(row => row.approval?.command)) return states;
+	const decisions = new Map(policy(root).cards?.map(c => [c.id, c.state]));
+	for (const row of rows) {
+		if (!row.approval?.command || !row.approval.sessionId) continue;
+		const state = decisions.get(fingerprint(row.botId, row.approval.sessionId, row.id));
+		if (state) states.set(row.id, state === 'cancelled' ? 'cancelled' : 'approved');
+		else if (states.get(row.id) !== 'edited') states.set(row.id, 'pending');
+	}
+	return states;
+}
+
+export function answerCard(root: string, item: Row, choice: 'send' | 'always' | 'cancel') {
+	if (!item.approval) throw new Error('Missing card');
+	if (item.approval.command) decide(root, item, choice);
+	return approvalReply(choice === 'cancel' ? 'cancel' : 'send', item.approval.action, item.id);
 }
 
 export function canDraft(root: string, bot: string, session: string, command: string, messages: {author:string; text:string; createdAt:string}[]) {

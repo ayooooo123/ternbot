@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, type FSWatcher, mkdirSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
-import { classify, decide } from "./gate.ts";
+import { answerCard, classify, hubApprovals } from "./gate.ts";
 import {
 	formatByteSize,
 	listRecentAttachableFiles,
@@ -23,14 +23,12 @@ import {
 import { defaultPaths as hivePaths, ingest as hiveIngest } from "./hive.ts";
 import type { HygieneItem, HygienePlan } from "./hygiene.ts";
 import {
-	approvalReply,
 	canRetireHygiene,
 	hygieneKindLabel,
 	hygieneQueue,
 	linkDecision,
 	messageSender,
 	liveTurnView,
-	approvalStates,
 	openAsk,
 	outboxProps,
 	replyVariant,
@@ -1980,7 +1978,7 @@ class TernBotHubApp {
 		if (approve) {
 			const thread = this.s.feed.filter((f) => f.botId === this.s.selected);
 			const item = thread.find((f) => f.id === approve[2]);
-			if (!item?.approval || approvalStates(thread).get(item.id) !== "pending") return;
+			if (!item?.approval || hubApprovals(TERNBOT_DIR, thread).get(item.id) !== "pending") return;
 			if (approve[1] === "edit") {
 				const text = `Change the draft for ${item.approval.action}:\n${item.approval.draft}`;
 				setDraft(this.currentDraft(), text, text.length);
@@ -1989,16 +1987,15 @@ class TernBotHubApp {
 				return;
 			}
 			const choice = approve[1] === "cancel" ? "cancel" : approve[1] === "always" ? "always" : "send";
-			if (item.approval.command) {
-				try {
-					decide(TERNBOT_DIR, item, choice);
-				} catch {
-					this.s.lastError = "Could not save this decision. Refresh the card and check approval settings.";
-					this.render();
-					return;
-				}
+			let reply: string;
+			try {
+				reply = answerCard(TERNBOT_DIR, item, choice);
+			} catch {
+				this.s.lastError = "Could not save this decision. Refresh the card and check approval settings.";
+				this.render();
+				return;
 			}
-			this.sendText(approvalReply(choice === "cancel" ? "cancel" : "send", item.approval.action, item.id));
+			this.sendText(reply);
 			return;
 		}
 		if (act.startsWith("retry:")) {
@@ -2548,7 +2545,7 @@ class TernBotHubApp {
 			});
 			views.set(out.clientId, out.phase);
 		}
-		const approvals = approvalStates(shown);
+		const approvals = hubApprovals(TERNBOT_DIR, shown);
 		for (const shownItem of shown) {
 			// A message another bot sent sits on the bot side under that bot's badge, not as "You".
 			const sender = shownItem.side === "end" ? messageSender(shownItem.author, shownItem.text) : null;
