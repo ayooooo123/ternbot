@@ -69,6 +69,35 @@ test("cli snapshot, selected snapshot and roster match buildSnapshot", () => {
 	expect(cli("roster")).toEqual(inProcess(undefined, false));
 });
 
+test("phone directory returns the last observed model without chat, tools or private bot details", () => {
+	panes([pane()]);
+	writeFileSync(join(tb, "runtime/memeget.json"), JSON.stringify({
+		botId: "memeget", pid: process.pid, sessionId: SESSION, ternPane: "42", state: "working",
+		observedModel: "test-model", activity: "private action", trace: { text: "private trace" },
+	}));
+	const directory = cli("directory") as { bots: Record<string, unknown>[] };
+	expect(directory.bots[0]).toMatchObject({ id: "memeget", name: "memeget", state: "working", observedModel: "test-model", ternPane: "42" });
+	for (const key of ["activity", "trace", "library", "cwd", "role"]) expect(directory.bots[0]).not.toHaveProperty(key);
+	for (const key of ["feed", "suggestions", "receipts"]) expect(directory).not.toHaveProperty(key);
+});
+
+test("a restored chat opens only the registered pane and preserves the phone's empty window key", () => {
+	panes([pane({ hibernated: true })]);
+	writeFileSync(join(home, "tern"), `#!/bin/bash
+if [[ $1 == inspect ]]; then cat "$HOME/panes.json"
+elif [[ $1 == focus && $2 == 42 && $3 == --json && $4 == --window && $# == 5 && $5 == "" ]]; then
+  echo '{"block":42}'
+else exit 1; fi
+`);
+	expect(cli("directory")).toMatchObject({ bots: [{ state: "native", ternPane: "42", hibernated: true }] });
+	expect(cli("open-chat", "memeget", "42", "")).toMatchObject({ ok: true });
+	panes([pane({ omp_session_file: pane().omp_session_file.replace(SESSION, "00000000-0000-4000-8000-000000000003") })]);
+	expect(cli("open-chat", "memeget", "42", "")).toMatchObject({ ok: false });
+	panes([pane(), pane({ pane: 43 })]);
+	expect(cli("directory")).toMatchObject({ bots: [{ state: "native", ternPane: null }] });
+	expect(cli("open-chat", "memeget", "42", "")).toMatchObject({ ok: false });
+});
+
 test("a single hibernated tab keeps its pane and is marked hibernated", () => {
 	panes([pane({ hibernated: true })]);
 	const snap = cli("snapshot") as { bots: Array<Record<string, unknown>> };

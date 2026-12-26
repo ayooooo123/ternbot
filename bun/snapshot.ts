@@ -73,13 +73,16 @@ export function savedChat(panes: OmpPane[], botId: string, sessionId: string) {
 		: { state: "native", ternPane: String(found.pane) };
 }
 
-/** The JSON `cli.ts snapshot` prints (or `roster` when `view` is undefined). */
-export function buildSnapshot(selected: string | undefined, view: TernView | undefined) {
+function roster(view: TernView | undefined, directory = false) {
 	const reg = loadRegistry();
 	const live = listLiveRuntimes();
 	function connection(id: string, sessionId: string) {
 		const rt = live[id];
-		if (rt) return { state: rt.state, ternPane: rt.ternPane ?? null, activity: rt.activity ?? null };
+		if (rt) return {
+			state: rt.state, ternPane: rt.ternPane ?? null,
+			...(directory ? {} : { activity: rt.activity ?? null }),
+			...(rt.observedModel ? { observedModel: rt.observedModel } : {}),
+		};
 		return (view && savedChat(view.panes, id, sessionId)) ?? { state: "sleeping", ternPane: null };
 	}
 	const bots = Object.values(reg.bots).map((b) => {
@@ -89,6 +92,7 @@ export function buildSnapshot(selected: string | undefined, view: TernView | und
 			ternSession: b.ternSession,
 			browserProfile: b.browserProfile ?? `ternbot-${b.id}`,
 		};
+		if (directory) return { ...summary, name: b.name, icon: b.icon, preset: b.preset };
 		if (!view) return summary;
 		return {
 			...summary,
@@ -107,6 +111,18 @@ export function buildSnapshot(selected: string | undefined, view: TernView | und
 		...connection("primary", reg.primary.sessionId),
 		ternSession: reg.primary.ternSession,
 	};
+	return { reg, live, primary, bots };
+}
+
+/** A chat switcher needs pane identity, not a copy of the conversation. */
+export function chatDirectory(view: TernView) {
+	const { primary, bots } = roster(view, true);
+	return { ok: true, primary, bots, sessions: view.sessions };
+}
+
+/** The JSON `cli.ts snapshot` prints (or `roster` when `view` is undefined). */
+export function buildSnapshot(selected: string | undefined, view: TernView | undefined) {
+	const { reg, live, primary, bots } = roster(view);
 	if (!view) return { ok: true, primary, bots };
 
 	const runtime = selected ? live[selected] : undefined;

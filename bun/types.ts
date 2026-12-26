@@ -58,6 +58,8 @@ export interface TernBotRuntimeRecord {
 	cwd: string;
 	socketPath: string;
 	state: TernBotRunState;
+	/** Last model observed in OMP, not the configured launch override. */
+	observedModel?: string;
 	/** What a working bot does now ("running bash"); set by the harness, cleared when idle. */
 	activity?: string;
 	lastSummary?: string;

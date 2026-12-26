@@ -94,6 +94,19 @@ beforeEach(() => {
 
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
+test("directory shows the model the bot actually used, without copying its session", () => {
+	const directory = run(`
+		ctx.model = { id: "fixture-model" };
+		await fire("agent_start");
+		const { chatDirectory } = await import(${JSON.stringify(join(import.meta.dir, "snapshot.ts"))});
+		done(chatDirectory({ sessions: ["TernBot"], panes: [], inspected: true }));
+	`);
+	expect(directory.bots.find((bot: { id: string }) => bot.id === "pusher")).toMatchObject({
+		state: "working", observedModel: "fixture-model",
+	});
+	expect(directory).not.toHaveProperty("feed");
+});
+
 test("a subscriber first gets a state hello", () => {
 	const events = run(`
 		subscribe();

@@ -28,7 +28,7 @@ import {
 	saveRegistry,
 	socketPathFor,
 } from "./registry.ts";
-import { buildSnapshot, inspectTern, savedChat, TERN_BIN } from "./snapshot.ts";
+import { buildSnapshot, chatDirectory, inspectTern, savedChat, TERN_BIN } from "./snapshot.ts";
 import { getSuggestions } from "./suggest.ts";
 import type { TernBotAttachment, TernBotPresetName } from "./types.ts";
 
@@ -254,6 +254,11 @@ if (cmd === "open-chat") {
 	}
 	printJson({ ok: false, error: "Could not open that OMP tab. Check the refreshed roster or choose the tab in Tern." });
 	process.exit(1);
+}
+
+if (cmd === "directory") {
+	printJson(chatDirectory(inspectTern()));
+	process.exit(0);
 }
 
 if (cmd === "snapshot" || cmd === "roster") {
