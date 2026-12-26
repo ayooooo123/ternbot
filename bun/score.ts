@@ -3,10 +3,9 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { defaultPrimaryJsonl, messageText } from "./catchup.ts";
-import { messageSender } from "./hubwire.ts";
 import type { LedgerRow, LedgerState } from "./ledger-types.ts";
 import { loadLedgerState, loadPromises } from "./promises.ts";
-import { loadRegistry, readRuntimeRecord } from "./registry.ts";
+import { loadRegistry, messageSender, readRuntimeRecord } from "./registry.ts";
 
 export interface ScoreItem {
 	at: string;
