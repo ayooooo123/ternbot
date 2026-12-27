@@ -26,6 +26,18 @@ function M.rowAction(id: string, state: string, pane: string?): string?
 	return "chat:" .. id .. ":" .. pane
 end
 
+type Recent = { id: string, lastActiveAt: string? }
+
+function M.recentFirst(a: Recent, b: Recent): boolean
+	local left, right = a.lastActiveAt or "", b.lastActiveAt or ""
+	return if left == right then a.id < b.id else left > right
+end
+
+function M.matches(id: string, name: string, query: string): boolean
+	return query == "" or string.find(string.lower(name), query, 1, true) ~= nil
+		or string.find("@" .. string.lower(id), query, 1, true) ~= nil
+end
+
 -- One phone-start tick: "done" stops seeking, "wait" ticks again, "open" opens the Bots block.
 -- Never opens before restored panes had SETTLE_MS to sync, and never opens twice.
 function M.phoneStart(found: boolean, opened: boolean, elapsedMs: number): "done" | "wait" | "open"

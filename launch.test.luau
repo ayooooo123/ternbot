@@ -15,6 +15,15 @@ eq(launch.rowAction("scout", "live", "12"), "chat:scout:12", "live bot")
 eq(launch.rowAction("scout", "live", nil), nil, "live bot without pane")
 eq(launch.rowAction("scout", "live", "12;rm"), nil, "non-numeric pane")
 
+local recent = { { id = "old", lastActiveAt = "2026-01-01T00:00:00Z" }, { id = "unknown" },
+	{ id = "new", lastActiveAt = "2026-01-02T00:00:00Z" } }
+table.sort(recent, launch.recentFirst)
+eq(recent[1].id, "new", "newest activity first")
+eq(recent[3].id, "unknown", "no activity last")
+eq(launch.matches("lab", "Research", "search"), true, "partial name")
+eq(launch.matches("lab", "Research", "@lab"), true, "bot handle")
+eq(launch.matches("lab", "Research", "."), false, "literal search")
+
 -- Phone start: never opens before panes sync, never twice, never after giving up.
 eq(launch.phoneStart(true, false, 0), "done", "existing hub found at start")
 eq(launch.phoneStart(false, false, 0), "wait", "nothing synced yet")
