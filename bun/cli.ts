@@ -11,8 +11,8 @@ import {
 	resolveAttachments,
 } from "./attachments.ts";
 import { liveSessionFile, matchesBotSession } from "./feed.ts";
-import { checkForward, forwardText, resolveTarget } from "./forward.ts";
 import { hubApprovals } from "./gate.ts";
+import { checkForward, forwardText, resolveTarget } from "./forward.ts";
 import { applyHygieneRetire, renderHygieneReport, scanHygiene } from "./hygiene.ts";
 import { sendBotIpc } from "./ipc.ts";
 import type { LedgerRow } from "./ledger-types.ts";
