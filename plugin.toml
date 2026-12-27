@@ -8,6 +8,10 @@ host = "host.luau"
 window = "window.luau"
 styles = ["styles.css"]
 
+[ui.shortcut]
+entry = "shortcut.luau"
+styles = ["shortcut.css"]
+
 [[blocks]]
 id = "hub"
 title = "✨ TernBot Hub"
