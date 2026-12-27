@@ -12,7 +12,7 @@ From the root of this checkout, install both parts:
 bash bun/install.sh
 plugin="$HOME/Library/Application Support/Tern/plugins/ternbot"
 mkdir -p "$plugin"
-cp plugin.toml host.luau window.luau launch.luau styles.css "$plugin/"
+cp plugin.toml host.luau window.luau launch.luau shortcut.luau shortcut.css styles.css "$plugin/"
 ```
 
 The first command installs the companion in `~/.omp/agent/ternbot`. The other commands install the Tern plugin. On a first install, you can ignore the warning about `host.json` if you want the default presets.

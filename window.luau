@@ -280,6 +280,37 @@ end
 -- only after panes had time to sync. window_start runs once per window (not on
 -- reload) and a restored Bots tab is found, so restarts never add a duplicate.
 if tern.runtime.os == "android" or tern.runtime.os == "ios" then
+	local request = 0
+	local function refreshShortcut(cx: WindowCx)
+		request += 1
+		local stamp = request
+		cx.hosts:send(nil, "inbox-count", { timeout_ms = 5000 }):next(function(result, err, current)
+			if not current or request ~= stamp then return end
+			local count = if not err and type(result) == "table" then result.pending else nil
+			tern.ui.update("bots", { pending = count })
+		end)
+	end
+	-- Older clients reject the drawer event and only mount panels on desktop.
+	local hasDrawer = pcall(tern.on, "drawer", function(ev, cx)
+		if ev.open then refreshShortcut(cx) end
+	end)
+	if hasDrawer then
+		tern.ui.mount("bots", {
+			ui = "shortcut", slot = "sidebar.panel", model = {},
+			event = function(ev, cx)
+				if ev.key ~= "bots" or ev.ev ~= "click" then return end
+				for _, pane in cx.session:panes() do
+					if pane.block == "ternbot.bots" and not pane.parked then
+						cx.layout:focus(pane.pane)
+						return
+					end
+				end
+				if not cx:new_block("ternbot.bots", nil, "tab") then
+					cx:toast("error", "Bots", HUB_UNAVAILABLE)
+				end
+			end,
+		})
+	end
 	tern.on("window_start", function(startCx)
 		local started = tern.now()
 		local opened = false

@@ -594,6 +594,40 @@ local function decodeResult(res: any): (any, string?)
 	return nil, "TernBot command failed"
 end
 
+-- Send only the count to the window. Reuse the directory snapshot while it is fresh.
+local pendingCount: number? = nil
+local countedAt = 0
+local inboxRequest = 0
+local inboxSaved = 0
+local function beginInboxRead(): number
+	inboxRequest += 1
+	return inboxRequest
+end
+local function rememberInbox(items: { any }, request: number)
+	if request < inboxSaved then return end
+	inboxSaved = request
+	pendingCount = #items
+	countedAt = tern.now()
+end
+
+tern.on("message", function(ev)
+	if ev.data ~= "inbox-count" then return nil end
+	if pendingCount ~= nil and tern.now() - countedAt < 4000 then
+		return { pending = pendingCount }
+	end
+	local request = beginInboxRead()
+	tern.process.run({ BUN_BIN, CLI_PATH, "home" }, { timeout_ms = 4000 }, function(res)
+		local parsed = decodeResult(res)
+		if parsed and type(parsed.inbox) == "table" then
+			rememberInbox(parsed.inbox, request)
+			ev:reply({ pending = pendingCount })
+		else
+			ev:reply({ available = false })
+		end
+	end)
+	return nil
+end)
+
 local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 	if s.unmounted or s.busy then
 		return
@@ -603,6 +637,7 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 	local recipient = s.selected
 	local directory = s.botsTab == true and s.activeSheet == "team"
 	local argv = if directory then { BUN_BIN, CLI_PATH, "home" } else { BUN_BIN, CLI_PATH, "snapshot", recipient }
+	local inboxRead = if directory then beginInboxRead() else nil
 	tern.process.run(argv, { timeout_ms = 4000 }, function(res)
 		if s.unmounted or version ~= s.snapshotVersion then
 			return
@@ -613,6 +648,7 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 		end
 		if not forceRender and not s.snapshotError and res.status == 0 and (directory or s.feedFor == recipient)
 			and s.lastSnapshotRaw ~= "" and res.stdout == s.lastSnapshotRaw then
+			if inboxRead then rememberInbox(s.inbox, inboxRead) end
 			return
 		end
 
@@ -629,6 +665,7 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 			s.sessions = parsed.sessions or { "TernBot" }
 			if directory then
 				s.inbox = parsed.inbox or {}
+				if inboxRead then rememberInbox(s.inbox, inboxRead) end
 				table.clear(s.recent)
 				table.move(s.bots, 1, #s.bots, 1, s.recent)
 				table.sort(s.recent, launch.recentFirst)
