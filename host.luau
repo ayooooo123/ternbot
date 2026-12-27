@@ -2,11 +2,14 @@
 -- The Hub and the roster widget share the host's TernBot companion.
 
 local ui = tern.ui
+local launch = require("./launch")
 local HOME = tern.getenv("HOME") or ""
 local BUN_BIN = tern.getenv("TERNBOT_BUN") or (if tern.runtime.os == "macos" then "/opt/homebrew/bin/bun" else "bun")
 local CLI_PATH = HOME .. "/.omp/agent/ternbot/cli.ts"
 
 type BotInfo = {
+	activity: string?,
+	lastActiveAt: string?,
 	id: string,
 	name: string,
 	icon: string,
@@ -24,6 +27,7 @@ type BotInfo = {
 }
 
 type PrimaryInfo = {
+	activity: string?,
 	sessionId: string,
 	cwd: string,
 	ternSession: string,
@@ -79,6 +83,10 @@ type State = {
 	feed: { FeedItem },
 	feedFor: string?,
 	botsTab: boolean?,
+	search: Draft,
+	inbox: { { id: string, botId: string, text: string } },
+	showInbox: boolean,
+	recent: { BotInfo },
 	suggestions: { Suggestion },
 	lastSnapshotRaw: string,
 	snapshotVersion: number,
@@ -88,6 +96,7 @@ type State = {
 	selectionVersion: number,
 	activeSheet: string?, -- nil | "spawn" | "inspect" (Manage) | "team" (narrow switcher) | "attach"
 	confirmDelete: string?,
+	waking: string?, -- bot id a row tap is waking; shown while s.busy
 	openMenu: string?,
 	drafts: { [string]: Draft },
 	focusedField: string,
@@ -561,6 +570,7 @@ local function setDraft(draft: Draft, text: string, cursor: number)
 end
 
 local function closeSheet(s: State)
+	s.showInbox = false
 	s.activeSheet = nil
 	s.confirmDelete = nil
 	s.openMenu = nil
@@ -592,7 +602,7 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 	local version = s.snapshotVersion
 	local recipient = s.selected
 	local directory = s.botsTab == true and s.activeSheet == "team"
-	local argv = if directory then { BUN_BIN, CLI_PATH, "directory" } else { BUN_BIN, CLI_PATH, "snapshot", recipient }
+	local argv = if directory then { BUN_BIN, CLI_PATH, "home" } else { BUN_BIN, CLI_PATH, "snapshot", recipient }
 	tern.process.run(argv, { timeout_ms = 4000 }, function(res)
 		if s.unmounted or version ~= s.snapshotVersion then
 			return
@@ -617,7 +627,12 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 			s.bots = parsed.bots
 			table.sort(s.bots, sortByUrgency)
 			s.sessions = parsed.sessions or { "TernBot" }
-			if not directory then
+			if directory then
+				s.inbox = parsed.inbox or {}
+				table.clear(s.recent)
+				table.move(s.bots, 1, #s.bots, 1, s.recent)
+				table.sort(s.recent, launch.recentFirst)
+			else
 				s.feed = parsed.feed or {}
 				s.feedFor = recipient
 				s.suggestions = parsed.suggestions or {}
@@ -643,7 +658,7 @@ local function refreshSnapshot(s: State, cx: any, forceRender: boolean?)
 	end)
 end
 
-local function runCli(s: State, args: { string }, notice: string, cx: any, onSuccess: ((any) -> ())?)
+local function runCli(s: State, args: { string }, notice: string, cx: any, onSuccess: ((any) -> ())?, timeoutMs: number?)
 	-- Never issue a command for a restored recipient before the host confirms the roster.
 	if s.unmounted or s.busy or s.lastSnapshotRaw == "" then
 		return
@@ -651,6 +666,7 @@ local function runCli(s: State, args: { string }, notice: string, cx: any, onSuc
 	-- A poll started before this command no longer describes the current state.
 	s.snapshotVersion += 1
 	s.busy = true
+	s.waking = if args[1] == "wake" then args[2] else nil
 	s.notice = notice
 	s.lastError = nil
 	cx:render()
@@ -658,12 +674,13 @@ local function runCli(s: State, args: { string }, notice: string, cx: any, onSuc
 	for _, a in args do
 		table.insert(argv, a)
 	end
-	tern.process.run(argv, { timeout_ms = 15000 }, function(res)
+	tern.process.run(argv, { timeout_ms = timeoutMs or 15000 }, function(res)
 		if s.unmounted then
 			return
 		end
 		local parsed, err = decodeResult(res)
 		s.busy = false
+		s.waking = nil
 		s.notice = nil
 		s.lastError = err
 		if parsed and onSuccess then
@@ -1046,23 +1063,23 @@ local function portrait(preset: string, state: string): Node
 	})
 end
 
-local function chatAction(id: string, state: string, pane: string?): string?
-	if state == "sleeping" or type(pane) ~= "string" or not string.match(pane, "^%d+$") then
-		return nil
-	end
-	return "chat:" .. id .. ":" .. pane
-end
-
-local function member(s: State, id: string, name: string, preset: string, state: string, session: string, pane: string?, model: string?): Node
-	local open = if s.botsTab then chatAction(id, state, pane) else nil
+local function member(s: State, id: string, name: string, preset: string, state: string, session: string, pane: string?, activity: string?): Node
+	local open = if s.botsTab then launch.rowAction(id, state, pane) else nil
+	local asleep = state == "sleeping"
+	local waking = s.busy and s.waking == id
 	local directory = s.botsTab and s.activeSheet == "team"
 	local selected = s.selected == id and not directory
 	local draft = s.drafts[id]
 	local hasDraft = draft and (draft.text ~= "" or #draft.attachments > 0)
-	local label = if open then "Open " .. name .. " in OMP" else name .. " · @" .. id
+	local label = if waking then "Waking " .. name .. "…"
+		elseif open and asleep then "Wake " .. name .. " in OMP"
+		elseif open then "Open " .. name .. " in OMP"
+		else name .. " · @" .. id
 	local detail = if id == "primary" then (STATUS[state] or state) .. " · " .. session else session
-	if open and directory then
-		detail = "Open in OMP · " .. (if type(model) == "string" then model else detail)
+	if waking then
+		detail = "Waking…"
+	elseif directory then
+		detail = if activity and activity ~= "" then activity elseif asleep then "@" .. id else STATUS[state] or session
 	end
 	local contact = ui.el("button", {
 		key = "contact-" .. id, class = if selected then "tb-member tb-selected" else "tb-member",
@@ -1075,7 +1092,7 @@ local function member(s: State, id: string, name: string, preset: string, state:
 			ui.el("span", { class = "tb-name", text = name }),
 			ui.el("span", {
 				class = if hasDraft then "tb-detail tb-draft" else "tb-detail",
-				text = if hasDraft then "Draft" else detail,
+				text = if hasDraft and not waking then "Draft" else detail,
 			}),
 		}),
 	})
@@ -1085,17 +1102,68 @@ local function member(s: State, id: string, name: string, preset: string, state:
 	local quick = if hasDraft then "Continue draft for " .. name else "Quick reply to " .. name
 	return ui.node("row", { key = "route-" .. id, role = "tb-route", gap = "none", align = "center" }, {
 		contact,
-		ui.button(if directory then "Reply" else "", {
+		ui.button("", {
 			key = "quick-" .. id, icon = "message", title = quick, aria = quick, variant = "quiet",
 			shrink = 0, actions = { click = "select:" .. id },
 		}),
 	})
 end
 
-local function teamNav(s: State): Node
+local function primaryMember(s: State): Node
 	local primary = s.primary
-	local nodes = { member(s, "primary", "Primary", "primary", if primary then primary.state else "sleeping",
-		if primary then primary.ternSession else "TernBot", if primary then primary.ternPane else nil, if primary then primary.observedModel else nil) }
+	return member(s, "primary", "Primary", "primary", if primary then primary.state else "sleeping",
+		if primary then primary.ternSession else "TernBot", if primary then primary.ternPane else nil, if primary then primary.activity else nil)
+end
+
+local function homeRows(s: State): { Node }
+	local nodes: { Node } = {}
+	if s.showInbox then
+		for _, item in s.inbox do
+			local bot = findBot(s.bots, item.botId)
+			local name = if bot then bot.name elseif item.botId == "primary" then "Primary" else "@" .. item.botId
+			local recipient = if item.botId == "primary" then s.primary else bot
+			local open = if recipient then launch.rowAction(item.botId, recipient.state, recipient.ternPane) else nil
+			local action = open or (if bot or item.botId == "primary" then "select:" .. item.botId else nil)
+			local disabled = not action or (open ~= nil and s.busy)
+			table.insert(nodes, ui.el("button", {
+				key = "inbox-" .. item.id, class = "tb-member tb-inbox-item",
+				attrs = { ["aria-disabled"] = disabled },
+				actions = if not disabled then { click = action } else nil,
+			}, {
+				ui.el("span", { class = "tb-name", text = name }),
+				ui.el("span", { text = item.text }),
+			}))
+		end
+		if #nodes == 0 then table.insert(nodes, ui.text("Your inbox is empty.")) end
+		return nodes
+	end
+	local query = string.lower(s.search.text):match("^%s*(.-)%s*$") or ""
+	if query == "" then
+		table.insert(nodes, ui.el("button", {
+			key = "inbox", class = "tb-member tb-inbox", actions = { click = "sheet:inbox" },
+		}, {
+			ui.el("span", { class = "tb-name", text = "Inbox" }),
+			ui.el("span", { class = "tb-count", text = tostring(#s.inbox) }),
+		}))
+	end
+	if launch.matches("primary", "Primary", query) then
+		if query == "" then table.insert(nodes, ui.el("div", { class = "tb-group", text = "Pinned" })) end
+		table.insert(nodes, primaryMember(s))
+	end
+	if query == "" and #s.recent > 0 then
+		table.insert(nodes, ui.el("div", { class = "tb-group", text = "Recent" }))
+	end
+	for _, bot in s.recent do
+		if launch.matches(bot.id, bot.name, query) then
+			table.insert(nodes, member(s, bot.id, bot.name, bot.preset, bot.state, bot.ternSession, bot.ternPane, bot.activity))
+		end
+	end
+	if #nodes == 0 then table.insert(nodes, ui.text("No matching bots.")) end
+	return nodes
+end
+
+local function teamNav(s: State): Node
+	local nodes = { primaryMember(s) }
 	local last = 0
 	for _, bot in s.bots do
 		local group = PRIORITY[bot.state] or #GROUP_HEADS
@@ -1106,7 +1174,7 @@ local function teamNav(s: State): Node
 				text = GROUP_HEADS[group],
 			}))
 		end
-		table.insert(nodes, member(s, bot.id, bot.name, bot.preset, bot.state, bot.ternSession, bot.ternPane, bot.observedModel))
+		table.insert(nodes, member(s, bot.id, bot.name, bot.preset, bot.state, bot.ternSession, bot.ternPane, nil))
 	end
 	return ui.node("col", { key = "team-nav", gap = "none" }, nodes)
 end
@@ -1181,8 +1249,8 @@ local function heading(s: State, cols: number, name: string, preset: string, sta
 	}
 	if connected then
 		local asleep = state == "sleeping"
-		local act = if asleep then (if s.selected == "primary" then "spawn:primary" else "wake:" .. s.selected)
-			else chatAction(s.selected, state, pane)
+		local act = if asleep and s.selected == "primary" then "spawn:primary"
+			else launch.rowAction(s.selected, state, pane)
 		if act then
 			local hint = if asleep then "Wake " .. name else "Open the full chat in OMP"
 			table.insert(items, ui.button(if asleep then "Wake" elseif cols < 45 then "" else "Full chat", {
@@ -1501,6 +1569,10 @@ local hub: BlockDef<State> = {
 		local botsTab = type(args) == "table" and args.botsTab == true
 		local s: State = {
 			botsTab = botsTab,
+			search = newEmptyDraft(),
+			inbox = {},
+			showInbox = false,
+			recent = {},
 			primary = nil,
 			bots = {},
 			sessions = { "TernBot" },
@@ -1614,12 +1686,21 @@ local hub: BlockDef<State> = {
 		end
 		if s.botsTab and s.activeSheet == "team" and connected and not wide then
 			table.insert(mainNodes, ui.node("row", { key = "head", role = "tb-heading", justify = "between" }, {
-				ui.el("span", { text = if s.busy and s.notice then s.notice else "Bots", class = "tb-title" }),
-				newBotButton(s),
+				ui.el("span", { text = if s.showInbox then "Inbox" else "Bots", class = "tb-title" }),
+				if s.showInbox then ui.button("Bots", { variant = "quiet", actions = { click = "sheet:team" } })
+				else ui.button("", { key = "new-bot", icon = "plus", aria = "New bot", title = "New bot",
+					variant = "quiet", disabled = s.busy, actions = { click = "sheet:spawn" } }),
 			}))
+			if not s.showInbox then
+				table.insert(mainNodes, ui.node("input", {
+					key = "bot-search", aria = "Search bots", placeholder = "Search bots", clear = true,
+					text = s.search.text, cursor = s.search.cursor,
+				}))
+			end
 			table.insert(mainNodes, ui.node("scroll", {
-				key = "contacts", role = "tb-directory", grow = 1, basis = 0, aria = "Bots",
-			}, { teamNav(s) }))
+				key = if s.showInbox then "inbox-list" else "contacts", role = "tb-directory",
+				grow = 1, basis = 0, aria = if s.showInbox then "Inbox" else "Bots",
+			}, { ui.node("col", { key = "team-nav", gap = "none" }, homeRows(s)) }))
 			return { main = ui.node("col", { gap = "sm", grow = 1 }, mainNodes) }
 		end
 
@@ -1807,6 +1888,18 @@ local hub: BlockDef<State> = {
 		if s.activeSheet and selection then
 			return
 		end
+		local searching = source == "bot-search" or string.match(source, "%.bot%-search$") ~= nil
+		if searching then
+			if not s.botsTab or s.activeSheet ~= "team" or s.showInbox then return end
+			if kind == "focus" then
+				s.focusedField = "search"
+				cx:frame({ { "focus", source } })
+			elseif kind == "action" and ev.act == "clear" then
+				setDraft(s.search, "", 0)
+				cx:render()
+			end
+			if kind ~= "edit" then return end
+		end
 		local isAttachPath = string.match(source, "%.attach%-path$") ~= nil
 		if isAttachPath then
 			if s.activeSheet ~= "attach" or s.busy then
@@ -1891,10 +1984,16 @@ local hub: BlockDef<State> = {
 				cx:render()
 				refreshSnapshot(s, cx, true)
 				return
+			elseif name == "sheet:inbox" and s.botsTab and s.activeSheet == "team" then
+				s.showInbox = true
+				cx:render()
+				return
 			elseif name == "sheet:team" then
+				s.showInbox = false
 				s.activeSheet = "team"
 				s.confirmDelete = nil
 				s.openMenu = nil
+				if s.botsTab then refreshSnapshot(s, cx, true) end
 				cx:render()
 				return
 			elseif name == "sheet:spawn" and not s.busy then
@@ -2030,8 +2129,14 @@ local hub: BlockDef<State> = {
 				return
 			elseif string.sub(name, 1, 5) == "wake:" then
 				local id = string.sub(name, 6)
-				closeSheet(s)
-				runCli(s, { "wake", id }, "Opening @" .. id .. "…", cx)
+				if not (s.botsTab and s.activeSheet == "team") then closeSheet(s) end
+				-- Wake, wait (bounded) for its pane, then focus it in the window that tapped,
+				-- never the first window ("") that tern picks when no key is given.
+				local args = { "wake", id }
+				if type(ev.window) == "string" then
+					table.insert(args, ev.window)
+				end
+				runCli(s, args, "Waking @" .. id .. "…", cx, nil, 35000)
 				return
 			elseif string.sub(name, 1, 5) == "stop:" then
 				local id = string.sub(name, 6)
@@ -2053,10 +2158,10 @@ local hub: BlockDef<State> = {
 			sendText(s, tostring(ev.text or draft.text), cx)
 			return
 		elseif kind == "edit" then
-			if s.activeSheet and not field and not isAttachPath then
+			if s.activeSheet and not field and not isAttachPath and not searching then
 				return
 			end
-			local target = if isAttachPath then s.attachInput elseif field then s.form[field] else draft
+			local target = if searching then s.search elseif isAttachPath then s.attachInput elseif field then s.form[field] else draft
 			if type(ev.text) == "string" and type(ev.from) == "number" and type(ev.to) == "number" then
 				if ev.len and ev.len ~= utf16Length(target.text) then
 					return
@@ -2099,8 +2204,15 @@ local hub: BlockDef<State> = {
 			elseif s.openMenu then
 				s.openMenu = nil
 				return true
+			elseif s.showInbox then
+				s.showInbox = false
+				return true
 			elseif s.activeSheet then
 				local directory = s.botsTab and s.activeSheet == "team"
+				if directory and s.search.text ~= "" then
+					setDraft(s.search, "", 0)
+					return true
+				end
 				closeSheet(s)
 				if directory then refreshSnapshot(s, cx, true) end
 				return true
@@ -2140,10 +2252,11 @@ local hub: BlockDef<State> = {
 
 		local creating = s.activeSheet == "spawn"
 		local attaching = s.activeSheet == "attach"
-		if (s.activeSheet and not creating and not attaching) or s.openMenu or ((creating or attaching) and s.busy) then
+		local searching = s.botsTab and s.activeSheet == "team" and not s.showInbox and s.focusedField == "search"
+		if (s.activeSheet and not creating and not attaching and not searching) or s.openMenu or ((creating or attaching) and s.busy) then
 			return false
 		end
-		local field = if attaching then s.attachInput elseif creating then s.form[s.focusedField] else draft
+		local field = if searching then s.search elseif attaching then s.attachInput elseif creating then s.form[s.focusedField] else draft
 		if not field then
 			return false
 		end
@@ -2159,7 +2272,7 @@ local hub: BlockDef<State> = {
 
 		if kname == "paste" then
 			local pasted = tostring(k.text or "")
-			if not creating and not attaching then
+			if not s.activeSheet then
 				if pasted == "" then
 					-- Remote clients (iOS/web) strip image flavors before BlockPaste; never silently read the host Mac clipboard.
 					if not s.busy and s.lastSnapshotRaw ~= "" then
@@ -2193,6 +2306,7 @@ local hub: BlockDef<State> = {
 			setField(nextVal, nextCur)
 			return true
 		elseif kname == "enter" then
+			if searching then return true end
 			if attaching then
 				submitAttachPath(s, cx)
 			elseif not creating and k.shift then
@@ -2209,7 +2323,7 @@ local hub: BlockDef<State> = {
 				local nextVal, nextCur = applyUtf16Splice(val, adjacentCursor(val, cur, false), cur, "")
 				setField(nextVal, nextCur)
 				return true
-			elseif not creating and not attaching and #draft.text == 0 and #draft.attachments > 0 and not s.busy then
+			elseif not s.activeSheet and #draft.text == 0 and #draft.attachments > 0 and not s.busy then
 				removeAttachmentFromDraft(draft, #draft.attachments)
 				return true
 			end

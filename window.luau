@@ -7,6 +7,7 @@ local CLI_PATH = HOME .. "/.omp/agent/ternbot/cli.ts"
 local HUB = "ternbot.hub"
 local HUB_CMD = 'exec "${TERNBOT_HUB_LAUNCH:-$HOME/.omp/agent/ternbot/hub-launch.sh}"'
 local HUB_UNAVAILABLE = "The TernBot host plugin is not loaded on this host."
+local launch = require("./launch")
 
 local function isHubTitle(title: string): boolean
 	if title == "✨ TernBot Hub" or title == "TernBot Hub" then
@@ -29,9 +30,11 @@ local function isHubSurface(cx: WindowCx, paneId: number): boolean
 	return false
 end
 
--- Focuses an existing Hub pane; never opens one.
+-- Focuses an existing Hub pane or Hub/Bots plugin block in this window; never opens one.
+-- cx.layout:focus acts on the calling window's own layout, so a phone never moves the Mac.
 local function focusHub(cx: WindowCx): boolean
 	local fallback: number? = nil
+	local block: number? = nil
 	-- Prefer an existing PTY TSP Hub tab (supports native iOS/Android/Web + picker & OSC 5522 paste).
 	for _, pane in cx.session:panes() do
 		local isPtyHub = not pane.block and (pane.program == "ternbot" or isHubTitle(pane.title))
@@ -41,10 +44,13 @@ local function focusHub(cx: WindowCx): boolean
 				return true
 			end
 			fallback = pane.pane
+		elseif block == nil and launch.isHubBlock(pane.block) then
+			block = pane.pane
 		end
 	end
-	if fallback then
-		cx.layout:focus(fallback)
+	local target = fallback or block
+	if target then
+		cx.layout:focus(target)
 		return true
 	end
 	return false
@@ -268,22 +274,32 @@ if tern.bind then
 	tern.bind("cmd+shift+j", "plugin.ternbot.open_hub")
 end
 
--- Phone and tablet: the Hub is the first thing shown when the app opens.
--- window_start can fire before the host's panes sync in, so this only focuses
--- an existing Hub (never opens a duplicate or toasts), and keeps looking as
--- panes and their titles arrive until it finds one once.
+-- Phone and tablet: the Bots launcher is the first thing shown when the app opens.
+-- window_start can fire before the host's panes sync in, so this focuses an
+-- existing Hub or Bots block as soon as one appears and opens the Bots block
+-- only after panes had time to sync. window_start runs once per window (not on
+-- reload) and a restored Bots tab is found, so restarts never add a duplicate.
 if tern.runtime.os == "android" or tern.runtime.os == "ios" then
-	local seekingHub = false
-	tern.on("window_start", function(cx)
-		seekingHub = not focusHub(cx)
-	end)
-	local function seek(_ev, cx)
-		if seekingHub and focusHub(cx) then
-			seekingHub = false
+	tern.on("window_start", function(startCx)
+		local started = tern.now()
+		local opened = false
+		local function tick(cx: WindowCx?)
+			if cx == nil then
+				return
+			end
+			local step = launch.phoneStart(focusHub(cx), opened, tern.now() - started)
+			if step == "open" then
+				-- nil until the host half is ready; the next tick retries.
+				opened = cx:new_block("ternbot.bots", nil, "tab") ~= nil
+			elseif step == "done" then
+				return
+			end
+			if not opened then
+				tern.timer(launch.TICK_MS, tick)
+			end
 		end
-	end
-	tern.on("pane_created", seek)
-	tern.on("title", seek)
+		tick(startCx)
+	end)
 end
 
 -- One click to the Hub from any pane (widget bar's Plugin segments).
@@ -334,24 +350,15 @@ tern.command({
 			end)
 		end
 
-		-- Resolve focused paneId to the registered bot's stable browserProfile (fallback: ternbot-primary or pane-scoped)
-		if tern.runtime.os == "ios" then
-			openWithProfile("ternbot-primary", cx)
-			return
-		end
+		-- Resolve the focused pane to its own bot's profile. Without a roster (iOS has no
+		-- CLI, or the read failed) the bot is unknown: say so, never borrow Primary's profile.
 		table.insert(pendingBrowsers, function(parsed: any, rcx: WindowCx)
-			local profile = "ternbot-pane-" .. paneIdStr
-			if parsed and parsed.primary and tostring(parsed.primary.ternPane or "") == paneIdStr then
-				profile = "ternbot-primary"
-			elseif parsed and type(parsed.bots) == "table" then
-				for _, b in parsed.bots do
-					if tostring(b.ternPane or "") == paneIdStr then
-						profile = tostring(b.browserProfile or ("ternbot-" .. tostring(b.id or "bot")))
-						break
-					end
-				end
+			local profile = launch.browserProfile(parsed, paneIdStr)
+			if profile then
+				openWithProfile(profile, rcx)
+			else
+				rcx:toast("warning", "TernBot Browser unavailable", "Could not identify this bot, so no browser profile was opened.")
 			end
-			openWithProfile(profile, rcx)
 		end)
 		readRoster(cx, nil)
 	end,

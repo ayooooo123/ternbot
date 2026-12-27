@@ -11,6 +11,7 @@ import {
 	resolveAttachments,
 } from "./attachments.ts";
 import { liveSessionFile, matchesBotSession } from "./feed.ts";
+import { hubApprovals } from "./gate.ts";
 import { checkForward, forwardText, resolveTarget } from "./forward.ts";
 import { applyHygieneRetire, keepHygiene, renderHygieneReport, restoreHygieneRetire, scanHygiene, sweepHygiene } from "./hygiene.ts";
 import { sendBotIpc } from "./ipc.ts";
@@ -25,6 +26,8 @@ import {
 	listLiveRuntimes,
 	markReceipts,
 	loadRegistry,
+	loadThread,
+	TERNBOT_DIR,
 	normalizeBotId,
 	PRESETS,
 	readRuntimeRecord,
@@ -249,8 +252,7 @@ if (cmd === "relaunch") {
 
 // Opening a chat is navigation only. A stale row must never wake a bot or
 // focus the tab of a different session, even after a bot has been relaunched.
-if (cmd === "open-chat") {
-	const [id, pane, window] = args;
+function focusChat(id: string, pane?: string, window?: string): boolean {
 	if (id && /^[a-z0-9_-]+$/.test(id) && pane && /^\d+$/.test(pane)) {
 		const reg = loadRegistry();
 		const target = id === "primary" ? reg.primary : reg.bots[id];
@@ -266,16 +268,51 @@ if (cmd === "open-chat") {
 					encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "pipe"],
 				});
 				if (String(JSON.parse(out).block) === pane) {
-					printJson({ ok: true, botId: id, ternPane: pane });
-					process.exit(0);
+					return true;
 				}
 			} catch {
 				// The pane may have closed between inspection and focus.
 			}
 		}
 	}
+	return false;
+}
+
+if (cmd === "open-chat") {
+	const [id, pane, window] = args;
+	if (focusChat(id, pane, window)) {
+		printJson({ ok: true, botId: id, ternPane: pane });
+		process.exit(0);
+	}
 	printJson({ ok: false, error: "Could not open that OMP tab. Check the refreshed roster or choose the tab in Tern." });
 	process.exit(1);
+}
+
+if (cmd === "home") {
+	const directory = chatDirectory(inspectTern());
+	const reg = loadRegistry();
+	const live = listLiveRuntimes();
+	const inbox: { id: string; botId: string; text: string }[] = [];
+	// One destination per conversation. Never send draft contents or tool arguments to the launcher.
+	function summary(id: string, sessionId: string) {
+		const runtime = live[id];
+		const replies = loadThread(sessionId, "start");
+		const prompts = loadThread(sessionId, "end");
+		const lastActiveAt = [replies.at(-1)?.createdAt, prompts.at(-1)?.createdAt, runtime?.updatedAt].sort().reverse().find(Boolean);
+		let pending = 0;
+		if (replies.some(row => row.approval)) {
+			const rows = replies.concat(prompts).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+			for (const state of hubApprovals(TERNBOT_DIR, rows).values()) if (state === "pending") pending++;
+		}
+		const text = pending ? `${pending} ${pending === 1 ? "draft" : "drafts"} to review`
+			: runtime?.state === "blocked" ? "Waiting for your reply" : undefined;
+		if (text) inbox.push({ id, botId: id, text });
+		return { lastActiveAt, activity: text ?? (runtime?.state === "working" ? "Working" : undefined) };
+	}
+	const primary = { ...directory.primary, ...summary("primary", reg.primary.sessionId) };
+	const bots = directory.bots.map(bot => ({ ...bot, ...summary(bot.id, reg.bots[bot.id].sessionId) }));
+	printJson({ ...directory, primary, bots, inbox });
+	process.exit(0);
 }
 
 if (cmd === "directory") {
@@ -671,7 +708,10 @@ if (cmd === "model") {
 }
 
 if (cmd === "wake") {
-	const botId = args[0] || "";
+	// Usage: wake <bot> [windowKey]. A window key routes every tern call (the launcher's
+	// new tab and focus included) to the window that asked, never the first window "".
+	const [botId = "", window] = args;
+	if (window !== undefined) process.env.TERN_WINDOW_KEY = window;
 	const reg = loadRegistry();
 	const bot = resolveBotByToken(botId, reg);
 	if (!bot) {
@@ -680,7 +720,11 @@ if (cmd === "wake") {
 	}
 	const existing = await liveRuntime(bot.id);
 	if (existing) {
-		focusPaneBestEffort(existing.ternPane);
+		if (window !== undefined && !focusChat(bot.id, existing.ternPane, window)) {
+			printJson({ ok: false, error: `Could not open @${bot.id} in this window. Refresh Bots and try again.` });
+			process.exit(1);
+		}
+		if (window === undefined) focusPaneBestEffort(existing.ternPane);
 		printJson({
 			ok: true,
 			alreadyLive: true,
@@ -695,8 +739,19 @@ if (cmd === "wake") {
 		encoding: "utf8",
 		timeout: 15000,
 	}).trim();
-	printJson({ ok: true, botId: bot.id, block: out });
-	process.exit(0);
+	if (window === undefined) {
+		printJson({ ok: true, botId: bot.id, block: out });
+		process.exit(0);
+	}
+	// Bounded wait for the bot to register its pane, then focus it as open-chat does.
+	let ternPane: string | undefined;
+	await waitFor(async () => Boolean((ternPane = (await liveRuntime(bot.id, bot.sessionId))?.ternPane)), 15000);
+	if (focusChat(bot.id, ternPane, window)) {
+		printJson({ ok: true, botId: bot.id, ternPane });
+		process.exit(0);
+	}
+	printJson({ ok: false, error: `@${bot.id} is waking but its OMP tab is not ready yet. Tap it again in a moment.` });
+	process.exit(1);
 }
 
 if (cmd === "attach-inspect") {

@@ -81,6 +81,20 @@ test("phone directory returns the last observed model without chat, tools or pri
 	for (const key of ["feed", "suggestions", "receipts"]) expect(directory).not.toHaveProperty(key);
 });
 
+test("Home counts conversations needing review without copying draft content or tools", () => {
+	panes([]);
+	writeFileSync(join(tb, "runtime/memeget.json"), JSON.stringify({
+		botId: "memeget", pid: process.pid, sessionId: SESSION, state: "blocked", activity: "private tool",
+	}));
+	const createdAt = "2026-12-21T10:00:00.000Z";
+	writeFileSync(join(tb, `feed-${SESSION}-start.json`), JSON.stringify(["a", "b"].map(id => ({
+		id, createdAt, side: "start", text: "private draft", approval: { action: "Review https://example.test", draft: "private draft" },
+	}))));
+	const home = cli("home");
+	expect(home).toMatchObject({ inbox: [{ botId: "memeget", text: "2 drafts to review" }], bots: [{ lastActiveAt: createdAt }] });
+	expect(JSON.stringify(home)).not.toMatch(/private|example\.test/);
+});
+
 test("a restored chat opens only the registered pane and preserves the phone's empty window key", () => {
 	panes([pane({ hibernated: true })]);
 	writeFileSync(join(home, "tern"), `#!/bin/bash
