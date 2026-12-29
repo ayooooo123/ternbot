@@ -47,5 +47,5 @@ Example: `bun/evals/proof-rules.eval.test.ts`.
 
 - `bun/evals/draft-persistence/`: drafts and unsent messages survive a Hub restart.
 - `bun/evals/routing-delivery/`: each accepted message arrives exactly once, and refusals return the right error.
-- `bun/evals/approvals/`: outward commands always get an approval card, and safe commands rarely do.
+- `bun/evals/approvals/`: which commands get an approval card. 13 outward commands are known misses (see its README).
 - `bun/evals/rule-optimizer/`: repeated corrections are found, and one-off noise is limited.

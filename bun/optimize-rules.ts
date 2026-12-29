@@ -7,8 +7,9 @@
 //   bun optimize-rules.ts apply <file.json> <n>   append proposal n to its target (the card's approved command)
 import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 const DIR = process.env.TERNBOT_DIR || join(homedir(), ".omp/agent/ternbot");
 const AGENTS = join(homedir(), ".omp/agent/AGENTS.md");
@@ -63,7 +64,8 @@ export function validate(raw: unknown, lines: OwnerLine[]): Proposal[] {
     const rule = String(p?.rule || "").trim().replace(/\s+/g, " ");
     if (evidence.length < 2 || !rule || rule.length > 300) continue;
     if (!/^insights\/[a-z0-9-]+\.md$/.test(target)) continue;
-    ok.push({ rule, target, evidence: evidence.slice(0, 3), count: Math.max(evidence.length, Number(p?.count) || 0) });
+    // The count shown to the owner is the number of checked lines, never the model's own number.
+    ok.push({ rule, target, evidence: evidence.slice(0, 3), count: evidence.length });
   }
   return ok.sort((a, b) => b.count - a.count).slice(0, MAX);
 }
@@ -88,30 +90,45 @@ function group(cands: OwnerLine[], rules: string): unknown {
   return JSON.parse(m[0]);
 }
 
+// Binds an approval to the exact target and rule text the card showed.
+export const ruleHash = (p: Pick<Proposal, "rule" | "target">) => createHash("sha256").update(`${p.target}\n${p.rule}`).digest("hex");
+
+// Appends proposal n only if it still matches the approved hash and its target is an insights file inside dir.
+export function apply(file: string, n: number, hash: string, dir = DIR): string {
+  const p: Proposal | undefined = JSON.parse(readFileSync(file, "utf8"))[n];
+  if (!p || ruleHash(p) !== hash) throw new Error("proposal does not match the approved card");
+  const base = resolve(dir, "insights");
+  const target = resolve(dir, p.target);
+  if (!/^insights\/[a-z0-9-]+\.md$/.test(p.target) || !target.startsWith(base + sep)) throw new Error(`target outside insights: ${p.target}`);
+  if (existsSync(target) && readFileSync(target, "utf8").includes(p.rule)) return "already there";
+  appendFileSync(target, `\n- ${p.rule}\n`);
+  return `added to ${p.target}`;
+}
+
 const quote = (l: OwnerLine) => `"${l.text.replace(/\s+/g, " ").slice(0, 160)}" (${l.at.slice(0, 10)}, to @${l.bot})`;
 
 function main(argv: string[]) {
-  if (argv[0] === "apply") {
-    const [file, n] = [argv[1], Number(argv[2])];
-    const p: Proposal = JSON.parse(readFileSync(file, "utf8"))[n];
-    const target = join(DIR, p.target);
-    if (existsSync(target) && readFileSync(target, "utf8").includes(p.rule)) return console.log("already there");
-    appendFileSync(target, `\n- ${p.rule}\n`);
-    return console.log(`added to ${p.target}`);
-  }
+  if (argv[0] === "apply") return console.log(apply(argv[1], Number(argv[2]), argv[3]));
   const lines = ownerLines();
   const cands = corrections(lines);
   const props = validate(group(cands, existingRules()), lines);
   const byId = new Map(lines.map((l) => [l.id, l]));
   console.log(`${lines.length} owner lines in 7 days, ${cands.length} corrections, ${props.length} proposals`);
-  const file = join(DIR, `rule-proposals-${new Date().toISOString().slice(0, 10)}.json`);
+  // One file per run, so a later run never changes what an earlier card points at.
+  const file = join(DIR, `rule-proposals-${new Date().toISOString().replace(/[:.]/g, "-")}.json`);
   if (argv.includes("--propose")) writeFileSync(file, JSON.stringify(props, null, 2));
   props.forEach((p, i) => {
     const ev = p.evidence.map((id) => `  - ${quote(byId.get(id)!)}`).join("\n");
     const card = `Add to ${p.target}:\n- ${p.rule}\n\nYou said (${p.count}x this week):\n${ev}`;
     console.log(`\n#${i + 1} ${card}`);
-    if (argv.includes("--propose"))
-      spawnSync("draft_for_approval", ["--action", `rule for ${p.target}`, "--draft", card, "--command", `bun ${import.meta.path} apply ${file} ${i}`], { stdio: "inherit" });
+    if (!argv.includes("--propose")) return;
+    const args = ["--action", `rule for ${p.target}`, "--draft", card, "--command", `bun ${import.meta.path} apply ${file} ${i} ${ruleHash(p)}`];
+    const r = spawnSync("draft_for_approval", args, { stdio: "inherit" });
+    if (r.error || r.status !== 0) {
+      // draft_for_approval exists only inside an agent's shell; print the call so that agent can send it.
+      console.error(`card not sent (${r.error?.message || `exit ${r.status}`}); run: draft_for_approval ${args.map((a) => JSON.stringify(a)).join(" ")}`);
+      process.exitCode = 1;
+    }
   });
 }
 

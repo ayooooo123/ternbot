@@ -1,7 +1,9 @@
 // Deterministic eval for optimize-rules.ts: feed filter, correction regex and proposal validation.
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { corrections, MAX, ownerLines, validate, type OwnerLine } from "../../optimize-rules";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { apply, corrections, MAX, ownerLines, ruleHash, validate, type OwnerLine } from "../../optimize-rules";
 import ds from "./dataset.json";
 
 const FEEDS = join(import.meta.dir, "feeds");
@@ -69,6 +71,26 @@ test("validate caps at MAX and drops invented evidence", () => {
   expect(out.length).toBe(MAX);
   const known = new Set(lines.map((l) => l.id));
   for (const p of out) for (const id of p.evidence) expect(known.has(id)).toBe(true);
-  expect(out[0]).toMatchObject({ evidence: g["no-confirm"].slice(0, 2), count: 20 });
-  expect(out[1].evidence).toEqual(g.parallel.slice(0, 3));
+  // The count is the number of checked ids, never the model's claim (the "20x" entry has 2 real ids).
+  expect(out[0]).toMatchObject({ evidence: g.parallel.slice(0, 3), count: 4 });
+  for (const p of out) expect(p.count).toBeLessThanOrEqual(raw.find((r) => r.evidence[0] === p.evidence[0])!.evidence.length);
+  expect(validate([ok([g["no-confirm"][0], "fake9", g["no-confirm"][1]], 20)], lines)[0].count).toBe(2);
+});
+
+test("apply writes only the approved rule, only inside insights (broken binding is refused)", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ro-apply-"));
+  mkdirSync(join(dir, "insights"));
+  const a = { rule: "Rule A.", target: "insights/primary.md", evidence: [], count: 2 };
+  const file = join(dir, "p.json");
+  writeFileSync(file, JSON.stringify([a]));
+  const approved = ruleHash(a);
+  // A later run rewrote the file: the old card's hash no longer matches, so nothing is written.
+  writeFileSync(file, JSON.stringify([{ ...a, rule: "Rule B." }]));
+  expect(() => apply(file, 0, approved, dir)).toThrow("does not match");
+  writeFileSync(file, JSON.stringify([a]));
+  expect(apply(file, 0, approved, dir)).toBe("added to insights/primary.md");
+  expect(readFileSync(join(dir, "insights/primary.md"), "utf8")).toContain("- Rule A.");
+  const out = { ...a, target: "../AGENTS.md" };
+  writeFileSync(file, JSON.stringify([out]));
+  expect(() => apply(file, 0, ruleHash(out), dir)).toThrow("outside insights");
 });
