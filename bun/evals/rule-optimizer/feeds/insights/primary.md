@@ -1,0 +1,1 @@
+- Use bun, never npm, for installs and scripts.

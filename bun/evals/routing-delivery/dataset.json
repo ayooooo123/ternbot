@@ -1,0 +1,378 @@
+{
+  "bots": [
+    "speech",
+    "media"
+  ],
+  "cases": [
+    {
+      "id": "send-0",
+      "name": "send-0",
+      "kind": "send",
+      "from": "hub",
+      "to": "speech",
+      "text": "tune the vad threshold",
+      "clientId": "c01",
+      "expect": "delivered"
+    },
+    {
+      "id": "send-1",
+      "name": "send-1",
+      "kind": "send",
+      "from": "hub",
+      "to": "media",
+      "text": "fix row spacing",
+      "clientId": "c02",
+      "expect": "delivered"
+    },
+    {
+      "id": "send-2",
+      "name": "send-2",
+      "kind": "send",
+      "from": "hub",
+      "to": "primary",
+      "text": "plan the week",
+      "clientId": "c03",
+      "expect": "delivered"
+    },
+    {
+      "id": "send-3",
+      "name": "send-3",
+      "kind": "send",
+      "from": "hub",
+      "to": "@media",
+      "text": "cast button broken",
+      "clientId": "c04",
+      "expect": "delivered"
+    },
+    {
+      "id": "send-4",
+      "name": "send-4",
+      "kind": "send",
+      "from": "hub",
+      "to": "Primary",
+      "text": "status?",
+      "clientId": "c05",
+      "expect": "delivered"
+    },
+    {
+      "id": "send-same-text-a",
+      "name": "send-same-text-a",
+      "kind": "send",
+      "from": "hub",
+      "to": "speech",
+      "text": "same text",
+      "clientId": "c06",
+      "expect": "delivered"
+    },
+    {
+      "id": "send-same-text-b",
+      "name": "send-same-text-b",
+      "kind": "send",
+      "from": "hub",
+      "to": "speech",
+      "text": "same text",
+      "clientId": "c07",
+      "expect": "delivered"
+    },
+    {
+      "id": "retry-arrived-0",
+      "name": "retry-arrived-0",
+      "kind": "send",
+      "from": "hub",
+      "to": "speech",
+      "text": "retry msg 0",
+      "clientId": "c08",
+      "sends": 3,
+      "arrivedBeforeRetry": true,
+      "expect": "delivered"
+    },
+    {
+      "id": "retry-arrived-1",
+      "name": "retry-arrived-1",
+      "kind": "send",
+      "from": "hub",
+      "to": "media",
+      "text": "retry msg 1",
+      "clientId": "c09",
+      "sends": 3,
+      "arrivedBeforeRetry": true,
+      "expect": "delivered"
+    },
+    {
+      "id": "retry-arrived-2",
+      "name": "retry-arrived-2",
+      "kind": "send",
+      "from": "hub",
+      "to": "primary",
+      "text": "retry msg 2",
+      "clientId": "c10",
+      "sends": 3,
+      "arrivedBeforeRetry": true,
+      "expect": "delivered"
+    },
+    {
+      "id": "retry-held-0",
+      "name": "retry-held-0",
+      "kind": "send",
+      "from": "hub",
+      "to": "media",
+      "text": "retry msg 3",
+      "clientId": "c11",
+      "sends": 3,
+      "expect": "delivered"
+    },
+    {
+      "id": "retry-held-1",
+      "name": "retry-held-1",
+      "kind": "send",
+      "from": "hub",
+      "to": "speech",
+      "text": "retry msg 4",
+      "clientId": "c12",
+      "sends": 2,
+      "expect": "delivered"
+    },
+    {
+      "id": "dup-a",
+      "name": "dup-a",
+      "kind": "send",
+      "from": "hub",
+      "to": "media",
+      "text": "dup original",
+      "clientId": "dupX",
+      "expect": "delivered"
+    },
+    {
+      "id": "dup-b",
+      "name": "dup-b",
+      "kind": "send",
+      "from": "hub",
+      "to": "media",
+      "text": "dup original",
+      "clientId": "dupX",
+      "expect": "duplicate"
+    },
+    {
+      "id": "dup-c",
+      "name": "dup-c",
+      "kind": "send",
+      "from": "hub",
+      "to": "speech",
+      "text": "other",
+      "clientId": "dupY",
+      "arrivedBeforeRetry": true,
+      "expect": "delivered"
+    },
+    {
+      "id": "dup-d",
+      "name": "dup-d",
+      "kind": "send",
+      "from": "hub",
+      "to": "speech",
+      "text": "other",
+      "clientId": "dupY",
+      "expect": "duplicate"
+    },
+    {
+      "id": "att-0",
+      "name": "att-0",
+      "kind": "send",
+      "from": "hub",
+      "to": "media",
+      "text": "see shot",
+      "clientId": "c13",
+      "attachments": [
+        "~/shots/a.png"
+      ],
+      "expect": "delivered"
+    },
+    {
+      "id": "att-only",
+      "name": "att-only",
+      "kind": "send",
+      "from": "hub",
+      "to": "speech",
+      "text": "",
+      "clientId": "c14",
+      "attachments": [
+        "~/a.wav",
+        "~/b.wav"
+      ],
+      "expect": "delivered"
+    },
+    {
+      "id": "fwd-att",
+      "name": "fwd-att",
+      "kind": "forward",
+      "from": "speech",
+      "to": "media",
+      "text": "spacing off, see shot",
+      "clientId": "c15",
+      "attachments": [
+        "~/shots/b.png"
+      ],
+      "expect": "delivered"
+    },
+    {
+      "id": "fwd-att-only-retry",
+      "name": "fwd-att-only-retry",
+      "kind": "forward",
+      "from": "media",
+      "to": "primary",
+      "text": "",
+      "clientId": "c16",
+      "attachments": [
+        "~/x.pdf"
+      ],
+      "sends": 2,
+      "arrivedBeforeRetry": true,
+      "expect": "delivered"
+    },
+    {
+      "id": "fwd-0",
+      "name": "fwd-0",
+      "kind": "forward",
+      "from": "speech",
+      "to": "media",
+      "text": "queue row spacing",
+      "clientId": "c17",
+      "expect": "delivered"
+    },
+    {
+      "id": "fwd-1",
+      "name": "fwd-1",
+      "kind": "forward",
+      "from": "media",
+      "to": "@speech",
+      "text": "voice model slow",
+      "clientId": "c18",
+      "expect": "delivered"
+    },
+    {
+      "id": "fwd-retry-arrived",
+      "name": "fwd-retry-arrived",
+      "kind": "forward",
+      "from": "speech",
+      "to": "primary",
+      "text": "cross project ask",
+      "clientId": "c19",
+      "sends": 2,
+      "arrivedBeforeRetry": true,
+      "expect": "delivered"
+    },
+    {
+      "id": "fwd-retry-held",
+      "name": "fwd-retry-held",
+      "kind": "forward",
+      "from": "media",
+      "to": "speech",
+      "text": "held retry",
+      "clientId": "c20",
+      "sends": 2,
+      "expect": "delivered"
+    },
+    {
+      "id": "refwd-0",
+      "name": "refwd-0",
+      "kind": "forward",
+      "from": "media",
+      "to": "primary",
+      "text": "[Forwarded from @speech (hop=1)]\nqueue row spacing",
+      "clientId": "c21",
+      "expect": "already_forwarded"
+    },
+    {
+      "id": "refwd-1",
+      "name": "refwd-1",
+      "kind": "forward",
+      "from": "speech",
+      "to": "media",
+      "text": "[Forwarded from @primary (hop=1)]\nplan",
+      "clientId": "c22",
+      "expect": "already_forwarded"
+    },
+    {
+      "id": "refwd-mid-text",
+      "name": "refwd-mid-text",
+      "kind": "forward",
+      "from": "speech",
+      "to": "media",
+      "text": "note\n[forwarded from @media (hop=3)] tail",
+      "clientId": "c23",
+      "expect": "already_forwarded"
+    },
+    {
+      "id": "refwd-att",
+      "name": "refwd-att",
+      "kind": "forward",
+      "from": "media",
+      "to": "speech",
+      "text": "[Forwarded from @speech (hop=1)]\nshot",
+      "clientId": "c24",
+      "attachments": [
+        "~/s.png"
+      ],
+      "expect": "already_forwarded"
+    },
+    {
+      "id": "unk-fwd",
+      "name": "unk-fwd",
+      "kind": "forward",
+      "from": "speech",
+      "to": "nobody",
+      "text": "hi",
+      "clientId": "c25",
+      "expect": "unknown_target"
+    },
+    {
+      "id": "unk-send",
+      "name": "unk-send",
+      "kind": "send",
+      "from": "hub",
+      "to": "@ghost",
+      "text": "hi",
+      "clientId": "c26",
+      "expect": "unknown_target"
+    },
+    {
+      "id": "unk-blank",
+      "name": "unk-blank",
+      "kind": "forward",
+      "from": "media",
+      "to": "",
+      "text": "hi",
+      "clientId": "c27",
+      "expect": "unknown_target"
+    },
+    {
+      "id": "self-fwd",
+      "name": "self-fwd",
+      "kind": "forward",
+      "from": "media",
+      "to": "@media",
+      "text": "mine",
+      "clientId": "c28",
+      "expect": "same_bot"
+    },
+    {
+      "id": "empty-fwd",
+      "name": "empty-fwd",
+      "kind": "forward",
+      "from": "speech",
+      "to": "media",
+      "text": "   ",
+      "clientId": "c29",
+      "expect": "empty"
+    },
+    {
+      "id": "send-after-dups",
+      "name": "send-after-dups",
+      "kind": "send",
+      "from": "hub",
+      "to": "media",
+      "text": "dup original",
+      "clientId": "c30",
+      "expect": "delivered"
+    }
+  ]
+}

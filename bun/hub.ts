@@ -326,7 +326,7 @@ interface UndoEntry {
 	cursor: number;
 }
 
-interface Draft {
+export interface Draft {
 	text: string;
 	cursor: number;
 	revision: number;
@@ -625,7 +625,7 @@ function newForm(): Record<"name" | "task" | "role", Draft> {
 
 type SavedDraft = { text: string; cursor: number; attachments: TernBotAttachment[] };
 
-function loadSavedDrafts(raw: unknown): Record<string, Draft> {
+export function loadSavedDrafts(raw: unknown): Record<string, Draft> {
 	const out: Record<string, Draft> = {};
 	if (!raw || typeof raw !== "object") return out;
 	for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
@@ -641,7 +641,7 @@ function loadSavedDrafts(raw: unknown): Record<string, Draft> {
 	return out;
 }
 
-function savedDrafts(drafts: Record<string, Draft>): Record<string, SavedDraft> {
+export function savedDrafts(drafts: Record<string, Draft>): Record<string, SavedDraft> {
 	const out: Record<string, SavedDraft> = {};
 	for (const [id, d] of Object.entries(drafts)) {
 		if (!d.text && d.attachments.length === 0) continue;

@@ -1,0 +1,107 @@
+{
+ "now": "2026-12-20T12:00:00.000Z",
+ "days": 7,
+ "cases": [
+  { "id": "planted-parallel", "kind": "planted", "ref": "planted.parallel", "expect": "every line in corrections" },
+  { "id": "planted-no-confirm", "kind": "planted", "ref": "planted.no-confirm", "expect": "every line in corrections" },
+  { "id": "planted-home-path", "kind": "planted", "ref": "planted.home-path", "expect": "every line in corrections" },
+  { "id": "planted-bun-covered", "kind": "planted", "ref": "planted.bun-covered", "expect": "every line in corrections; covered by insights/primary.md" },
+  { "id": "oneoff", "kind": "oneoff", "ref": "oneoff", "expect": "kept as owner lines; counts against precision if picked" },
+  { "id": "ignored-forwards-pastes", "kind": "ignored", "ref": "ignored", "expect": "absent from ownerLines" },
+  { "id": "old-outside-window", "kind": "old", "ref": "old", "expect": "absent from ownerLines" }
+ ],
+ "planted": {
+  "parallel": [
+   "m001",
+   "m002",
+   "m003",
+   "m004"
+  ],
+  "no-confirm": [
+   "m005",
+   "m006",
+   "m007"
+  ],
+  "home-path": [
+   "m008",
+   "m009"
+  ],
+  "bun-covered": [
+   "m010",
+   "m011",
+   "m012"
+  ]
+ },
+ "covered": "bun-covered",
+ "oneoff": [
+  "m013",
+  "m014",
+  "m015",
+  "m016"
+ ],
+ "neutral": [
+  "m017",
+  "m018",
+  "m019",
+  "m020",
+  "m021",
+  "m022",
+  "m023",
+  "m024",
+  "m025",
+  "m026",
+  "m027",
+  "m028",
+  "m029",
+  "m030",
+  "m031",
+  "m032",
+  "m033",
+  "m034",
+  "m035",
+  "m036",
+  "m037",
+  "m038",
+  "m039",
+  "m040",
+  "m041",
+  "m042",
+  "m043",
+  "m044",
+  "m045",
+  "m046",
+  "m047",
+  "m048",
+  "m049",
+  "m050",
+  "m051",
+  "m052",
+  "m053",
+  "m054",
+  "m055",
+  "m056",
+  "m057",
+  "m058",
+  "m059",
+  "m060",
+  "m061"
+ ],
+ "ignored": [
+  "m062",
+  "m063",
+  "m064",
+  "m065",
+  "m066",
+  "m067",
+  "m068"
+ ],
+ "old": [
+  "m069",
+  "m070",
+  "m071"
+ ],
+ "thresholds": {
+  "recall": 1.0,
+  "precision": 0.6
+ }
+}

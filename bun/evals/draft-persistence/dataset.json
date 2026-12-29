@@ -1,0 +1,28 @@
+{
+  "about": "Composer drafts (hub-state drafts) and unsent messages (durable inbox) across a Hub restart. text may be a string or {repeat, times}. attachments name files the harness creates in a temp dir; missing:true names a file that is never created (restore drops it by design). settle lists texts that arrived in the session (sent), so those entries leave the inbox.",
+  "cases": [
+    { "id": "plain", "drafts": { "alpha": { "text": "hello there", "cursor": 5 } } },
+    { "id": "emoji", "drafts": { "alpha": { "text": "ship it 🚀👩‍👩‍👧‍👦 ok ✅", "cursor": 3 } } },
+    { "id": "newlines", "drafts": { "alpha": { "text": "line one\nline two\n\nline four", "cursor": 9 } } },
+    { "id": "crlf-trailing-newline", "drafts": { "alpha": { "text": "a\r\nb\r\n", "cursor": 6 } } },
+    { "id": "ten-k", "drafts": { "alpha": { "text": { "repeat": "0123456789", "times": 1000 }, "cursor": 10000 } } },
+    { "id": "ten-k-multiline", "drafts": { "alpha": { "text": { "repeat": "row of text é\n", "times": 715 }, "cursor": 0 } } },
+    { "id": "empty", "drafts": { "alpha": { "text": "", "cursor": 0 } } },
+    { "id": "whitespace-only", "drafts": { "alpha": { "text": "  \n\t ", "cursor": 2 } } },
+    { "id": "attachment-only", "drafts": { "alpha": { "text": "", "cursor": 0, "attachments": ["shot.png"] } } },
+    { "id": "text-and-attachments", "drafts": { "alpha": { "text": "see these\nfiles", "cursor": 4, "attachments": ["a.txt", "b.pdf"] } } },
+    { "id": "missing-attachment", "drafts": { "alpha": { "text": "kept text", "cursor": 1, "attachments": ["here.txt", { "name": "gone.txt", "missing": true }] } } },
+    { "id": "two-bots", "drafts": { "alpha": { "text": "for alpha\nonly", "cursor": 3 }, "beta": { "text": "for beta 🐝", "cursor": 0 } } },
+    { "id": "two-bots-one-empty", "drafts": { "alpha": { "text": "", "cursor": 0 }, "beta": { "text": "beta keeps this", "cursor": 4 } } },
+    { "id": "cursor-past-end", "drafts": { "alpha": { "text": "short", "cursor": 99 } }, "expectCursor": { "alpha": 5 } },
+    { "id": "json-hostile", "drafts": { "alpha": { "text": "\"quotes\" \\back\\slash </script> \u0000nul \u2028sep", "cursor": 2 } } },
+    { "id": "inbox-single", "inbox": { "alpha": [{ "text": "do the thing" }] } },
+    { "id": "inbox-order-and-dupes", "inbox": { "alpha": [{ "text": "same" }, { "text": "same" }, { "text": "other\nline" }] } },
+    { "id": "inbox-emoji-attachments", "inbox": { "alpha": [{ "text": "look 👀\nhere", "attachments": ["pic.jpg"] }] } },
+    { "id": "inbox-ten-k", "inbox": { "alpha": [{ "text": { "repeat": "x\n", "times": 5000 } }] } },
+    { "id": "inbox-two-bots", "inbox": { "alpha": [{ "text": "to alpha" }], "beta": [{ "text": "to beta" }, { "text": "beta again" }] } },
+    { "id": "edit-after-send", "drafts": { "alpha": { "text": "first message, edited after send", "cursor": 5 } }, "inbox": { "alpha": [{ "text": "first message" }, { "text": "second\nmessage" }] }, "settle": { "alpha": ["first message"] } },
+    { "id": "settle-one-of-dupes", "inbox": { "alpha": [{ "text": "again" }, { "text": "again" }] }, "settle": { "alpha": ["again"] } },
+    { "id": "draft-and-inbox-two-bots", "drafts": { "alpha": { "text": "alpha draft\n", "cursor": 1 }, "beta": { "text": "beta draft", "cursor": 2, "attachments": ["notes.md"] } }, "inbox": { "alpha": [{ "text": "queued 🔁\nfor alpha" }], "beta": [{ "text": "queued for beta" }] } }
+  ]
+}
