@@ -4,11 +4,28 @@ import { join } from 'node:path';
 import { approvalReply, approvalStates } from './hubwire.ts';
 import type { TernBotFeedItem } from './types.ts';
 
-type Kind = 'merge' | 'push-main' | 'tag' | 'release' | 'publish' | 'deploy';
+type Kind = 'merge' | 'push-main' | 'tag' | 'release' | 'publish' | 'deploy' | 'send' | 'delete' | 'apply-rule';
 type Action = { kind: Kind; target: string; command: string };
 type Rule = Pick<Action, 'kind' | 'target'> & { bot: string };
 type Decision = { id: string; key: string; at: number; state: 'approved' | 'cancelled' | 'used' };
 type Policy = { gate: 'observe' | 'enforce'; rules: Rule[]; cards?: Decision[] };
+
+// Both clients infer POST from data. An explicit GET moves gh fields into the query.
+function sendsRequest(args: string[], curl: boolean): boolean {
+	let body = false, readMethod = false;
+	for (let i = 1; i < args.length; i++) {
+		const arg = args[i]!;
+		const request = /^(?:-[sSfLkiIvq]*X|--(?:method|request)=?)(.*)$/.exec(arg);
+		if (request) {
+			const method = request[1] || args[i + 1];
+			if (!/^(?:GET|HEAD|OPTIONS)$/i.test(method ?? '')) return true;
+			readMethod = true;
+		}
+		if (curl && /^(?:-[sSfLkiIvq]*[dFT]|--(?:data(?:-ascii|-binary|-raw|-urlencode)?|json|form(?:-string)?|upload-file)(?:=|$))/.test(arg)) return true;
+		if (!curl && /^(?:-[fF]|--(?:raw-field|field|input)(?:=|$))/.test(arg)) body = true;
+	}
+	return body && !readMethod;
+}
 
 // Recognize common shell invocations, not arbitrary scripts. Never grant standing
 // permission for compound commands or infer the repository from the current folder.
@@ -41,6 +58,18 @@ export function classify(tool: string, input: unknown): Action | null {
 			if (inner) return { ...inner, command, target: 'unspecified' };
 		}
 		let kind: Kind | undefined;
+		if (program === 'curl' && sendsRequest(args, true)) kind = 'send';
+		if (program === 'mail' || program === 'sendmail') kind = 'send';
+		if (program === 'gh' && (sub === 'issue' || sub === 'pr') && op === 'comment') kind = 'send';
+		if (program === 'gh' && sub === 'api' && sendsRequest(args, false)) kind = 'send';
+		if (program === 'rm' && args.some(a => /^(?:~|\$HOME|\$\{HOME\}|\/(?:Users|home|root))(?:\/|$)/.test(a.replaceAll('"', '')))) kind = 'delete';
+		if (program === 'aws' && args.some((a, i) => a === 's3' && args[i + 1] === 'rm')) kind = 'delete';
+		if (program === 'terraform' && (sub?.startsWith('-chdir=') ? op : sub) === 'apply') kind = 'deploy';
+		if (program === 'docker' && (sub === 'image' ? op : sub) === 'push') kind = 'publish';
+		// The optimizer drafts `bun <absolute script> apply <file> <index>`.
+		// Match the script position only, not a preview or a quoted example.
+		const script = program === 'bun' ? args.findIndex((a, i) => i > 0 && a !== 'run' && !a.startsWith('-')) : 0;
+		if (script >= 0 && args[script + 1] === 'apply' && /(?:^|\/)optimize-rules\.ts$/.test(args[script]!)) kind = 'apply-rule';
 		if (program === 'gh' && sub === 'pr' && op === 'merge') kind = 'merge';
 		if (program === 'gh' && sub === 'release' && ['create','edit','delete','upload'].includes(op!)) kind = 'release';
 		if (program === 'git' && sub === 'tag' && op && !['-l','--list','-v','--verify'].includes(op)) kind = 'tag';
@@ -59,7 +88,7 @@ export function classify(tool: string, input: unknown): Action | null {
 
 export function warning(kind?: Kind): string {
 	if (kind === 'deploy') return 'This goes live';
-	return kind === 'release' || kind === 'publish' || kind === 'tag' ? "This can't be undone" : '';
+	return kind === 'release' || kind === 'publish' || kind === 'tag' || kind === 'delete' ? "This can't be undone" : '';
 }
 
 const fingerprint = (...values: string[]) => createHash('sha256').update(JSON.stringify(values)).digest('hex');
