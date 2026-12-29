@@ -13,12 +13,12 @@ An eval is three things ([evaldriven.org](https://evaldriven.org/)):
 ## The 6 steps
 
 1. **Write the cases.** Put them in `dataset.json`. Include a broken case: a fake or damaged feature that must fail.
-2. **Write the grader.** Make it deterministic. Seed any randomness. Use no network, model calls or live Hub in CI.
-   Use a model judge only for taste. Run it outside CI. Report `n` and a 95% Wilson interval.
+2. **Write the grader.** Make it deterministic. Seed any randomness. Use no network, model calls or live Hub in `bun run evals`.
+   Use a model judge only for taste. Run it by hand, apart from `bun run evals`. Report `n` and a 95% Wilson interval.
 3. **Pick the threshold.** Write the number and the reason in `README.md`.
 4. **Watch it fail** on the broken case. A grader that never fails proves nothing.
 5. **Build the feature** until it passes. Do not lower the threshold to get there.
-6. **Let CI run it.** `.github/workflows/ci.yml` runs `bun run evals` on every PR.
+6. **Run it on the exact head.** The maker runs `cd bun && bun run evals` on the PR's exact head SHA and puts the result in the PR. The reviewer reruns it on the same SHA before an ACCEPT. Exit code 0 means every eval passed; any other code means a failure.
 
 Run your own file while you work:
 
@@ -47,5 +47,5 @@ Example: `bun/evals/proof-rules.eval.test.ts`.
 
 - `bun/evals/draft-persistence/`: drafts and unsent messages survive a Hub restart.
 - `bun/evals/routing-delivery/`: each accepted message arrives exactly once, and refusals return the right error.
-- `bun/evals/approvals/`: checks how the owner's approvals are handled.
+- `bun/evals/approvals/`: outward commands always get an approval card, and safe commands rarely do.
 - `bun/evals/rule-optimizer/`: repeated corrections are found, and one-off noise is limited.

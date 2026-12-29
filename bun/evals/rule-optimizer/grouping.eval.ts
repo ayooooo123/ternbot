@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Manual eval (not in CI, calls a model via omp): runs the grouping step N=10 times on the fixed feeds and
+// Manual eval (not in `bun run evals`, calls a model via omp): runs the grouping step N=10 times on the fixed feeds and
 // reports how often each of the 3 uncovered planted groups is proposed, with a Wilson 95% interval.
 //   bun evals/rule-optimizer/grouping.eval.ts
 import { spawnSync } from "node:child_process";
