@@ -11,6 +11,18 @@ for (const [cmd, kind] of [
 	[command, 'merge'], [`bash -lc '${command}'`, 'merge'], ['cd repo && git push origin HEAD:refs/heads/main', 'push-main'],
 	['git tag v1', 'tag'], ['gh release create v2', 'release'], ['npm publish', 'publish'], ['vercel deploy --prod', 'deploy'],
 	['git status', null], ['git push origin feat/main', null], ['gh pr create', null], ['echo "git tag v1"', null],
+	['curl -sSXPOST https://example.com', 'send'], ['curl --data-binary=@payload https://example.com', 'send'],
+	['curl --request GET https://example.com', null], ['echo "mail someone@example.com"', null],
+	['gh api repos/example/project/issues -f title=test', 'send'], ['gh api --method=PATCH repos/example/project', 'send'],
+	['gh api -X GET repos/example/project/issues -f state=open', null], ['gh issue view 1 --comments', null],
+	['rm -r "$HOME"/Pictures', 'delete'], ['rm -rf node_modules dist', null],
+	['aws --profile test s3 rm s3://example/object', 'delete'], ['aws s3 ls', null],
+	['terraform -chdir=infra apply', 'deploy'], ['terraform plan', null],
+	['docker image push example/app:latest', 'publish'], ['docker pull example/app:latest', null],
+	['optimize-rules.ts apply rules.json 0', 'apply-rule'], ['./optimize-rules.ts apply rules.json 1', 'apply-rule'],
+	['bun run "./rule tools/optimize-rules.ts" apply rules.json 0', 'apply-rule'],
+	['bun optimize-rules.ts', null], ['bun optimize-rules.ts --propose', null],
+	['echo optimize-rules.ts apply rules.json 0', null], ['bun other-optimize-rules.ts apply rules.json 0', null],
 ] as const) test(cmd, () => expect(classify('bash', { command: cmd })?.kind ?? null).toBe(kind));
 
 function fixture() {
