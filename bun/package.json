@@ -3,7 +3,8 @@
 	"private": true,
 	"type": "module",
 	"scripts": {
-		"test": "t() { d=\"$(mktemp -d)\"; TERNBOT_DIR=\"$d\" bun test \"$@\"; s=$?; rm -rf \"$d\"; return $s; }; t"
+		"test": "t() { d=\"$(mktemp -d)\"; TERNBOT_DIR=\"$d\" bun test \"$@\"; s=$?; rm -rf \"$d\"; return $s; }; t",
+		"evals": "bun run test evals/"
 	},
 	"dependencies": {
 		"@stencil-hq/tern": "1.0.3"

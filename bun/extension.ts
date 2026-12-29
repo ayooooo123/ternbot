@@ -114,6 +114,11 @@ function isSshMaster(argv: string[]): boolean {
 	return master && noCommand && i === argv.length - 1;
 }
 
+/** A send whose clientId already arrived in the session or still waits in the inbox is a retry: never send it twice. */
+export function isDuplicateSend(arrivedClients: ReadonlySet<string>, inboxKey: string, clientId: string): boolean {
+	return arrivedClients.has(clientId) || loadInbox(inboxKey).some((e) => e.clientId === clientId);
+}
+
 /** Children an idle session keeps for good and that do no work: OMP eval kernels (exact
  * markers), ssh ControlMasters and OMP's capture/cursor helpers. Anything else counts as work.
  * Only the fallback when OMP gives no async job snapshot. */
@@ -1117,8 +1122,7 @@ export default async function ternbotExtension(pi: ExtensionAPI) {
 			try {
 				// A retry of a send the bot already has (same clientId) is never sent twice.
 				if (req.clientId) {
-					const dup = arrivedClients.has(req.clientId) || loadInbox(inboxKey()).some((e) => e.clientId === req.clientId);
-					if (dup) {
+					if (isDuplicateSend(arrivedClients, inboxKey(), req.clientId)) {
 						const delivered = arrivedClients.has(req.clientId);
 						return { ok: true, botId, state: currentState, delivered, ...(delivered ? {} : { held: true }), accepted: { clientId: req.clientId, queued: currentState === "working" } };
 					}
